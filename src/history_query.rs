@@ -242,6 +242,24 @@ pub fn query_project_history(
     with_project_index(root, project_id, |db| execute(db, &query, false))
 }
 
+/// The subset of `event_ids` the project's ledger has recorded.
+pub fn recorded_event_ids(
+    root: &Path,
+    project_id: &str,
+    event_ids: &[String],
+) -> Result<std::collections::BTreeSet<String>> {
+    with_project_index(root, project_id, |db| {
+        let mut statement = db.prepare("SELECT 1 FROM events WHERE event_id=? LIMIT 1")?;
+        let mut recorded = std::collections::BTreeSet::new();
+        for event_id in event_ids {
+            if statement.exists([event_id])? {
+                recorded.insert(event_id.clone());
+            }
+        }
+        Ok(recorded)
+    })
+}
+
 /// Another query may be rebuilding the index, which takes seconds on a cold or
 /// busy disk.
 const QUERY_LOCK_WAIT: Duration = Duration::from_secs(30);

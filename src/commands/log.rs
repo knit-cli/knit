@@ -40,7 +40,16 @@ pub fn show_log(args: &LogArgs, global_bundle: Option<&str>) -> Result<()> {
             args.query.as_deref(),
         )?;
         let entries = query_project_history(&root, &project_id, &query)?;
-        return print_entries(&entries, args, true);
+        print_entries(&entries, args, true)?;
+        if !args.json
+            && matches!(
+                query.scope.as_deref(),
+                Some("base" | "base-and-ongoing" | "activity")
+            )
+        {
+            note_unobserved_bases(&root, &project_id);
+        }
+        return Ok(());
     }
 
     let active = load_active_bundle()?;
@@ -67,6 +76,35 @@ pub fn show_log(args: &LogArgs, global_bundle: Option<&str>) -> Result<()> {
         crate::commands::handoff::print_location(&active.bundle);
     }
     print_bundle_entries(&entries, args, &active)
+}
+
+/// `log --all` reads the recorded ledger and never refreshes it, so base
+/// commits nobody has recorded yet are simply absent: a workspace that has
+/// landed work but never refreshed answers "No history entries matched". Say
+/// so, on stderr, instead of letting an empty or short answer pass for the
+/// whole history. Best effort: a failed lookup must not fail the listing.
+fn note_unobserved_bases(root: &Path, project_id: &str) {
+    let Ok(tips) = crate::history::base_tip_event_ids(root, project_id) else {
+        return;
+    };
+    let event_ids = tips.iter().map(|(_, id)| id.clone()).collect::<Vec<_>>();
+    let Ok(recorded) = crate::history_query::recorded_event_ids(root, project_id, &event_ids)
+    else {
+        return;
+    };
+    let behind = tips
+        .iter()
+        .filter(|(_, id)| !recorded.contains(id))
+        .map(|(repo, _)| repo.as_str())
+        .collect::<Vec<_>>();
+    if behind.is_empty() {
+        return;
+    }
+    eprintln!(
+        "{} the latest base commits of {} are not in the recorded history, so this listing is missing them. Run `knit history refresh` to record them; `knit log --all --scope activity` already lists every bundle and its per-repo commits.",
+        out::warn("note:"),
+        behind.join(", ")
+    );
 }
 
 fn resolve_view(root: &Path, project_id: &str, name: Option<&str>) -> Result<Option<Vec<String>>> {

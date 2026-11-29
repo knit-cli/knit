@@ -162,6 +162,56 @@ fn all_scope_needs_no_bundle_and_json_is_clean_and_read_only() {
 }
 
 #[test]
+fn all_scope_says_when_the_base_ledger_is_behind_and_stays_read_only() {
+    let root = unique_temp_dir();
+    let workspace = setup_history_workspace(&root);
+    clear_workspace_bundle(&workspace);
+    let ledger_before = history_bytes(&workspace);
+
+    // Nothing has recorded the bases yet: the listing is empty, and says why.
+    let (stdout, stderr, ok) =
+        knit_split_output(&workspace, &["log", "--all", "--project", "demo"], &[]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("No history entries matched."), "{stdout}");
+    assert!(stderr.contains("knit history refresh"), "{stderr}");
+    assert!(stderr.contains("--scope activity"), "{stderr}");
+    assert!(
+        stderr.contains("backend") && stderr.contains("frontend"),
+        "{stderr}"
+    );
+    assert_eq!(history_bytes(&workspace), ledger_before);
+
+    // Machine output, and scopes that do not read the base ledger, stay quiet.
+    for extra in [&["--json"][..], &["--scope", "ongoing"][..]] {
+        let mut args = vec!["log", "--all", "--project", "demo"];
+        args.extend_from_slice(extra);
+        let (_, stderr, ok) = knit_split_output(&workspace, &args, &[]);
+        assert!(ok, "{stderr}");
+        assert!(!stderr.contains("history refresh"), "{extra:?}: {stderr}");
+    }
+    assert_eq!(history_bytes(&workspace), ledger_before);
+
+    knit(&workspace, ["history", "refresh", "--project", "demo"]);
+    let listing = ["log", "--all", "--project", "demo", "--oneline"];
+    let (stdout, stderr, ok) = knit_split_output(&workspace, &listing, &[]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("[base]"), "{stdout}");
+    assert!(!stderr.contains("history refresh"), "{stderr}");
+
+    // A commit that reaches one base afterwards puts only that repository behind.
+    append_line(&root.join("backend/app.txt"), "landed later");
+    git(&root.join("backend"), ["commit", "-am", "Land later"]);
+    let (stdout, stderr, ok) = knit_split_output(&workspace, &listing, &[]);
+    assert!(ok, "{stderr}");
+    assert!(!stdout.contains("Land later"), "{stdout}");
+    assert!(stderr.contains("knit history refresh"), "{stderr}");
+    assert!(
+        stderr.contains("backend") && !stderr.contains("frontend"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn repo_views_intersect_and_full_context_preserves_companions() {
     let root = unique_temp_dir();
     let workspace = setup_history_workspace(&root);

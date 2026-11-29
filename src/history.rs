@@ -107,6 +107,11 @@ pub fn bundle_history_snapshot(bundle: &ChangeGroup) -> Vec<HistoryEvent> {
     events
 }
 
+/// See [`base::tip_event_ids`].
+pub fn base_tip_event_ids(root: &Path, project_id: &str) -> Result<Vec<(String, String)>> {
+    base::tip_event_ids(root, project_id)
+}
+
 pub fn record_bundle_history(root: &Path, bundle: &ChangeGroup) -> Result<usize> {
     let Some(project_id) = history_project_id(root, bundle)? else {
         return Ok(0);

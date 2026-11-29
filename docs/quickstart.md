@@ -118,7 +118,9 @@ kg_20261127_756015  Add my feature across backend and frontend
 
 `knit log --all` searches the whole project instead of one bundle. On its own it
 reads the project's base history, which stays empty ("No history entries
-matched.") until `knit history refresh` records each repo's base branch. Add
+matched.") until `knit history refresh` records each repo's base branch; while
+a base has commits that are not recorded yet, the listing ends with a note
+that names the repos and that command. Add
 `--scope base-and-ongoing` to include open bundles:
 
 ```sh
