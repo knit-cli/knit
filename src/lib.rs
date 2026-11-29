@@ -23,6 +23,7 @@ pub mod retry;
 pub mod review_base;
 pub mod rewrite;
 pub mod selectors;
+pub mod snapshot;
 pub mod status;
 pub mod store;
 pub mod time;
@@ -35,7 +36,7 @@ use commands::PushForce;
 pub use cli::{
     BundleCommand, CheckCommand, Cli, Commands, ConfigCommand, HistoryCommand, LandCommand,
     LogArgs, ProjectCommand, ProjectRunCommandCli, PublishCommand, RemoteCommand, SchemaCommand,
-    SyncCommand, TagCommand, ViewCommand, WorkspaceCommand,
+    SnapshotCommand, SyncCommand, TagCommand, ViewCommand, WorkspaceCommand,
 };
 
 pub fn run(cli: Cli) -> Result<()> {
@@ -553,6 +554,14 @@ pub fn run(cli: Cli) -> Result<()> {
                 commands::record_check(&name, pass, detail.as_deref())
             }
             CheckCommand::Status => commands::show_check_status(),
+        },
+        Commands::Snapshot { json, command } => match command {
+            None => commands::show_latest_snapshot(json),
+            Some(SnapshotCommand::Record { json }) => commands::record_snapshot(json),
+            Some(SnapshotCommand::Show { id, json }) => commands::show_snapshot(&id, json),
+            Some(SnapshotCommand::Diff { from, to, json }) => {
+                commands::diff_snapshots(&from, &to, json)
+            }
         },
         Commands::Tag {
             name,

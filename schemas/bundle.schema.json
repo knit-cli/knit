@@ -190,6 +190,18 @@
             "description": "On a pr.revert node: the merged review each repository's revert undoes, by repository id.",
             "additionalProperties": { "type": "string", "minLength": 1 }
           },
+          "snapshot": {
+            "type": "object",
+            "description": "The project snapshot this node refers to: the state a feature.landed node produced, the state a tag.created node names, or the state a repo.added node's bases came from.",
+            "required": ["stateId"],
+            "properties": {
+              "stateId": { "type": "string", "minLength": 1 },
+              "exact": {
+                "type": "boolean",
+                "description": "On repo.added: whether every repository in the bundle starts from exactly the commit the snapshot pins."
+              }
+            }
+          },
           "revertVerification": {
             "type": "object",
             "description": "On a feature.landed node that landed revert reviews: whether each merged revert is the exact inverse of the change it undoes.",

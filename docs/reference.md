@@ -15,6 +15,8 @@ Knit stores local state under the directory where `knit init`, or `knit bundle` 
     <project>.project.json
   history/
     <project>.history.jsonl
+  snapshots/
+    <project>.snapshots.jsonl
   cache/history/
     <project-hash>.sqlite
   locks/
@@ -154,6 +156,10 @@ knit merge --abort
 knit tag <name> [-r <repo>]... [--no-push|--no-git]
 knit tag [list]
 knit tag show <name>
+knit snapshot [--json]
+knit snapshot record [--json]
+knit snapshot show <id-or-tag> [--json]
+knit snapshot diff <from> <to> [--json]
 knit cherrypick --from <bundle> [-r <repo>]... [--dry-run] <selector>...
 knit config set advice true|false
 knit config set stealth true|false
@@ -303,6 +309,34 @@ The intended workflow is land → verify → tag: `knit land apply` merges and d
 The read verbs (`knit tag`, `knit tag list`, `knit tag show`) are project-wide: they scan the active project's full repo set regardless of which bundle context they run from, since tags are facts about the whole project, not one bundle. Deliberate targeting with `--bundle`/`KNIT_BUNDLE` scopes them to that bundle's repos, and ad-hoc workspaces without a project use the resolved bundle.
 
 **Immutability and resume.** A tag name can never be reused or moved: creation refuses when `knit/<name>` exists locally or on origin in any targeted repo, and there is no `--force`. Re-running `knit tag <name>` on the bundle that recorded it resumes instead — missing local tags are recreated at the ledger-pinned SHAs, existing ones are verified against the pins (a mismatch is an error naming the repo), and only repos whose origin lacks the tag are pushed. A partially pushed set therefore converges by re-running the same command. `--no-push` stops after local tags and the ledger node; for a repo without `origin`, this mode pins its local configured base and labels that source explicitly in the annotation. `--no-git` records the ledger node only; `-r/--repo` tags a subset (with a notice, since a partial set weakens the claim).
+
+### Snapshots
+
+A **snapshot** is the state of the whole project at one moment: for every project repository, the commit its configured base branch points at, recorded as one set. A bundle records a change; a snapshot records the state a change produced. Its `stateId` plays the role a single commit SHA plays in a monorepo: two machines that see the same commits compute the same id.
+
+```sh
+knit snapshot                     # the newest recorded state
+knit snapshot record              # fetch every project base and record the state now
+knit snapshot show ks_3f9a1c07    # one record, by state id, record id, unique prefix, or tag name
+knit snapshot diff ks_3f9a ks_b8d9   # what moved between two states, and which bundles landed in between
+knit log --all --scope snapshots  # the sequence
+```
+
+**Written by landing.** A successful `knit land apply` into a terminal destination fetches every project repository's `origin/<baseBranch>` and appends one record, while the landing still holds the project's landing ownership. Repositories the landing merged carry the merge receipt (`landed.before`, `landed.revision`); repositories the bundle never touched are pinned too, because they are part of the state. The `feature.landed` node stores the `stateId`, and the run file stores it as `finalization.snapshotStateId`. A landing that moved no base (a deploy-only plan) appends nothing and points at the existing state. An intermediate landing writes no snapshot. Recording is best-effort like tagging: if a fetch fails, the landing still succeeds, prints a warning, and `knit snapshot record` captures the state afterwards.
+
+**Written by hand.** `knit snapshot record` records the current state with cause `observed`, for example after commits pushed outside Knit. It appends nothing when the state equals the newest record.
+
+**What a record holds.** `id`, `stateId`, `projectId`, `parents`, `recordedAt`, `cause` (`kind`, and for a landing `bundleId`, `runId`, `nodeId`), `complete`, and `repos[]` with `id`, `baseBranch`, `sha`, `source` and optional `landed`. `source` is `fetched` (origin after a fresh fetch), `local` (a repository without `origin`: its local base) or `carried` (no checkout on this machine: copied from the parent record, which makes the record `complete: false`). A record holds no host name, file path, author name or email. `knit schema print snapshot` prints the schema.
+
+**Sequence.** Each record names the records that were newest when it was written in `parents`. Normally that is one. If two machines each record a snapshot without seeing the other's, both are kept, `knit snapshot` says so, and the next record names both as parents.
+
+**Bundles.** When a bundle's repositories are added (`knit bundle "<title>"`, `knit bundle add`), the `repo.added` node records the snapshot the bases came from as `snapshot: { stateId, exact }`. `exact` is `true` when every repository in the bundle starts from the commit that snapshot pins, and `false` when a fresh tip was newer. While a landing of the same project is running on this machine, the repositories that landing merges start from the newest snapshot instead of the fresh tip, and Knit prints `held:` for each one: a landing merges its repositories one after another, and a bundle created in the middle would otherwise start from a mix that never existed as a finished state. The held commit is always one the fresh tip descends from. `--offline` and `--from-local-base` are not held, and neither is a run paused at a landing gate.
+
+**Tags.** `knit tag <name>` records or reuses the snapshot of the state it pins and stores its `stateId` on the `tag.created` node and in the annotation, so `knit snapshot show <name>` finds it. A tag is a snapshot that someone verified and named. Snapshots create no git refs; tags remain the way to protect a state from garbage collection.
+
+**Storage and sync.** Records live one per line in `.knit/snapshots/<project>.snapshots.jsonl`, which is append-only and the source of truth. Each record also becomes one `project.snapshot` event in the project history ledger; that event carries the whole record, so `knit sync push --history` and `knit sync pull --history` move snapshots with no extra flag, and a pull adds the records it receives to the local file. Records whose ids do not match their content are skipped on import. `knit doctor` checks that every record hashes to its own ids and that its parents exist.
+
+**Limits.** A snapshot says which commits were together, not that they work together; that is what checks and tags are for. It does not make landing atomic. Commits pushed outside Knit are not ordered; they show up as a larger step in the next record. Lane branches (staging, preproduction) have no snapshots. `knit land apply --from-artifact` does not record one, and the hold on bundle bases only sees landings running on this machine.
 
 ### Views
 

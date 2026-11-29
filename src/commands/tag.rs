@@ -146,8 +146,14 @@ pub(crate) fn create_tag_set_on(
     }
 
     let evidence = collect_ci_evidence(active, indexes, &targets, &pins);
-    let message = build_annotation(active, name, note, indexes, &targets, &pins, &evidence);
+    let mut message = build_annotation(active, name, note, indexes, &targets, &pins, &evidence);
     print_honesty_warnings(active, indexes, &pins, &evidence);
+    // A tag names a project snapshot: the same pins, plus every project
+    // repository this bundle does not track.
+    let snapshot = tag_snapshot(active, &targets, &pins);
+    if let Some(snapshot) = &snapshot {
+        message.push_str(&format!("\nsnapshot: {}", snapshot.state_id));
+    }
 
     if !no_git {
         create_local_tags(&targets, &pins, name, &message)?;
@@ -160,13 +166,14 @@ pub(crate) fn create_tag_set_on(
             sha: sha.clone(),
         })
         .collect();
-    let node = BundleNode::tag_created(
+    let mut node = BundleNode::tag_created(
         node_id("tag"),
         now_iso(),
         name.to_string(),
         message,
         commit_refs,
     );
+    node.snapshot = snapshot;
     let node_ref = node.id.clone();
     active.bundle.nodes.push(node);
     active.bundle.head_node_id = active.bundle.nodes.last().map(|node| node.id.clone());
@@ -207,6 +214,52 @@ pub(crate) fn create_tag_set_on(
         super::push::PushForce::No,
     )?;
     Ok(())
+}
+
+/// Record (or reuse) the project snapshot a tag names. The tag's own pins are
+/// handed over so both describe the same commits. Best-effort: a tag is still
+/// a tag without it, so a failure warns and the tag goes ahead. Bundles
+/// outside a project have no snapshots.
+fn tag_snapshot(
+    active: &ActiveBundle,
+    targets: &[TagTarget],
+    pins: &[(String, String)],
+) -> Option<crate::model::NodeSnapshot> {
+    let project_id = super::snapshot::bundle_project_id(&active.root, &active.bundle)?;
+    let project = super::project::load_project_by_id(&active.root, &project_id).ok()?;
+    // A pin speaks for the project's base only when the bundle tagged that
+    // same branch on origin (or the local base of a repo without one).
+    let known: BTreeMap<String, String> = pins
+        .iter()
+        .filter(|(repo_id, _)| {
+            let target = targets.iter().find(|target| &target.repo_id == repo_id);
+            let entry = project.repos.iter().find(|entry| &entry.id == repo_id);
+            matches!((target, entry), (Some(target), Some(entry))
+                if target.base_branch == entry.base_branch
+                    && (!target.has_origin || target.remote == "origin"))
+        })
+        .cloned()
+        .collect();
+    let mut cause = crate::snapshot::SnapshotCause::observed();
+    cause.bundle_id = Some(active.bundle.id.clone());
+    match super::snapshot::record(&active.root, &project_id, cause, &BTreeMap::new(), &known) {
+        Ok(recorded) => {
+            for warning in &recorded.warnings {
+                crate::human!("{} {warning}", out::warn("warning:"));
+            }
+            Some(crate::model::NodeSnapshot {
+                state_id: recorded.snapshot.state_id,
+                exact: None,
+            })
+        }
+        Err(error) => {
+            crate::human!(
+                "{} the tag is not linked to a project snapshot: {error:#}",
+                out::warn("warning:")
+            );
+            None
+        }
+    }
 }
 
 /// Resume an interrupted tag set from its ledger node: recreate missing local

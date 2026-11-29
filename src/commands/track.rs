@@ -35,12 +35,13 @@ pub fn track_repos(
     } else {
         CheckoutMode::Worktree
     };
-    let plans = resolve_repo_plans(
+    let mut plans = resolve_repo_plans(
         repo_paths,
         base_override,
         checkout_mode,
         BundleBaseMode::FreshRemote,
     )?;
+    hold_bases_during_landing(&active, &mut plans, BundleBaseMode::FreshRemote);
     apply_repo_plans(&mut active, plans, materialize)?;
     // Persist the fully materialized artifact before printing the AGENTS.md
     // summary, so a SIGPIPE on that final write can no longer drop the recorded
@@ -84,6 +85,7 @@ pub fn track_repo_selectors(
     }
     ensure_unique_paths(&plans)?;
     reject_already_tracked_paths(&active, &plans)?;
+    hold_bases_during_landing(&active, &mut plans, base_mode);
     apply_repo_plans(&mut active, plans, materialize)?;
     // Persist the fully materialized artifact before printing the AGENTS.md
     // summary, so a SIGPIPE on that final write can no longer drop the recorded
@@ -106,7 +108,7 @@ pub fn track_project_repos(
     // Resolve and fetch every base before recording any repo. A failure leaves
     // the bundle empty, so start_bundle can roll it back without orphaning
     // branches or partially materialized worktrees.
-    let plans = std::thread::scope(|scope| {
+    let mut plans = std::thread::scope(|scope| {
         let handles: Vec<_> = repos
             .iter()
             .cloned()
@@ -120,7 +122,82 @@ pub fn track_project_repos(
             .collect::<Result<Vec<_>>>()
     })?;
     ensure_unique_paths(&plans)?;
+    hold_bases_during_landing(active, &mut plans, base_mode);
     apply_repo_plans(active, plans, materialize)
+}
+
+/// A landing merges its repositories one after another. A bundle created in
+/// the middle would start from a mix: some bases already merged, others not.
+/// While a landing of this project is in flight, the repositories it merges
+/// start from the last recorded project snapshot instead of the fresh tip.
+///
+/// Only a fresh-remote start is held: `--offline` and `--from-local-base` name
+/// the base the user wants.
+fn hold_bases_during_landing(
+    active: &crate::store::ActiveBundle,
+    plans: &mut [RepoPlan],
+    base_mode: BundleBaseMode,
+) {
+    if base_mode != BundleBaseMode::FreshRemote {
+        return;
+    }
+    let Some(project_id) =
+        crate::commands::snapshot::bundle_project_id(&active.root, &active.bundle)
+    else {
+        return;
+    };
+    let Some(landing) = crate::commands::land::v2::landing_in_flight(&project_id) else {
+        return;
+    };
+    let Ok(snapshots) = crate::snapshot::load_snapshots(&active.root, &project_id) else {
+        return;
+    };
+    let Some(newest) = crate::snapshot::latest(&snapshots) else {
+        return;
+    };
+    let Ok(project) = crate::commands::project::load_project_by_id(&active.root, &project_id)
+    else {
+        return;
+    };
+    for plan in plans {
+        // The checkout must be the project's own repository of that id, not
+        // another clone that happens to share its directory name.
+        let is_project_repo = project.repos.iter().any(|entry| {
+            let path = PathBuf::from(&entry.path);
+            let path = if path.is_absolute() {
+                path
+            } else {
+                active.root.join(path)
+            };
+            entry.id == plan.desired_id && same_path(&path.to_string_lossy(), &plan.path)
+        });
+        let merging = landing
+            .repos
+            .as_ref()
+            .is_none_or(|repos| repos.contains(&plan.desired_id));
+        let Some(pin) = newest.pin(&plan.desired_id) else {
+            continue;
+        };
+        // Hold only on a commit the fresh tip descends from: a base that was
+        // rewritten since the snapshot is not something to start from.
+        if !is_project_repo
+            || !merging
+            || pin.base_branch != plan.base_branch
+            || pin.sha == plan.base_sha
+            || !crate::git::is_ancestor(Path::new(&plan.path), &pin.sha, &plan.base_sha)
+        {
+            continue;
+        }
+        println!(
+            "{}: {} a landing is merging this repository now; starting from snapshot {} ({}) instead of the fresh tip {}.",
+            out::repo(&plan.desired_id),
+            out::warn("held:"),
+            newest.state_id,
+            crate::ids::short_sha(&pin.sha),
+            crate::ids::short_sha(&plan.base_sha)
+        );
+        plan.base_sha = pin.sha.clone();
+    }
 }
 
 fn apply_repo_plans(
@@ -175,11 +252,9 @@ fn apply_repo_plans(
     }
 
     let now = now_iso();
-    active.bundle.nodes.push(BundleNode::repos_added(
-        node_id("repo"),
-        now.clone(),
-        touched_repo_ids.clone(),
-    ));
+    let mut added = BundleNode::repos_added(node_id("repo"), now.clone(), touched_repo_ids.clone());
+    added.snapshot = base_snapshot(active);
+    active.bundle.nodes.push(added);
     active.bundle.head_node_id = active.bundle.nodes.last().map(|node| node.id.clone());
     active.bundle.updated_at = now_iso();
 
@@ -208,6 +283,14 @@ fn apply_repo_plans(
     active.bundle.updated_at = now_iso();
 
     Ok(())
+}
+
+/// The project snapshot the bundle's bases came from, when the project has
+/// one. Reads local files only.
+fn base_snapshot(active: &crate::store::ActiveBundle) -> Option<crate::model::NodeSnapshot> {
+    let project_id = crate::commands::snapshot::bundle_project_id(&active.root, &active.bundle)?;
+    let snapshots = crate::snapshot::load_snapshots(&active.root, &project_id).ok()?;
+    crate::commands::snapshot::base_snapshot_for(&snapshots, &active.bundle)
 }
 
 fn resolve_repo_plans(

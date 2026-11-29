@@ -880,6 +880,22 @@ pub struct BundleNode {
     pub commits: Vec<CommitRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repo_changes: Vec<RepoChange>,
+    /// The project snapshot this node refers to. On `feature.landed`: the
+    /// state the landing produced. On `tag.created`: the state the tag names.
+    /// On `repo.added`: the state the added repositories' bases came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<NodeSnapshot>,
+}
+
+/// A pointer from a bundle node to a project snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeSnapshot {
+    pub state_id: String,
+    /// On `repo.added` only: whether every repository in the bundle starts
+    /// from exactly the commit that snapshot pins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -973,6 +989,7 @@ impl BundleNode {
             revert_verification: None,
             commits: Vec::new(),
             repo_changes: Vec::new(),
+            snapshot: None,
         }
     }
 

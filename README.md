@@ -76,6 +76,7 @@ The [quickstart](docs/quickstart.md) walks this loop end to end with two toy rep
 - **Parallel by construction.** The same repo can sit in many bundles at once, each on its own branch and generated worktree. Run one coding agent per bundle — they cannot collide, and each bundle worktree root carries its own `AGENTS.md` so agents wake up oriented.
 - **An append-only ledger, not just branches.** Every bundle is a JSON artifact recording commits, observed changes, check verdicts, landings, and reverts. Other tools read it; nothing is locked in a database.
 - **Verdicts you can trust.** `knit check` pins pass/fail to the exact per-repo commits it ran against — a verdict goes stale the moment the bundle moves, and projects can require green-and-fresh checks before landing. With five agent bundles in flight, "which one is ready?" has a ledger answer, not a chat claim.
+- **One id for the whole system.** Every terminal landing records a snapshot: the base commit of every project repo, as one set with one id. `knit snapshot` shows the newest, `knit snapshot diff` shows what moved between two, and each bundle records the snapshot it started from.
 - **Known-good markers across repos.** After landing and verifying the configured project bases, `knit tag` pins those bases as one immutable named set — the whole-system snapshot a monorepo gets from a single SHA — recorded on the ledger and exported as plain git tags any host, CI, or clone can read.
 - **Local-first, remote optional.** Everything works against plain git repos. A compatible hosted remote, such as [Svartal](https://svartal.com), can add dashboards, history sync and `knit clone` to rebuild a workspace anywhere. Once one is configured, `knit push`, publish and land upload the bundle artifact and project history to it.
 
@@ -87,6 +88,7 @@ The [quickstart](docs/quickstart.md) walks this loop end to end with two toy rep
 - **Ledger** — append-only node chain inside the bundle; undo is `knit revert`, outside commits fold in via `knit sync`.
 - **Publish/land vs merge** — PRs landed as a set when you have a code host; `knit merge` into a local target branch, in Knit's own checkouts, when you don't.
 - **Checks** — named verdicts recorded on the ledger, pinned to exact heads; optionally gate landing.
+- **Snapshots** — the state of every project base after a landing, recorded as one set with one id.
 - **Tags** — immutable cross-repo known-good markers pinning the configured bases after landing, exported as `knit/<name>` git tags.
 
 The full versions live in the [quickstart](docs/quickstart.md#concepts) and the [reference](docs/reference.md).

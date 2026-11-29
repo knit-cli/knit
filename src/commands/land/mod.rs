@@ -460,6 +460,7 @@ fn finish_successful_land(
     } else {
         archive_landed_bundle(active, options.keep_worktrees)?
     };
+    record_landing_snapshot(active);
     crate::commands::remote::sync_active_bundle_to_remote_if_enabled(
         active,
         options.remote,
@@ -474,6 +475,42 @@ fn finish_successful_land(
         options.no_remote,
     );
     Ok(())
+}
+
+/// Record the project state a legacy (schema 0.1) landing produced. The
+/// landing has already merged and archived, so a failure warns and never
+/// fails the command.
+fn record_landing_snapshot(active: &mut ActiveBundle) {
+    let Some(run_id) = active
+        .bundle
+        .nodes
+        .iter()
+        .rev()
+        .find(|node| node.node_type == "feature.landed")
+        .and_then(|node| node.run_id.clone())
+    else {
+        return;
+    };
+    let recorded = crate::commands::snapshot::record_for_landing(
+        &active.root,
+        &mut active.bundle,
+        &run_id,
+        None,
+    )
+    .and_then(|recorded| {
+        if recorded.is_some() {
+            save_active_bundle(active)?;
+        }
+        Ok(recorded)
+    });
+    match recorded {
+        Ok(Some(recorded)) => crate::commands::snapshot::print_landing_result(&recorded),
+        Ok(None) => {}
+        Err(error) => crate::human!(
+            "{} the landing succeeded, but its project snapshot was not recorded: {error:#}\n  Record the current state with `knit snapshot record`.",
+            out::warn("warning:")
+        ),
+    }
 }
 
 /// `knit tag` pins each repo's configured base branch, so it can only speak
