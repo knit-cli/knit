@@ -142,6 +142,14 @@ knit sync pull --history             # download recorded history from a sync rem
 `knit history list` remains available as a flat event listing for compatibility.
 It uses the same indexed query engine and does not implicitly refresh history.
 
+Because inspection never refreshes, `knit log --all` can be behind: a workspace
+that has landed work and never refreshed answers "No history entries matched."
+When the commit a repository's configured base points at is not in the recorded
+ledger, `knit log --all` says so on stderr after the listing, names those
+repositories and points at `knit history refresh`. The check is one
+`git rev-parse` per repository and writes nothing. It covers the `base`,
+`base-and-ongoing` and `activity` scopes, and `--json` output never carries it.
+
 ## Hosted history
 
 The project's History page accepts the same Boolean expressions as `--query`.

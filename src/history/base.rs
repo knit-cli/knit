@@ -23,13 +23,7 @@ pub(super) fn events(
         } else {
             root.join(checkout)
         };
-        // Never substitute a feature checkout's HEAD or an unpushed local base
-        // for the configured remote base. Refresh is deliberately offline.
-        let reference = if repo.remote.is_some() {
-            format!("refs/remotes/origin/{}", repo.base_branch)
-        } else {
-            format!("refs/heads/{}", repo.base_branch)
-        };
+        let reference = observed_reference(&repo);
         if !checkout.exists() {
             continue;
         }
@@ -62,14 +56,7 @@ pub(super) fn events(
             let [sha, parents, occurred_at, message] = <[&str; 4]>::try_from(columns).unwrap();
             events.push(HistoryEvent {
                 schema_version: HISTORY_EVENT_SCHEMA_VERSION.into(),
-                event_id: history_event_id(&[
-                    project_id,
-                    &repo.id,
-                    repo.remote.as_deref().unwrap_or(""),
-                    &repo.base_branch,
-                    "base.commit",
-                    sha,
-                ]),
+                event_id: event_id(project_id, &repo, sha),
                 project_id: project_id.into(),
                 kind: "base.commit".into(),
                 bundle_id: None,
@@ -94,6 +81,68 @@ pub(super) fn events(
         }
     }
     Ok(events)
+}
+
+/// Never substitute a feature checkout's HEAD or an unpushed local base for the
+/// configured remote base. Refresh is deliberately offline.
+fn observed_reference(repo: &crate::model::ProjectRepoEntry) -> String {
+    if repo.remote.is_some() {
+        format!("refs/remotes/origin/{}", repo.base_branch)
+    } else {
+        format!("refs/heads/{}", repo.base_branch)
+    }
+}
+
+fn event_id(project_id: &str, repo: &crate::model::ProjectRepoEntry, sha: &str) -> String {
+    history_event_id(&[
+        project_id,
+        &repo.id,
+        repo.remote.as_deref().unwrap_or(""),
+        &repo.base_branch,
+        "base.commit",
+        sha,
+    ])
+}
+
+/// The `base.commit` event a refresh would record for the commit each
+/// repository's configured base points at now, by repository id. One
+/// `rev-parse` per repository and no writes, so an inspection command can tell
+/// whether the recorded base ledger is behind without refreshing it.
+pub(super) fn tip_event_ids(root: &Path, project_id: &str) -> Result<Vec<(String, String)>> {
+    let path = project_path(root, project_id);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let project: crate::model::KnitProject = crate::store::read_json(&path)?;
+    let observing = !matches!(
+        project
+            .history
+            .as_ref()
+            .and_then(|history| history.base_commit_depth),
+        Some(crate::model::BaseCommitDepth::Count(0))
+    );
+    if !observing {
+        return Ok(Vec::new());
+    }
+    let mut tips = Vec::new();
+    for repo in project.repos {
+        let checkout = PathBuf::from(&repo.path);
+        let checkout = if checkout.is_absolute() {
+            checkout
+        } else {
+            root.join(checkout)
+        };
+        if !checkout.exists() {
+            continue;
+        }
+        let reference = observed_reference(&repo);
+        let Ok(head) = crate::git::git_output(&checkout, ["rev-parse", "--verify", &reference])
+        else {
+            continue;
+        };
+        tips.push((repo.id.clone(), event_id(project_id, &repo, head.trim())));
+    }
+    Ok(tips)
 }
 
 /// All lifecycle states contribute. A repo added later records its base in the
