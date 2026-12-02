@@ -2,33 +2,33 @@
 Hash: SHA256
 
 Architectures: amd64 arm64
-Date: Sun, 29 Nov 2026 16:30:14 +0000
+Date: Wed, 02 Dec 2026 12:41:13 +0000
 Description: Knit Linux packages
 Label: Knit
 Origin: Knit
 MD5Sum:
- b62b1dfad8def83ceb6f74778fc38bd6            41440 Packages
- 3d3d0d2ffa14eca9a01f7d06e2efbb77             8130 Packages.gz
+ e954b3e9d965c29855891ac19eff16bd            42560 Packages
+ 31cf9f846912883b1ab57ebb79fd6f91             8338 Packages.gz
 SHA1:
- b1b4a0d2f7426a11be48f6b2c33611342bbe4c1f            41440 Packages
- 140ce4386b8c76e27604bfa159e9cc787ae445e2             8130 Packages.gz
+ 7ad757ada89c622fe349f757c99719ce8d3de76a            42560 Packages
+ 1d6aae5b5d79f9bb3be4ed5a6bd8dc28e056dc9f             8338 Packages.gz
 SHA256:
- 72e50e14f26a093771f66970c5422fcf8fdc8a363485f973a8e70a38e81134e2            41440 Packages
- a1bf916c561dc411a59d5db7fe546df070c5e9eb66bc3718efdc6b1d48934cc4             8130 Packages.gz
+ 6420cc046c1a61f7ab2886967092f58952aa5a7d20da1f1aefc7da8102209f79            42560 Packages
+ 95408d0b40135efb6283a068ef5abae08ef50147e7b145e4dcee232f93c9e4b4             8338 Packages.gz
 SHA512:
- abd33d87f80d60cf23e03073119bb4e6d0e87daf089d9949f78c3e6e891237e60e125751af504205b102ae9c3266731795cb31dab3b6b779f944697f57c88228            41440 Packages
- 0fc29b751b0ca2efd6a993cdc67f19a0c4ba81fb2d088fadce1edd1cabf417b7aa33854c51bba21c1f0fa3172430425b075ed657920846971b29850cbfe00279             8130 Packages.gz
+ 3ac782f9efcdc18c5a8f7dc962d14469dea614756abbc036511e8315ec91c7c3f385c308ccdb655b96a63f56e11a3826f84fe8fe2511a65724b89733c5f9364c            42560 Packages
+ 9fecd20562d6a0f3eb27243f04cb5986710d207e47a95f92b15a3978a49556e0237201f1936cfadda5b2904d614be5443b8c5fffeffb7357909d5e3f4faa78dd             8338 Packages.gz
 -----BEGIN PGP SIGNATURE-----
 
-iQGzBAEBCAAdFiEEhz5ZEKtVy6IU5ffyJYw7sWPsC5oFAmsMUxYACgkQJYw7sWPs
-C5pinwwApK3kZOrBDKy8cgP4nZODOaJBXlhehOOeEreTXZ2ZWZrmLLuF1Ih95uyO
-y/rHT1GJFsU2zzhcHuXBtLXxNZf1LgWDk0wM02q0jK/NvC4Suy/yp6c1o9Akg0XX
-TBh0Rg1sAbBecIXiZHdW/1avJb+VpVHoyiC13lksyCDblp75zCs8y9O7onyLprkW
-sO5xpfPYSYrEKrZ6AJp4Z0WJxJiBu6T+XP9n3mQsPpwEnSIRhQ/mgCUeVNKWWpdN
-chEKSXuwkT4E4YtlKd/dJlMmc7ngI0YHNOWs0KwN3Jf1koRoDpuflg9aK+5CtCn0
-o8ngP0HsgSDcRu0W24Jg7XHwwCGXmLvOEeZMNxMnXNpLQ/LWGvcrnOksjPoIiQT+
-6eB/HMjl6w0cNf1CcF2za5Rw4LbeIAxJOsUMro98wBAfaNoRBadywCuNS0sdBdCV
-1pG3QnqWKQoqZ4ygPDKd3JaVLqGZL1ULaGQ5GjtuPaDmd5Ky4YyQxFeOh4Bm6TcW
-wjuyvQzb
-=2AA5
+iQGzBAEBCAAdFiEEhz5ZEKtVy6IU5ffyJYw7sWPsC5oFAmsQEekACgkQJYw7sWPs
+C5qBPAv+IkmNfcHKiv+4RTpIGaUN0QtjM4CDnjVhVCpeSZl3Qtz/xaAatQe8Er0B
+WdJHXRyCBoi+ijpVaU986sPeBb7kKuuFwRrjvWn43atGeiGnhyAknP4szb5KnKs+
+nNZHerC/XYnWCv6BVU+L0fJnH8066du0RQQT+KFuWRyZmQXUY1bbI2n+gtV/+tsd
+9g9ZSM/tk4dYiHXnp8e1ox6Fi/7y3oKHJlACsCIRq8Hv7B1jhmf1qUjfbuV1lg3S
++LpACd7EsykYOhVMOBnyDqSEkLMjn1LrxndyvjNDOKL0LD3jeVpj7VWC9kRm5d+T
+a/+6at0KJ5yx3nqpNVrXJSV8RAwDVR8EoQD9BBVT6VdHpXwL1C2vAh5LRNS1J2Js
+mnPcN7J+nRi2P+pXgG1AAmTB8tDBI40TPkoYF4+iG3YqfPbpvG1LZxDsKdhxQ9h/
+mt1nFZxZiQt67LAUmmphFe9G1U+s9pwogw6qXjP+j3bIy30xNgica3JYAlU2fivQ
+aNqcqvfS
+=+Rj6
 -----END PGP SIGNATURE-----

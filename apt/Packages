@@ -1182,3 +1182,35 @@ Priority: optional
 Homepage: https://github.com/knit-cli/knit
 Description: Local-first CLI for coordinating cross-repo feature bundles
 
+Package: knit
+Version: 0.1.0~alpha.59
+Architecture: arm64
+Maintainer: Knit maintainers <knit-cli@users.noreply.github.com>
+Installed-Size: 20730
+Depends: git (>= 1:2.31), ca-certificates
+Filename: pool/knit_0.1.0-alpha.59_arm64.deb
+Size: 8445020
+MD5sum: 20104fdc455f404ffe35b569e117e757
+SHA1: 0c24c2a07a288bd8a935a5584413b16181b34df5
+SHA256: 7101ddd86aef254bee22f177ab1cdfa34d91c2e5e3b2852474135601a79d9d1b
+Section: default
+Priority: optional
+Homepage: https://github.com/knit-cli/knit
+Description: Local-first CLI for coordinating cross-repo feature bundles
+
+Package: knit
+Version: 0.1.0~alpha.59
+Architecture: amd64
+Maintainer: Knit maintainers <knit-cli@users.noreply.github.com>
+Installed-Size: 23071
+Depends: git (>= 1:2.31), ca-certificates
+Filename: pool/knit_0.1.0-alpha.59_amd64.deb
+Size: 8789512
+MD5sum: f6cc586cb4c73e68bbde8782fe398bf4
+SHA1: 90f97027dcddc1acfcee0a0901201f937d09018b
+SHA256: 9a9d74734a5abe53c54c9d24fcea41fd9834da45d101460865ed54a6d6869d33
+Section: default
+Priority: optional
+Homepage: https://github.com/knit-cli/knit
+Description: Local-first CLI for coordinating cross-repo feature bundles
+
