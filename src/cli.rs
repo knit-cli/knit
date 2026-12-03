@@ -1803,6 +1803,16 @@ pub enum LandCommand {
         /// environment variables) this machine does not meet.
         #[arg(long)]
         skip_requirements: bool,
+        /// First wait until every review the plan merges is ready: re-read its
+        /// live readiness until running checks finish and mergeability is known,
+        /// then apply. Stops at once on anything waiting cannot clear, such as a
+        /// failed check, a closed review, requested changes or a conflict.
+        #[arg(long, conflicts_with = "from_artifact")]
+        wait: bool,
+        /// How long --wait waits before giving up: seconds, or a value like
+        /// 90s, 45m, 2h or 1h30m. Defaults to 1h.
+        #[arg(long, value_name = "DURATION", requires = "wait", value_parser = crate::commands::land::parse_wait_timeout)]
+        timeout: Option<std::time::Duration>,
         /// Keep generated bundle worktrees after a successful land.
         #[arg(long = "keep-worktrees")]
         keep_worktrees: bool,

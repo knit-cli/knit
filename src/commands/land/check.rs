@@ -95,6 +95,8 @@ pub fn check_landing() -> Result<()> {
     let mut blocked = 0usize;
     let mut landed = 0usize;
     let mut upstream = 0usize;
+    // Blocked only by the host (checks running, mergeability being computed).
+    let mut host_held = 0usize;
     for (index, url) in &publications {
         let readiness = assess_landing_readiness(&active, &active.bundle.repos[*index], url);
         print_readiness_row(&readiness);
@@ -105,6 +107,9 @@ pub fn check_landing() -> Result<()> {
             upstream += 1;
         } else if readiness.blocked {
             blocked += 1;
+            if super::wait::only_the_host_holds(&readiness) {
+                host_held += 1;
+            }
         } else {
             ready += 1;
         }
@@ -136,6 +141,11 @@ pub fn check_landing() -> Result<()> {
     } else if blocked == 0 {
         println!(
             "{} when ready, run `knit land` then `knit land apply`.",
+            out::heading("Next:")
+        );
+    } else if blocked == host_held {
+        println!(
+            "{} only the host is still working; `knit land` then `knit land apply --wait` lands once it is done.",
             out::heading("Next:")
         );
     }

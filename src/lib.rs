@@ -837,6 +837,8 @@ pub fn run(cli: Cli) -> Result<()> {
                     no_remote,
                     skip_checks,
                     skip_requirements,
+                    wait,
+                    timeout,
                     keep_worktrees,
                     tag,
                     no_tag,
@@ -936,6 +938,9 @@ pub fn run(cli: Cli) -> Result<()> {
                             expected_plan_hash.as_deref(),
                             json,
                             no_cache,
+                            wait.then(|| {
+                                timeout.unwrap_or(commands::land::DEFAULT_WAIT_TIMEOUT)
+                            }),
                         )
                     }
                 },

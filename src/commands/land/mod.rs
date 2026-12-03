@@ -27,6 +27,7 @@ mod types;
 mod update;
 pub mod v2;
 mod validate;
+mod wait;
 
 pub use artifact::apply_land_from_artifact;
 pub use check::check_landing;
@@ -34,6 +35,8 @@ pub(crate) use check::{assess_landing_readiness, print_open_gates, print_readine
 pub(crate) use lanes::{normalize_lane_name, normalize_target_branch};
 pub(crate) use process::DEFAULT_COMMAND_TIMEOUT_SECONDS;
 pub use rollback::rollback_land_run;
+pub use wait::parse_wait_timeout;
+pub(crate) use wait::DEFAULT_TIMEOUT as DEFAULT_WAIT_TIMEOUT;
 
 use crate::advice;
 use crate::checkout::{checkout_dir, ensure_expected_branch};
@@ -262,6 +265,7 @@ pub fn land_default_destination() -> Result<()> {
         None,
         false,
         false,
+        None,
     )
 }
 
@@ -281,6 +285,7 @@ pub fn apply_land_plan(
     expected_plan_hash: Option<&str>,
     json_output: bool,
     no_cache: bool,
+    wait: Option<std::time::Duration>,
 ) -> Result<()> {
     if json_output {
         crate::output::route_human_lines_to_stderr();
@@ -316,6 +321,23 @@ pub fn apply_land_plan(
         if !skip_requirements {
             v2::refuse_local(&active, &raw)?;
         }
+        // The wait holds no lock and writes nothing. Afterwards the exact
+        // document read here is the one executed: a plan regenerated or edited
+        // while waiting is refused rather than landed unseen.
+        let inspected_hash = wait
+            .map(|timeout| -> Result<String> {
+                wait::wait_until_ready(&active, &raw, skip_checks, timeout)?;
+                let inspected = v2::canonical_hash(&raw);
+                if v2::canonical_hash(&read_json(&candidate)?) != inspected {
+                    bail!(
+                        "The landing plan {} changed while waiting, so nothing was landed. Inspect it with `knit land show --plan {}`, then apply again.",
+                        candidate.display(),
+                        candidate.display()
+                    );
+                }
+                Ok(inspected)
+            })
+            .transpose()?;
         let mut active = load_active_bundle_for_update()?;
         return v2::local_apply(
             &mut active,
@@ -333,12 +355,15 @@ pub fn apply_land_plan(
             }),
             skip_checks,
             json_output,
-            expected_plan_hash,
+            expected_plan_hash.or(inspected_hash.as_deref()),
             no_cache,
         );
     }
     if json_output {
         bail!("JSON apply requires a saved schema 0.2 plan");
+    }
+    if wait.is_some() {
+        bail!("--wait requires a saved schema 0.2 plan; regenerate it with `knit land plan --force`, inspect it, then apply.");
     }
     if expected_plan_hash.is_some() {
         bail!("--expected-plan-hash requires a saved schema 0.2 plan");

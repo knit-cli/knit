@@ -633,6 +633,7 @@ knit --bundle <b> push                # update open reviews after more commits
 knit --bundle <b> rebase              # replay onto the latest bases; on a conflict fix it, `git add`,
                                       #   `git rebase --continue` in that repo, then `knit --bundle <b> rebase --continue`
 knit --bundle <b> land                # plan merging the reviews; `knit --bundle <b> land apply` runs it
+knit --bundle <b> land apply --wait   # land once running checks pass; stops at once on a failed check
 knit --bundle <b> revert landed --apply --land  # undo landed work: revert PRs merged in reverse plan order;
                                       #   its final `Revert verified:` line is the proof, no separate checking
 knit log --all --scope activity       # past bundles and their per-repo commits; add --grep <text>, --repo <repo>

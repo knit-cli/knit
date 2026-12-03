@@ -842,6 +842,43 @@ if [ "$1" = "api" ]; then
       esac
   done
   endpoint_path="${endpoint%%\?*}"
+  # Scripted CI on a review's head commit: `ci-<repo>` holds one line per
+  # check-runs read (`pending`, `pass` or `fail`), the last line repeating.
+  # Without the file these endpoints stay unanswered, as they always were.
+  case "$endpoint_path" in
+    repos/acme/*/commits/*/check-runs|repos/acme/*/commits/*/status)
+      ci_repo="${endpoint_path#repos/acme/}"
+      ci_repo="${ci_repo%%/*}"
+      ci_file="$GH_FAKE_DIR/ci-$ci_repo"
+      if [ -f "$ci_file" ]; then
+        case "$endpoint_path" in
+          */status)
+            printf '{"statuses":[]}\n'
+            ;;
+          *)
+            ci="$(head -n 1 "$ci_file")"
+            if [ "$(wc -l < "$ci_file")" -gt 1 ]; then
+              tail -n +2 "$ci_file" > "$ci_file.next"
+              mv "$ci_file.next" "$ci_file"
+            fi
+            printf '%s\n' "$ci" >> "$GH_FAKE_DIR/ci-reads-$ci_repo"
+            # Something else changing while Knit waits, run once.
+            if [ -f "$GH_FAKE_DIR/ci-hook-$ci_repo" ]; then
+              mv "$GH_FAKE_DIR/ci-hook-$ci_repo" "$GH_FAKE_DIR/ci-hook-$ci_repo.ran"
+              sh "$GH_FAKE_DIR/ci-hook-$ci_repo.ran"
+            fi
+            case "$ci" in
+              pass) conclusion='"success"'; status=completed ;;
+              fail) conclusion='"failure"'; status=completed ;;
+              *) conclusion=null; status=in_progress ;;
+            esac
+            printf '{"check_runs":[{"name":"build","status":"%s","conclusion":%s}]}\n' "$status" "$conclusion"
+            ;;
+        esac
+        exit 0
+      fi
+      ;;
+  esac
   case "$endpoint_path" in
     repos/acme/*/pulls|repos/acme/*/pulls/*)
       pr_repo="${endpoint_path#repos/acme/}"
