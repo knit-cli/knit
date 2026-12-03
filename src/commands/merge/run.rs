@@ -80,6 +80,14 @@ pub(super) fn start_merge(
         let step = prepare_merge_step(root, &target_plan, repo, source_ref, fetch)?;
         run.steps.push(step);
     }
+    // Merge commits are authored with the git-config identity; refuse before
+    // the run is recorded or any repository is merged.
+    crate::author::require_identity(run.steps.iter().map(|step| {
+        (
+            &step.repo_id,
+            resolve_stored_path(root, &step.checkout_path),
+        )
+    }))?;
     write_json(&run_path, &run)?;
 
     apply_pending_merge_steps(root, &run_path, &mut run, target_plan.bundle_id().is_some())

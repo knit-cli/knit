@@ -550,6 +550,14 @@ fn preflight(
         }
     }
     super::branch_checkout::preflight(steps, roots, bundle, plan)?;
+    // Branch merges are authored locally with the git-config identity.
+    crate::author::require_identity(
+        steps
+            .iter()
+            .filter(|step| step["type"] == "merge_branch")
+            .filter_map(|step| step["repoId"].as_str())
+            .filter_map(|repo| roots.get(repo).map(|root| (repo, root))),
+    )?;
     for step in steps {
         if matches!(step["type"].as_str(), Some("merge_pr" | "merge_branch"))
             && !step["repoId"]

@@ -974,6 +974,8 @@ Before a branch push, including branch uploads required by artifact sync, Knit c
 
 Commits Knit creates (`commit` and `squash`) use the Git-config identity. Injected `GIT_AUTHOR_NAME` and `GIT_AUTHOR_EMAIL` are ignored for these commits, with one warning per process. Rebase and cherry-pick preserve each commit's original author.
 
+Commands that author new commits require `user.name` and `user.email` in git config for every repository they will commit in, and check this before they create the first commit: `knit commit` (and the checkpoint commit of `knit handoff out`), `knit squash`, the merge commits of `knit merge` and `knit land update`, the `merge_branch` steps of `knit land apply`, and the revert commits of `knit revert --apply`. Without both keys git would make up an identity from the operating-system user and the computer's host name, so these commands stop instead and name each repository that lacks them. A missing key in `knit push` and `knit publish create` reads `Configure user.name and user.email in git config before creating or pushing commits`, naming whichever keys are missing.
+
 `knit publish create` pushes the selected feature branches, creates or adopts their review objects, records publication metadata, and updates the managed cross-repo links. Publishing runs at most `KNIT_FORGE_JOBS` (default 4) repositories at a time. Transient forge failures are retried; a repository's failure does not stop the others, and the command reports failures with a nonzero exit status.
 
 When the configured sync remote reports a canonical web URL for the bundle, the managed section starts with `## Knit Bundle`, followed immediately by a generic `[View bundle](URL)` link. This section moves to the top of the PR description, ahead of any author prose. The CLI never derives that URL itself: it records the server-reported value under `syncTargets[].webUrl` (retained across pushes to a server that stops reporting it, dropped when the hosted identity changes) and omits the link entirely when no usable URL is known. Authors' text outside the managed block is preserved until its body file changes; repeated syncs replace the link cleanly without duplicates.
@@ -1467,6 +1469,8 @@ knit commit --all --dry-run                         # what would --all commit, r
 knit commit --all -m "Add capacity API" backend     # stage and commit backend only
 knit commit -m "Add capacity API" -r backend -r web # commit what is staged in backend and web only
 ```
+
+Before it commits anything, `knit commit` checks that every repository it is about to commit in has `user.name` and `user.email` in git config (any scope). Without them git would make up an identity from the operating-system user and the computer's host name, and that identity would go into the commits and the bundle's record. If any repository lacks them, nothing is committed in any repository and the error names each one with the missing keys and the `git config` commands to set them. With `--all`, the changes stay staged. This is the same identity `knit push` and `knit publish create` check outgoing commits against.
 
 The git commits are created sequentially, one repo at a time. Knit records them as one logical commit group in the bundle. Every repo commit gets the same logical message plus trailers:
 

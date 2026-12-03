@@ -32,6 +32,7 @@ pub(super) fn execute_run(
     run: &mut LandRun,
     run_path: &Path,
 ) -> Result<()> {
+    preflight_branch_merge_identity(active, plan)?;
     begin_execution()?;
     let waves = step_waves(&plan.steps, order)?;
 
@@ -454,6 +455,25 @@ fn execute_step(active: &ActiveBundle, plan: &LandPlan, step: &LandStep) -> Resu
         LandStepKind::Run => execute_run_command(active, step),
         LandStepKind::Deploy => execute_deployment(active, step),
     }
+}
+
+/// Branch merges are authored locally with the git-config identity; refuse
+/// before any step runs when a repository they merge in has none.
+fn preflight_branch_merge_identity(active: &ActiveBundle, plan: &LandPlan) -> Result<()> {
+    crate::author::require_identity(
+        plan.steps
+            .iter()
+            .filter(|step| step.step_type == LandStepKind::MergeBranch)
+            .filter_map(|step| step.repo_id.as_deref())
+            .filter_map(|repo_id| {
+                active
+                    .bundle
+                    .repos
+                    .iter()
+                    .find(|repo| repo.id == repo_id)
+                    .map(|repo| (repo_id, PathBuf::from(&repo.path)))
+            }),
+    )
 }
 
 /// Put the bundle's feature branch on a destination branch it passes through.

@@ -314,3 +314,187 @@ fn publication_uses_effective_named_target_and_rejects_missing_target() {
         "{error}"
     );
 }
+
+/// No system config either, so no scope supplies an identity and git would
+/// fall back to the operating-system user and host name.
+const NO_SYSTEM_CONFIG: &[(&str, &str)] = &[("GIT_CONFIG_NOSYSTEM", "1")];
+
+fn unset_identity(repo: &std::path::Path) {
+    git(repo, ["config", "--unset", "user.name"]);
+    git(repo, ["config", "--unset", "user.email"]);
+}
+
+fn head(checkout: &std::path::Path) -> String {
+    git(checkout, ["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+#[test]
+fn commit_refuses_before_any_repository_when_git_would_invent_an_identity() {
+    let root = unique_temp_dir();
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let (api, web, docs) = (root.join("api"), root.join("web"), root.join("docs"));
+    init_repo(&api, "api");
+    init_repo(&web, "web");
+    init_repo(&docs, "docs");
+    knit(&workspace, ["bundle", "identity"]);
+    for repo in [&api, &web, &docs] {
+        knit(&workspace, ["bundle", "add", repo.to_str().unwrap()]);
+    }
+    unset_identity(&web);
+    git(&docs, ["config", "--unset", "user.email"]);
+    let checkouts: Vec<_> = ["api", "web", "docs"]
+        .iter()
+        .map(|id| workspace.join(".knit/worktrees/identity").join(id))
+        .collect();
+    let before: Vec<_> = checkouts.iter().map(|c| head(c)).collect();
+    for checkout in &checkouts {
+        append_line(&checkout.join("app.txt"), "change");
+    }
+
+    let (out, err, ok) = knit_split_output(
+        &workspace,
+        &["commit", "--all", "-m", "Change"],
+        NO_SYSTEM_CONFIG,
+    );
+    assert!(!ok, "{out}\n{err}");
+    assert!(err.contains("git would make up an identity"), "{err}");
+    assert!(
+        err.contains("web: missing user.name and user.email"),
+        "{err}"
+    );
+    assert!(err.contains("docs: missing user.email"), "{err}");
+    assert!(!err.contains("api:"), "{err}");
+    assert!(err.contains("git config --global user.email"), "{err}");
+    // Nothing was committed anywhere, including the repository that has an
+    // identity, and the bundle records no commit group.
+    let after: Vec<_> = checkouts.iter().map(|c| head(c)).collect();
+    assert_eq!(before, after);
+    let bundle: serde_json::Value = serde_json::from_slice(
+        &fs::read(workspace.join(".knit/bundles/identity.bundle.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(bundle["commitGroups"]
+        .as_array()
+        .is_none_or(|groups| groups.is_empty()));
+
+    configure_git_user(&web);
+    configure_git_user(&docs);
+    let (out, err, ok) = knit_split_output(
+        &workspace,
+        &["commit", "--all", "-m", "Change"],
+        NO_SYSTEM_CONFIG,
+    );
+    assert!(ok, "{out}\n{err}");
+    for checkout in &checkouts {
+        assert_eq!(
+            git(checkout, ["show", "-s", "--format=%an <%ae>", "HEAD"]).trim(),
+            "Knit Smoke <knit@example.test>"
+        );
+    }
+}
+
+#[test]
+fn push_names_every_missing_identity_key() {
+    let f = Fixture::new();
+    f.foreign();
+    unset_identity(&f.root.join("repo"));
+    let (out, err, ok) =
+        knit_split_output(&f.workspace, &["push", "--no-remote"], NO_SYSTEM_CONFIG);
+    assert!(!ok, "{out}\n{err}");
+    assert!(
+        err.contains("Configure user.name and user.email in git config"),
+        "{err}"
+    );
+}
+
+#[test]
+fn merge_refuses_before_merging_when_git_would_invent_an_identity() {
+    let root = unique_temp_dir();
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let backend = root.join("backend");
+    init_repo(&backend, "backend");
+    git(&backend, ["branch", "staging"]);
+    knit(&workspace, ["bundle", "identity"]);
+    knit(&workspace, ["bundle", "add", backend.to_str().unwrap()]);
+    let checkout = workspace.join(".knit/worktrees/identity/backend");
+    append_line(&checkout.join("app.txt"), "feature");
+    knit(&workspace, ["commit", "--all", "-m", "Feature"]);
+    let staging = git(&backend, ["rev-parse", "staging"]);
+    unset_identity(&backend);
+
+    let (out, err, ok) = knit_split_output(
+        &workspace,
+        &["merge", "identity", "--into", "staging"],
+        NO_SYSTEM_CONFIG,
+    );
+    assert!(!ok, "{out}\n{err}");
+    assert!(
+        err.contains("backend: missing user.name and user.email"),
+        "{err}"
+    );
+    assert_eq!(git(&backend, ["rev-parse", "staging"]), staging);
+    let merge_worktree = workspace.join(".knit/merge-worktrees/staging/backend");
+    assert_eq!(git(&merge_worktree, ["rev-parse", "HEAD"]), staging);
+    assert!(fs::read_dir(workspace.join(".knit/merge-runs"))
+        .map(|entries| entries.count() == 0)
+        .unwrap_or(true));
+}
+
+#[test]
+fn land_update_refuses_before_merging_the_base_when_git_would_invent_an_identity() {
+    let f = Fixture::new();
+    f.commit("feature");
+    write_bundle_publications(&f.workspace, "identity", "OPEN");
+    let collaborator = f.root.join("repo-collaborator");
+    fs::write(collaborator.join("upstream.txt"), "upstream change").unwrap();
+    git(&collaborator, ["add", "upstream.txt"]);
+    git(&collaborator, ["commit", "-m", "Upstream change"]);
+    git(&collaborator, ["push", "origin", "main"]);
+    let before = head(&f.checkout);
+    unset_identity(&f.root.join("repo"));
+
+    let (out, err, ok) = knit_split_output(&f.workspace, &["land", "update"], NO_SYSTEM_CONFIG);
+    assert!(!ok, "{out}\n{err}");
+    assert!(
+        err.contains("repo: missing user.name and user.email"),
+        "{err}"
+    );
+    assert_eq!(head(&f.checkout), before);
+}
+
+#[test]
+fn squash_and_revert_refuse_before_committing_when_git_would_invent_an_identity() {
+    let f = Fixture::new();
+    f.commit("one");
+    f.commit("two");
+    knit(&f.workspace, ["revert", "HEAD"]);
+    let before = head(&f.checkout);
+    unset_identity(&f.root.join("repo"));
+
+    let (out, err, ok) = knit_split_output(
+        &f.workspace,
+        &["squash", "-m", "Combined"],
+        NO_SYSTEM_CONFIG,
+    );
+    assert!(!ok, "{out}\n{err}");
+    assert!(
+        err.contains("repo: missing user.name and user.email"),
+        "{err}"
+    );
+    assert_eq!(head(&f.checkout), before);
+
+    let (out, err, ok) = knit_split_output(
+        &f.workspace,
+        &["revert", "HEAD", "--apply"],
+        NO_SYSTEM_CONFIG,
+    );
+    assert!(!ok, "{out}\n{err}");
+    assert!(
+        err.contains("repo: missing user.name and user.email"),
+        "{err}"
+    );
+    assert_eq!(head(&f.checkout), before);
+    assert!(git(&f.checkout, ["status", "--short"]).trim().is_empty());
+}

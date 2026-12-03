@@ -82,6 +82,7 @@ fn commit_selected(
         }
         bail!(no_changes_message(selection));
     }
+    preflight_identity(&repos_to_commit)?;
 
     let group_id = commit_group_id();
     let created_at = now_iso();
@@ -224,6 +225,16 @@ fn run_commit(target: &CommitTarget, commit_message: &str) -> Result<CommitOutco
         detail,
         report,
     })
+}
+
+/// Refuse before any repository is committed when one of them has no git
+/// identity, so git never invents one and no commit group is left partial.
+fn preflight_identity(targets: &[CommitTarget]) -> Result<()> {
+    crate::author::require_identity(
+        targets
+            .iter()
+            .map(|target| (&target.repo_id, &target.worktree_abs)),
+    )
 }
 
 fn stage_all_tracked(active: &ActiveBundle, selection: Option<&[usize]>) -> Result<()> {
