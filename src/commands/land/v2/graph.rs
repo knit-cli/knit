@@ -329,6 +329,12 @@ pub(crate) fn validation(plan: &Value, bundle: Option<&Value>, project: Option<&
             {
                 bail!("cache requires a schema 0.2 plan");
             }
+            if plan["steps"]
+                .as_array()
+                .is_some_and(|steps| steps.iter().any(|step| step.get("requirements").is_some()))
+            {
+                bail!("requirements requires a schema 0.2 plan");
+            }
             for key in ["execution", "preflight", "integrationSources"] {
                 if plan.get(key).is_some() {
                     bail!("{key} requires a schema 0.2 plan with requiredExecutorVersion 0.4; a schema 0.1 plan would silently discard it");
@@ -517,6 +523,7 @@ pub(crate) fn validation(plan: &Value, bundle: Option<&Value>, project: Option<&
             if !v2 {
                 continue;
             }
+            super::requirements::validate(s)?;
             if let Some(interactive) = s.get("interactive") {
                 if !interactive.is_boolean()
                     || !matches!(s["type"].as_str(), Some("run" | "deploy"))

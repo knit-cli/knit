@@ -1799,6 +1799,10 @@ pub enum LandCommand {
         /// Land even when required checks are missing, red, or stale.
         #[arg(long)]
         skip_checks: bool,
+        /// Start even when steps declare requirements (programs, files,
+        /// environment variables) this machine does not meet.
+        #[arg(long)]
+        skip_requirements: bool,
         /// Keep generated bundle worktrees after a successful land.
         #[arg(long = "keep-worktrees")]
         keep_worktrees: bool,

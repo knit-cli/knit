@@ -836,6 +836,7 @@ pub fn run(cli: Cli) -> Result<()> {
                     remote,
                     no_remote,
                     skip_checks,
+                    skip_requirements,
                     keep_worktrees,
                     tag,
                     no_tag,
@@ -862,6 +863,9 @@ pub fn run(cli: Cli) -> Result<()> {
                                 anyhow::bail!(
                                     "requested destination differs from the exact saved plan"
                                 );
+                            }
+                            if !resume && !skip_requirements {
+                                commands::land::v2::refuse_artifact(plan, repo_roots.as_deref())?;
                             }
                             return commands::land::v2::apply_with_checks(
                                 plan,
@@ -923,6 +927,7 @@ pub fn run(cli: Cli) -> Result<()> {
                             &remote,
                             no_remote,
                             skip_checks,
+                            skip_requirements,
                             keep_worktrees,
                             tag,
                             no_tag,

@@ -137,7 +137,8 @@ knit land --target <branch>
 knit land plan [--provider github|gitlab|forgejo|bitbucket] [--out <path>] [--force]
 knit land check
 knit land update [--push] [--continue-merge] [repo-id-or-path...]
-knit land apply [--plan <path>] [--from-artifact <path>] [--out <path>] [--skip-checks] [--no-cache] [--keep-worktrees] [--remote <remote>]... [--no-remote] [--tag [<name>]] [--no-tag]
+knit land apply [--plan <path>] [--from-artifact <path>] [--out <path>] [--skip-checks] [--skip-requirements] [--no-cache] [--keep-worktrees] [--remote <remote>]... [--no-remote] [--tag [<name>]] [--no-tag]
+knit land remove <step>... [--plan <path>]
 knit land resume [--run <path>] [--remote <remote>]... [--no-remote]
 knit land unlock [--confirm-quiescent]
 knit land rollback [--run <path>] [--apply]
@@ -394,7 +395,28 @@ knit land recover --plan reviewed.land.json --run execution.run.json --from-arti
 
 A plan's `workflow` is either `{ "step": "id" }`, `{ "sequence": [...] }` or `{ "parallel": [...] }`. When supplied it determines execution edges; otherwise `steps[].needs` remains authoritative. Every step must occur exactly once in a workflow. Explicit group barriers and dependency waves are retained. `maxParallel` defaults to four; checkout and resource locks may further serialize a wave. `requires` records input-producing prerequisites that workflow edits cannot remove. Builds and deployments must follow their repository's merge and consume its recorded revision. Commands use detached pinned checkouts; source checkouts are not switched. `KNIT_LAND_INPUTS` contains prerequisite receipts, and `KNIT_CHECKOUT_<repo>` names their bound checkouts.
 
-Project `landing.deployments[]` supports `build`, `verify`, `label` and `recovery`; `landing.steps[]` adds explicit command operations. Target and lane overrides support the same recipes. `whenChanged` selects a recipe, while `needs` declares execution dependencies. A consumer repository can have a deployment triggered by another repository even when the consumer is absent from the bundle; it still needs a runner binding. Generation freezes the recipe and its source fingerprint. Target/lane plans have separate `<bundle>--<destination-hash>.land.json` files; the default destination retains `<bundle>.land.json`.
+Project `landing.deployments[]` supports `build`, `verify`, `label`, `recovery` and `requirements`; `landing.steps[]` adds explicit command operations. Target and lane overrides support the same recipes. `whenChanged` selects a recipe, while `needs` declares execution dependencies. A consumer repository can have a deployment triggered by another repository even when the consumer is absent from the bundle; it still needs a runner binding. Generation freezes the recipe and its source fingerprint. Target/lane plans have separate `<bundle>--<destination-hash>.land.json` files; the default destination retains `<bundle>.land.json`.
+
+#### Steps this machine cannot run
+
+Knit cannot tell what an arbitrary command needs, so a deployment, a `build` or `verify` command, or a `landing.steps[]` run step can declare it under `requirements`:
+
+```json
+{
+  "id": "deploy-svartal",
+  "repoId": "svartal",
+  "command": ["sh", "-c", "cd $KNIT_ROOT/svartal && deploy/hetzner/deploy.sh"],
+  "requirements": {
+    "programs": ["docker", "ssh"],
+    "files": ["~/.ssh/hetzner_deploy", "$KNIT_ROOT/svartal/deploy/hetzner/deploy.sh"],
+    "env": ["HCLOUD_TOKEN"]
+  }
+}
+```
+
+`programs` are names searched on `PATH` (the step's own `env.PATH` when it sets one), exactly as the run looks up a command; list paths under `files` instead. `files` must exist; each entry is absolute or starts with `~/` or a variable, and `$NAME`/`${NAME}` expand to what the step's command would see: `KNIT_ROOT`, `KNIT_BUNDLE`, `KNIT_REPO`, `KNIT_CHECKOUT_<repo>` for checkouts on this machine, the step's `env`, then the environment. `env` names variables that must be set and nonempty. Generation copies the declaration into the plan step; a deployment's `build` and `verify` steps inherit it unless they declare their own. Only `run` and `deploy` steps take it, and only in schema 0.2 plans.
+
+The check only looks: it never runs the step or any other program and never contacts a network. Its result is computed whenever it is shown and is never written to the plan or the run, which may be uploaded; the plan keeps the declaration as written. `knit land`, `knit land plan` and `knit land show` print `<step>: cannot run on this machine: ...` with everything missing, in the declared spelling, followed by the steps to take out. `knit land preflight` lists the same as errors, fails, and adds `machine: {valid, unrunnable: [{step, missing: {programs?, files?, env?}}]}` to its JSON. `knit land apply`, including `--from-artifact --plan` on a runner (whose `--repo-roots` bind `KNIT_CHECKOUT_<repo>`), refuses to start such a plan before any merge, naming the steps and the two ways out: `knit land remove <step>...` takes them out of the saved plan, or `--skip-requirements` starts anyway. `knit land resume` does not check again. A step without `requirements` is never marked and behaves as before.
 
 Library release order and conditional gates use one immutable plan and run:
 
@@ -547,7 +569,7 @@ knit land source --plan reviewed.land.json --repo api --branch compatibility --r
 
 The command resolves `origin/compatibility` to its exact current SHA (`--sha` refuses authoring when it moved), verifies the branch contains the reviewed bundle head, and writes a new plan carrying `integrationSources.api = {branch, sha}` plus `requiredExecutorVersion: "0.4"`. `--out` must not already exist, must differ from the input plan, and must not be a plan revision; saved revisions and run snapshots stay immutable, so selecting a different source authors another new plan. An existing run keeps its original plan hash and source pin. Conflicts between the integration branch and its target are not Knit's to merge away: the operator resolves them in their own compatibility flow — merging the destination into the compatibility branch or rebuilding it — re-authors the pin, and lands again. Landing never merges anything into a repository's feature branch to clear the way.
 
-`knit land preflight --plan selected.land.json --json` reports both halves of readiness without mutating anything: `structural` is the shared graph validation, deliberately distinct from the `live` half — fresh target tips, integration-source provenance, and, only when the plan opted into `preflight.mergeability: "all"`, the full conflict simulation. Without the policy every pending branch merge is still listed informationally; explicit integration sources still require provenance verification. The JSON report is `{valid, planHash, bundleId, structural, live, checks[], errors[], handoff}`, each check shaped `{repoId, sourceBranch, sourceSha, targetBranch, targetSha, status, conflicts[]}`; the exit status follows `valid`.
+`knit land preflight --plan selected.land.json --json` reports both halves of readiness without mutating anything: `structural` is the shared graph validation, deliberately distinct from the `live` half — fresh target tips, integration-source provenance, and, only when the plan opted into `preflight.mergeability: "all"`, the full conflict simulation. Without the policy every pending branch merge is still listed informationally; explicit integration sources still require provenance verification. The JSON report is `{valid, planHash, bundleId, structural, live, machine, checks[], errors[], handoff}`, each check shaped `{repoId, sourceBranch, sourceSha, targetBranch, targetSha, status, conflicts[]}`; the exit status follows `valid`.
 
 Executor 0.4 plans give commands an authoritative environment contract: `KNIT_LAND_ENVIRONMENT` names the environment being landed into (the lane name or the target branch), `KNIT_SOURCE_SHA` is the selected integration input — the pinned integration SHA, or the reviewed bundle head when no pin exists; distinct from the merge output — `KNIT_TARGET_BRANCH` is the repository's resolved merge destination for this plan, and `KNIT_REV` is the exact merged revision the step's checkout runs from. Recipe-provided values are applied first, so a recipe can supplement the environment but never rewrite the landing's own pins. The contract is authoritative for executor-0.4 plans only: older plans retain their previous handling of these four variables. `KNIT_DEPLOY_CHECKOUT` remains the actual command working directory resolved from the pinned checkout and recipe `cwd`; it already applies to older plans as well.
 

@@ -254,6 +254,7 @@ pub fn land_default_destination() -> Result<()> {
         false,
         false,
         false,
+        false,
         None,
         false,
         None,
@@ -271,6 +272,7 @@ pub fn apply_land_plan(
     remote: &[String],
     no_remote: bool,
     skip_checks: bool,
+    skip_requirements: bool,
     keep_worktrees: bool,
     tag: Option<String>,
     no_tag: bool,
@@ -308,6 +310,11 @@ pub fn apply_land_plan(
         if plan_path.is_none() || target_branch.is_some() || lane_name.is_some() {
             let typed: LandPlan = serde_json::from_value(raw.clone())?;
             ensure_requested_selection_matches_plan(&active, target_branch, lane_name, &typed)?;
+        }
+        // Before any merge: a step this machine cannot run would otherwise
+        // fail only after the reviews merged.
+        if !skip_requirements {
+            v2::refuse_local(&active, &raw)?;
         }
         let mut active = load_active_bundle_for_update()?;
         return v2::local_apply(
