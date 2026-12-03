@@ -16,6 +16,8 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+mod report;
+
 pub fn commit_staged(
     message: &str,
     stage_first: bool,
@@ -74,6 +76,7 @@ fn commit_selected(
     let repos_to_commit = repos_with_staged_changes(active, selection)?;
 
     if repos_to_commit.is_empty() {
+        report::print_not_committed(active, selection, &repos_to_commit);
         if !observed.is_empty() {
             save_active_bundle(active)?;
         }
@@ -122,6 +125,7 @@ fn commit_selected(
                     out::movement("committed"),
                     out::sha(short_sha(&outcome.sha))
                 );
+                report::print_committed(&outcome.report);
                 group_author.get_or_insert_with(|| outcome.author.clone());
                 commits.push(CommitRef {
                     repo_id: repo_id.clone(),
@@ -172,6 +176,7 @@ fn commit_selected(
     active.bundle.updated_at = now_iso();
     save_active_bundle(active)?;
 
+    report::print_not_committed(active, selection, &repos_to_commit);
     crate::human!(
         "{} {}",
         out::heading("Recorded commit group"),
@@ -192,6 +197,7 @@ struct CommitOutcome {
     sha: String,
     author: CommitAuthor,
     detail: Option<CommitDetail>,
+    report: report::Committed,
 }
 
 fn run_commit(target: &CommitTarget, commit_message: &str) -> Result<CommitOutcome> {
@@ -209,12 +215,14 @@ fn run_commit(target: &CommitTarget, commit_message: &str) -> Result<CommitOutco
     let author = commit_author(&target.worktree_abs, &sha)
         .with_context(|| format!("{}: failed to read commit author", target.repo_id))?;
     let detail = commit_details(&target.worktree_abs, std::slice::from_ref(&sha)).remove(&sha);
+    let report = report::committed(&target.worktree_abs, &target.before_sha, &sha);
     Ok(CommitOutcome {
         repo_index: target.repo_index,
         before_sha: target.before_sha.clone(),
         sha,
         author,
         detail,
+        report,
     })
 }
 

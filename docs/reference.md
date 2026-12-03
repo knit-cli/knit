@@ -1477,6 +1477,20 @@ Knit-Bundle: <bundle-id>
 
 The bundle records the full mapping from logical commit group to repo commit SHAs.
 
+After committing, `knit commit` prints one result per repository, so there is no need to run `git status` or `git log --stat` in each checkout to see what happened. Under each `<repo>: committed <sha>` line it prints what the commit changed, worded as `git show --shortstat` words it (against the first parent for a merge), and whether the checkout is clean or how many tracked changes and untracked files are still uncommitted. Every repository of the bundle that got no commit gets one line saying why: nothing changed, or changes that were not staged. The `Recorded commit group <id>` line stays last. When nothing at all is staged, the command still fails with `No staged changes found in tracked checkouts.` and prints the same per-repository lines first.
+
+```txt
+shared: committed 457bbea
+  2 files changed, 14 insertions(+), 3 deletions(-); checkout clean
+backend: committed e459061
+  1 file changed, 6 insertions(+); still uncommitted: 1 tracked change, 2 untracked files
+frontend: nothing committed, not staged: 1 tracked change (stage with `knit add`)
+docs: nothing to commit, checkout clean
+Recorded commit group kg_20261129_ee36b2
+```
+
+Untracked files are counted one by one, including those inside new directories. The lines keep these exact forms, so a program can read them; `knit commit` has no `--json` output.
+
 Set `knit config set stealth true` to keep Knit-created git commit messages to the logical message only. Stealth mode suppresses the `Knit-*` trailers in git commits and local revert commits; the bundle ledger still records the commit group, bundle id, revert target, author, and repo SHA mapping.
 
 `knit bundle remove <repo-id>...` removes repos from the bundle and appends a `repo.removed` node, tearing down their worktrees by default (`--keep-worktree` to only untrack, `--delete-branch` to also drop the feature branch, `--force` to discard dirty/unpushed work).

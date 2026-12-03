@@ -540,4 +540,115 @@ fn commit_names_its_reach_and_limits_itself_to_selected_repos() {
     let nothing = knit_fails(&workspace, ["commit", "-m", "Nothing", "frontend"]);
     assert!(nothing.contains("frontend: nothing to commit"), "{nothing}");
     assert!(nothing.contains("No staged changes found in the selected checkouts."));
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// After committing, `knit commit` says per repository what went into each
+/// commit and what is still uncommitted, and why a repository got no commit,
+/// so nobody has to run `git status` and `git log --stat` in each checkout.
+/// The existing `committed` and `Recorded commit group` lines keep their text.
+#[test]
+fn commit_reports_what_each_repo_committed_and_what_is_left() {
+    let root = unique_temp_dir();
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let repos = ["alpha", "beta", "gamma", "delta"].map(|name| root.join(name));
+    for repo in &repos {
+        init_repo(repo, repo.file_name().unwrap().to_str().unwrap());
+    }
+    knit(&workspace, ["bundle", "report"]);
+    let mut add = vec!["bundle".to_string(), "add".to_string()];
+    add.extend(repos.iter().map(|repo| repo.to_str().unwrap().to_string()));
+    knit(&workspace, add);
+    let checkout = |name: &str| workspace.join(".knit/worktrees/report").join(name);
+
+    // alpha: one staged line, then an unstaged edit and an untracked file.
+    append_line(&checkout("alpha").join("app.txt"), "staged");
+    git(&checkout("alpha"), ["add", "app.txt"]);
+    append_line(&checkout("alpha").join("app.txt"), "not staged");
+    fs::write(checkout("alpha").join("notes.txt"), "scratch\n").unwrap();
+    // beta: everything staged, two files.
+    append_line(&checkout("beta").join("app.txt"), "beta change");
+    fs::write(checkout("beta").join("new.txt"), "one\ntwo\n").unwrap();
+    git(&checkout("beta"), ["add", "-A"]);
+    // gamma: changes, none staged. Every untracked file counts, not the dir.
+    append_line(&checkout("gamma").join("app.txt"), "gamma change");
+    fs::create_dir_all(checkout("gamma").join("new")).unwrap();
+    fs::write(checkout("gamma").join("new/a.txt"), "a\n").unwrap();
+    fs::write(checkout("gamma").join("new/b.txt"), "b\n").unwrap();
+    // delta: untouched.
+
+    let output = knit(&workspace, ["commit", "-m", "Report what was committed"]);
+    let lines: Vec<&str> = output.lines().collect();
+    let alpha = lines
+        .iter()
+        .position(|line| line.starts_with("alpha: committed "))
+        .unwrap_or_else(|| panic!("{output}"));
+    assert_eq!(
+        lines[alpha + 1],
+        "  1 file changed, 1 insertion(+); still uncommitted: 1 tracked change, 1 untracked file",
+        "{output}"
+    );
+    let beta = lines
+        .iter()
+        .position(|line| line.starts_with("beta: committed "))
+        .unwrap_or_else(|| panic!("{output}"));
+    assert_eq!(
+        lines[beta + 1],
+        "  2 files changed, 3 insertions(+); checkout clean",
+        "{output}"
+    );
+    assert!(
+        lines.contains(
+            &"gamma: nothing committed, not staged: 1 tracked change, 2 untracked files (stage with `knit add`)"
+        ),
+        "{output}"
+    );
+    assert!(
+        lines.contains(&"delta: nothing to commit, checkout clean"),
+        "{output}"
+    );
+    assert!(
+        lines.last().unwrap().starts_with("Recorded commit group "),
+        "{output}"
+    );
+
+    // Nothing staged anywhere: the run fails as before, and says per repo why.
+    let nothing = knit_fails(&workspace, ["commit", "-m", "Nothing staged"]);
+    assert!(nothing.contains("No staged changes found in tracked checkouts."));
+    assert!(
+        nothing
+            .contains("alpha: nothing committed, not staged: 1 tracked change, 1 untracked file"),
+        "{nothing}"
+    );
+    assert!(
+        nothing.contains("beta: nothing to commit, checkout clean"),
+        "{nothing}"
+    );
+
+    // --all stages everything, so every committed checkout ends clean.
+    let all = knit(&workspace, ["commit", "--all", "-m", "Commit the rest"]);
+    assert!(
+        all.contains("alpha: committed ") && all.contains("gamma: committed "),
+        "{all}"
+    );
+    assert!(
+        all.contains("  2 files changed, 2 insertions(+); checkout clean"),
+        "{all}"
+    );
+    assert!(
+        all.contains("  3 files changed, 3 insertions(+); checkout clean"),
+        "{all}"
+    );
+    assert!(
+        all.contains("beta: nothing to commit, checkout clean"),
+        "{all}"
+    );
+    assert!(
+        !all.contains("still uncommitted") && !all.contains("not staged"),
+        "{all}"
+    );
+
+    fs::remove_dir_all(root).unwrap();
 }

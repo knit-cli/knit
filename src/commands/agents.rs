@@ -120,6 +120,10 @@ repo would commit without staging or committing.
 reviews. `knit publish create --dry-run` shows each review's title, body and draft
 choice; `PR-<repo>.md` or `PR.md` in this directory becomes the review body.
 
+`knit commit` prints, for each repo, what its commit changed and whether the
+checkout is clean or what is still uncommitted, and why a repo got no commit;
+there is no need to follow it with `git status` or `git log --stat` per repo.
+
 {teamwork_section}
 Before editing a path that may have cross-repo coupling, ask Knit which prior bundle work touched it:
 
