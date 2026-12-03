@@ -142,8 +142,13 @@ knit sync pull --history             # download recorded history from a sync rem
 `knit history list` remains available as a flat event listing for compatibility.
 It uses the same indexed query engine and does not implicitly refresh history.
 
-Because inspection never refreshes, `knit log --all` can be behind: a workspace
-that has landed work and never refreshed answers "No history entries matched."
+Landings record the base commits they create (see
+[Base ledger and open bundles](#base-ledger-and-open-bundles)), so
+`knit log --all` lists a `knit merge --push` or `knit land apply` right after it
+ran. Because inspection never refreshes, `knit log --all` can still be behind
+when commits reach a base some other way, such as a direct push or a review
+merged on the code host outside Knit: a workspace in that state that never
+refreshed answers "No history entries matched."
 When the commit a repository's configured base points at is not in the recorded
 ledger, `knit log --all` says so on stderr after the listing, names those
 repositories and points at `knit history refresh`. The check is one
@@ -273,6 +278,29 @@ never falls back to unpushed local commits. Inspection and refresh do not fetch;
 refresh Git explicitly when current remote state is needed. Shallow clones can
 only contribute the history they contain. The ledger preserves observations,
 including commits subsequently reverted or removed by a branch rewrite.
+
+Landings record base commits too, at the time they land, for each repository
+they landed in on its configured base branch. They use the same walk, bounds
+and event ids as a refresh, so a later refresh adds none of them again:
+
+- `knit merge <source> --into <base>` records once the merge is on the base:
+  after `--push` or `knit merge push` for a repository with a remote, or after
+  it moved the local base branch for a repository without one. An unpushed
+  merge in a repository with a remote is not on its base and is not recorded.
+- A local `knit land apply` or `knit land resume` records for every `merge_pr`
+  or `merge_branch` step that succeeded, even when a later step fails. The walk
+  also starts at the step's merged revision (the code host's merge commit for
+  a review, the pushed merge for a branch merge), which the run already reads
+  from the provider and fetches to pin the step, so a review merged on the code
+  host is recorded before anything fetches `origin/<baseBranch>`. Nothing is
+  fetched to record it; a revision that is not in the local repository is
+  skipped. A repository that lands through a contribution destination records
+  only what its cached `origin/<baseBranch>` already shows.
+
+Saved v0.1 plans, landings run from a bundle artifact, and landings into any
+other branch record no base commits; `knit history refresh` covers them. A
+landing that cannot record its base commits says so in a warning and still
+succeeds.
 
 Successful landing steps also record one `branch.landed` receipt per repository,
 with its destination and observed source head when available. Receipts survive

@@ -381,3 +381,89 @@ fn a_local_merge_target_is_left_alone_when_a_checkout_holds_it() {
 
     fs::remove_dir_all(root).unwrap();
 }
+
+/// Commit SHAs of the recorded `base.commit` events, read without refreshing.
+fn base_commits(workspace: &std::path::Path) -> Vec<String> {
+    let output = knit(workspace, ["log", "--all", "--json"]);
+    let groups: Vec<Value> = serde_json::from_str(&output).unwrap();
+    groups
+        .iter()
+        .flat_map(|group| group["events"].as_array().unwrap())
+        .filter(|event| event["kind"] == "base.commit")
+        .map(|event| event["commit"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn project_bundle_with_file(workspace: &std::path::Path, title: &str, slug: &str, file: &str) {
+    knit(workspace, ["bundle", title, "--repo", "backend"]);
+    let checkout = workspace.join(format!(".knit/worktrees/{slug}/backend"));
+    fs::write(checkout.join(file), format!("{title}\n")).unwrap();
+    knit(&checkout, ["commit", "--all", "-m", title]);
+}
+
+/// A merge pushed into a repository's configured base records the base commits
+/// it created, so `knit log --all` lists the merge at once, says nothing about
+/// a ledger that is behind, and a later refresh records none of them again. A
+/// merge that was not pushed is not on the remote base and is not recorded
+/// until `knit merge push` puts it there.
+#[test]
+fn a_merge_pushed_into_the_base_records_its_base_commits() {
+    let root = unique_temp_dir();
+    let (remote, backend, _collaborator) = init_remote_repo(&root, "backend");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["init", "demo"]);
+    knit(
+        &workspace,
+        ["project", "add", "backend", backend.to_str().unwrap()],
+    );
+    let managed = workspace.join(".knit/merge-worktrees/main/backend");
+
+    project_bundle_with_file(&workspace, "First landing", "first-landing", "first.txt");
+    knit(
+        &workspace,
+        ["merge", "first-landing", "--into", "main", "--push"],
+    );
+    let first = git(&managed, ["rev-parse", "HEAD"]).trim().to_owned();
+    assert_eq!(git(&remote, ["rev-parse", "main"]).trim(), first);
+    assert!(base_commits(&workspace).contains(&first));
+    let (stdout, stderr, ok) = knit_split_output(&workspace, &["log", "--all", "--oneline"], &[]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("[base]"), "{stdout}");
+    assert!(!stderr.contains("history refresh"), "{stderr}");
+    let recorded = base_commits(&workspace);
+    knit(&workspace, ["history", "refresh"]);
+    assert_eq!(base_commits(&workspace), recorded);
+
+    project_bundle_with_file(&workspace, "Second landing", "second-landing", "second.txt");
+    knit(&workspace, ["merge", "second-landing", "--into", "main"]);
+    let second = git(&managed, ["rev-parse", "HEAD"]).trim().to_owned();
+    assert_ne!(second, first);
+    assert!(!base_commits(&workspace).contains(&second));
+    knit(&workspace, ["merge", "push"]);
+    assert_eq!(git(&remote, ["rev-parse", "main"]).trim(), second);
+    assert!(base_commits(&workspace).contains(&second));
+
+    // Recording is bookkeeping: a ledger it cannot read leaves the merge and
+    // its push standing, and the warning says how to catch up.
+    project_bundle_with_file(&workspace, "Third landing", "third-landing", "third.txt");
+    let ledger = workspace.join(".knit/history/demo.history.jsonl");
+    append_line(&ledger, "not a history event");
+    let (stdout, stderr, ok) = knit_split_output(
+        &workspace,
+        &["merge", "third-landing", "--into", "main", "--push"],
+        &[],
+    );
+    assert!(ok, "{stdout}{stderr}");
+    assert!(stdout.contains("Merged"), "{stdout}");
+    assert!(
+        stdout.contains("warning:") && stdout.contains("knit history refresh"),
+        "{stdout}"
+    );
+    assert_eq!(
+        git(&remote, ["rev-parse", "main"]),
+        git(&managed, ["rev-parse", "HEAD"])
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}

@@ -637,7 +637,7 @@ knit --bundle <b> land apply --wait   # land once running checks pass; stops at 
 knit --bundle <b> revert landed --apply --land  # undo landed work: revert PRs merged in reverse plan order;
                                       #   its final `Revert verified:` line is the proof, no separate checking
 knit log --all --scope activity       # past bundles and their per-repo commits; add --grep <text>, --repo <repo>
-knit log --all                        # commits on the base branches, once `knit history refresh` has recorded them
+knit log --all                        # commits on the base branches; landings record their own, `knit history refresh` the rest
 ```
 
 - Run bundle commands from the workspace root with `--bundle <b>`, or from inside a bundle worktree without

@@ -3682,6 +3682,9 @@ fn execute(
             }
         }
     };
+    if let Some((active, _)) = local.as_ref() {
+        super::base_commits::record(active, &journal.snapshot());
+    }
     let result = result.and_then(|()| {
         if !recovering && journal.snapshot()["status"] != "paused" {
             if let Some((active, options)) = local {
