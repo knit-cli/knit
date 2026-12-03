@@ -727,6 +727,8 @@ knit --bundle fix-a push --set-upstream
 
 Do not use bare `knit switch <bundle>` from the workspace root to recover context. Root-level switching requires `--workspace` so changing the shared fallback is always deliberate.
 
+Creating a bundle makes it the shared fallback only when it is the only open bundle in the workspace, so a single user can run `knit bundle "<title>"` and then `knit status` or `knit bundle add <repo>` from the root. When other bundles are open, another session may be relying on the fallback, so creation leaves it as it was: it prints `Bundle: <path>` instead of `Active bundle: <path>`, followed by a `Workspace fallback:` line naming the open bundles. Reach the new bundle from `.knit/worktrees/<bundle>/`, with `knit --bundle <bundle> ...`, or make it the fallback with `knit switch <bundle> --workspace`.
+
 When more than one open bundle exists, Knit refuses source-root status and mutating commands that would use the shared workspace fallback. Use `knit --bundle <bundle> ...` from the source workspace or run the command from the intended worktree.
 
 When two feature bundles need to be made compatible before either one lands, start an ordinary bundle with the union of their repos and merge both in:

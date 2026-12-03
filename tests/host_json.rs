@@ -81,7 +81,9 @@ fn bundle_list_json_marks_the_active_bundle_and_points_at_each_artifact() {
     let document: Value = serde_json::from_str(&knit(&workspace, ["bundle", "list", "--json"]))
         .expect("bundle list --json");
 
-    assert_eq!(document["activeBundle"], "ticket-refunds");
+    // Creating `ticket-refunds` while `venue-capacity` is open leaves the
+    // shared workspace fallback on `venue-capacity`.
+    assert_eq!(document["activeBundle"], "venue-capacity");
     let bundles = document["bundles"].as_array().expect("bundles array");
     assert_eq!(bundles.len(), 2);
 
@@ -90,7 +92,7 @@ fn bundle_list_json_marks_the_active_bundle_and_points_at_each_artifact() {
         .find(|bundle| bundle["id"] == "venue-capacity")
         .expect("venue-capacity listed");
     assert_eq!(venue["state"], "open");
-    assert_eq!(venue["active"], false);
+    assert_eq!(venue["active"], true);
     assert_eq!(venue["title"], "venue capacity");
     assert_eq!(venue["repos"].as_array().unwrap().len(), 1);
     assert!(
@@ -102,7 +104,7 @@ fn bundle_list_json_marks_the_active_bundle_and_points_at_each_artifact() {
         .iter()
         .find(|bundle| bundle["id"] == "ticket-refunds")
         .expect("ticket-refunds listed");
-    assert_eq!(refunds["active"], true);
+    assert_eq!(refunds["active"], false);
 }
 
 #[test]

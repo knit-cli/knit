@@ -288,7 +288,16 @@ fn bundle_context_supports_parallel_worktrees_and_workspace_switches() {
     knit(&workspace, ["bundle", "fix a"]);
     knit(&workspace, ["bundle", "add", backend.to_str().unwrap()]);
     knit(&workspace, ["bundle", "fix b"]);
-    knit(&workspace, ["bundle", "add", backend.to_str().unwrap()]);
+    knit(
+        &workspace,
+        [
+            "--bundle",
+            "fix-b",
+            "bundle",
+            "add",
+            backend.to_str().unwrap(),
+        ],
+    );
 
     let fix_a = workspace.join(".knit/worktrees/fix-a/backend");
     let fix_b = workspace.join(".knit/worktrees/fix-b/backend");
@@ -339,7 +348,16 @@ fn commit_from_worktree_uses_worktree_bundle_not_workspace_fallback() {
     knit(&workspace, ["bundle", "test"]);
     knit(&workspace, ["bundle", "add", backend.to_str().unwrap()]);
     knit(&workspace, ["bundle", "test2"]);
-    knit(&workspace, ["bundle", "add", backend.to_str().unwrap()]);
+    knit(
+        &workspace,
+        [
+            "--bundle",
+            "test2",
+            "bundle",
+            "add",
+            backend.to_str().unwrap(),
+        ],
+    );
     assert!(knit_fails(&workspace, ["status"]).contains("multiple open bundles"));
 
     let test_checkout = workspace.join(".knit/worktrees/test/backend");
@@ -489,8 +507,17 @@ fn bundle_creation_refuses_slug_taken_on_sync_remote() {
     // A different title passes the check, and --force overrides it.
     let created = knit_with_env(&workspace, ["bundle", "other feature"], &env);
     assert!(created.contains("Active bundle:"));
+    // `other-feature` is still open, so the forced bundle leaves the shared
+    // workspace fallback on it.
     let forced = knit_with_env(&workspace, ["bundle", "payment flow", "--force"], &env);
-    assert!(forced.contains("Active bundle:"));
+    assert!(
+        forced.contains("Bundle: ") && forced.contains("payment-flow.bundle.json"),
+        "{forced}"
+    );
+    assert!(
+        forced.contains("Workspace fallback: left on `other-feature`"),
+        "{forced}"
+    );
     assert!(workspace
         .join(".knit/bundles/payment-flow.bundle.json")
         .exists());
@@ -758,7 +785,16 @@ fn no_workspace_fallback_names_the_open_bundles_instead_of_asking_for_a_new_one(
 
     // Several open: list them all, ask for --bundle, never "create one".
     knit(&workspace, ["bundle", "fix b"]);
-    knit(&workspace, ["bundle", "add", backend.to_str().unwrap()]);
+    knit(
+        &workspace,
+        [
+            "--bundle",
+            "fix-b",
+            "bundle",
+            "add",
+            backend.to_str().unwrap(),
+        ],
+    );
     clear_fallback();
     let many = knit_fails(&workspace, ["publish", "create"]);
     assert!(many.contains("2 bundles are open: fix-a, fix-b"), "{many}");
@@ -774,6 +810,78 @@ fn no_workspace_fallback_names_the_open_bundles_instead_of_asking_for_a_new_one(
         none.contains("Run `knit bundle \"feature title\"` first"),
         "{none}"
     );
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn bundle_creation_moves_the_workspace_fallback_only_when_no_other_bundle_is_open() {
+    let root = unique_temp_dir();
+    let workspace = root.join("workspace");
+    setup_three_repo_project(&workspace, &root);
+    let fallback = || -> Value {
+        let config: Value =
+            serde_json::from_str(&fs::read_to_string(workspace.join(".knit/config.json")).unwrap())
+                .unwrap();
+        config["activeBundle"].clone()
+    };
+
+    // The only open bundle becomes the fallback, so root commands keep working
+    // for a single user.
+    let first = knit(&workspace, ["bundle", "first"]);
+    assert!(first.contains("Active bundle:"), "{first}");
+    assert!(!first.contains("Workspace fallback:"), "{first}");
+    assert_eq!(fallback(), "first");
+    let status = knit(&workspace, ["status"]);
+    assert!(status.contains("Bundle: first (workspace)"), "{status}");
+
+    // Another session creating a bundle must not redirect commands that
+    // resolve through the shared fallback.
+    let second = knit(&workspace, ["bundle", "second"]);
+    assert!(!second.contains("Active bundle:"), "{second}");
+    assert!(second.contains("second.bundle.json"), "{second}");
+    assert!(
+        second
+            .contains("Workspace fallback: left on `first` because other bundles are open: first."),
+        "{second}"
+    );
+    assert!(
+        second.contains("knit --bundle second <command>"),
+        "{second}"
+    );
+    assert!(
+        second.contains("knit switch second --workspace"),
+        "{second}"
+    );
+    assert_eq!(fallback(), "first");
+
+    // The new bundle stays reachable from its worktree and with --bundle.
+    let checkout = workspace.join(".knit/worktrees/second/backend");
+    assert!(knit(&checkout, ["status"]).contains("Bundle: second (cwd)"));
+    assert!(
+        knit(&workspace, ["--bundle", "second", "status"]).contains("Bundle: second (explicit)")
+    );
+
+    // With no fallback but another bundle open, creation still leaves it unset.
+    knit(&workspace, ["bundle", "archive", "first"]);
+    assert!(fallback().is_null());
+    let third = knit(&workspace, ["bundle", "third"]);
+    assert!(
+        third.contains("Workspace fallback: not set because other bundles are open: second."),
+        "{third}"
+    );
+    assert!(fallback().is_null());
+
+    // Changing the shared fallback stays an explicit step.
+    knit(&workspace, ["switch", "third", "--workspace"]);
+    assert_eq!(fallback(), "third");
+
+    // Once the new bundle is the only open one, it becomes the fallback again.
+    knit(&workspace, ["bundle", "archive", "second"]);
+    knit(&workspace, ["bundle", "archive", "third"]);
+    let fourth = knit(&workspace, ["bundle", "fourth"]);
+    assert!(fourth.contains("Active bundle:"), "{fourth}");
+    assert_eq!(fallback(), "fourth");
 
     fs::remove_dir_all(root).unwrap();
 }

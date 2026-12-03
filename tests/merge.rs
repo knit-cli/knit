@@ -34,7 +34,16 @@ fn merge_bundle_into_branch_rolls_back_on_conflict_by_default() {
     );
 
     knit(&workspace, ["bundle", "feature y"]);
-    knit(&workspace, ["bundle", "add", backend.to_str().unwrap()]);
+    knit(
+        &workspace,
+        [
+            "--bundle",
+            "feature-y",
+            "bundle",
+            "add",
+            backend.to_str().unwrap(),
+        ],
+    );
     fs::write(
         workspace.join(".knit/worktrees/feature-y/backend/app.txt"),
         "feature y\n",
@@ -104,7 +113,16 @@ fn merge_manual_conflict_can_continue_and_merge_can_target_bundle() {
     );
 
     knit(&workspace, ["bundle", "feature y"]);
-    knit(&workspace, ["bundle", "add", backend.to_str().unwrap()]);
+    knit(
+        &workspace,
+        [
+            "--bundle",
+            "feature-y",
+            "bundle",
+            "add",
+            backend.to_str().unwrap(),
+        ],
+    );
     fs::write(
         workspace.join(".knit/worktrees/feature-y/backend/app.txt"),
         "feature y\n",

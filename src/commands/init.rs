@@ -105,7 +105,7 @@ pub fn start_bundle(
     bundle.project_id = project_id.clone();
     write_json(&bundle_path, &bundle)?;
 
-    let setup_result = (|| -> Result<()> {
+    let setup_result = (|| -> Result<Vec<String>> {
         // Empty project bundles have no tracking step to save their creation
         // event. Record it here, after repo selection has succeeded.
         if let Some(project_id) = &project_id {
@@ -131,35 +131,56 @@ pub fn start_bundle(
         // bundle/repo update and requested worktree has been persisted. In
         // particular, an ENOSPC during materialization must not strand the
         // workspace on an incomplete bundle and hide the user's prior context.
-        config.active_bundle = Some(bundle_id.clone());
+        //
+        // The fallback is shared by every session at this root, and root
+        // commands may use it only while at most one bundle is open. So the
+        // new bundle becomes the fallback only when it is the only open
+        // bundle; otherwise another session may be relying on the fallback,
+        // and creating a bundle must not redirect its commands.
+        let other_open = other_open_bundle_ids(&root, &bundle_id)?;
+        if other_open.is_empty() {
+            config.active_bundle = Some(bundle_id.clone());
+        }
         if let Some(project_id) = &project_id {
             config.active_project = Some(project_id.clone());
         }
         save_config(&root, &config)?;
-        Ok(())
+        Ok(other_open)
     })();
 
-    if let Err(error) = setup_result {
-        if rollback_empty_new_bundle(&bundle_path, &worktree_dir, bundle_existed) {
+    let other_open = match setup_result {
+        Ok(other_open) => other_open,
+        Err(error) => {
+            if rollback_empty_new_bundle(&bundle_path, &worktree_dir, bundle_existed) {
+                return Err(error).with_context(|| {
+                    format!(
+                        "Bundle `{bundle_id}` setup failed before any repos were recorded, so its new artifact was removed. The workspace fallback was not switched. Resolve the error and retry the original bundle command."
+                    )
+                });
+            }
             return Err(error).with_context(|| {
                 format!(
-                    "Bundle `{bundle_id}` setup failed before any repos were recorded, so its new artifact was removed. The workspace fallback was not switched. Resolve the error and retry the original bundle command."
+                    "Bundle `{bundle_id}` was recorded at {}, but setup did not complete. The workspace fallback was not switched. Inspect it with `knit --bundle {bundle_id} status`; after resolving the error, run `knit --bundle {bundle_id} bundle worktree` to resume any recorded repos. If no repos were recorded, rerun the original bundle command with `--force`.",
+                    bundle_path.display()
                 )
             });
         }
-        return Err(error).with_context(|| {
-            format!(
-                "Bundle `{bundle_id}` was recorded at {}, but setup did not complete. The workspace fallback was not switched. Inspect it with `knit --bundle {bundle_id} status`; after resolving the error, run `knit --bundle {bundle_id} bundle worktree` to resume any recorded repos. If no repos were recorded, rerun the original bundle command with `--force`.",
-                bundle_path.display()
-            )
-        });
-    }
+    };
 
-    println!(
-        "{} {}",
-        out::heading("Active bundle:"),
-        out::path(bundle_path.display())
-    );
+    if config.active_bundle.as_deref() == Some(bundle_id.as_str()) {
+        println!(
+            "{} {}",
+            out::heading("Active bundle:"),
+            out::path(bundle_path.display())
+        );
+    } else {
+        println!(
+            "{} {}",
+            out::heading("Bundle:"),
+            out::path(bundle_path.display())
+        );
+        print_fallback_left_alone(&bundle_id, config.active_bundle.as_deref(), &other_open);
+    }
 
     if agents {
         let agents_path = write_agents_md(&root)?;
@@ -203,6 +224,28 @@ fn rollback_empty_new_bundle(
     // inspection instead of being recursively discarded.
     let _ = fs::remove_dir(worktree_dir);
     true
+}
+
+/// Open bundles in the workspace other than `bundle_id`, sorted by id.
+fn other_open_bundle_ids(root: &Path, bundle_id: &str) -> Result<Vec<String>> {
+    Ok(crate::commands::bundle::list_open_bundle_ids(root)?
+        .into_iter()
+        .filter(|id| id != bundle_id)
+        .collect())
+}
+
+/// Say that creation left the shared workspace fallback alone, and how to
+/// reach the new bundle instead.
+fn print_fallback_left_alone(bundle_id: &str, fallback: Option<&str>, other_open: &[String]) {
+    let state = match fallback {
+        Some(fallback) => format!("left on `{fallback}`"),
+        None => "not set".to_string(),
+    };
+    println!(
+        "{} {state} because other bundles are open: {}. Run commands for this bundle from `.knit/worktrees/{bundle_id}/` or with `knit --bundle {bundle_id} <command>`; `knit switch {bundle_id} --workspace` makes it the fallback.",
+        out::heading("Workspace fallback:"),
+        other_open.join(", ")
+    );
 }
 
 /// Resolve the directory a `--cd` shell should start in: the bundle worktree

@@ -147,7 +147,12 @@ order:
 
 A host with more than one bundle in flight should use (1) or (2) and never rely
 on (4): the fallback is shared, and Knit refuses ambiguous mutations when
-several bundles are open.
+several bundles are open. For the same reason, `knit bundle "<title>"` makes the
+new bundle the fallback only when no other bundle is open. It prints
+`Active bundle: <path>` when it did, and `Bundle: <path>` followed by a
+`Workspace fallback:` line when it left the fallback alone; in both cases
+`<path>` is `.knit/bundles/<slug>.bundle.json`, which is where to read the new
+bundle's slug.
 
 **The one architectural assumption.** Bind a conversation's working directory to
 a bundle worktree root, `.knit/worktrees/<slug>/`. That directory holds every
