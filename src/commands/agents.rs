@@ -108,6 +108,12 @@ knit commit --all -m "Describe the feature change"
 knit publish create
 ```
 
+`knit commit --all` stages and commits every changed checkout of this bundle,
+including ones another agent is still working in, and prints one line per repo
+before it commits. Name repos to commit only those
+(`knit commit --all -m "…" <repo>...`); `knit commit --all --dry-run` lists what each
+repo would commit without staging or committing.
+
 `knit publish create` pushes every tracked feature branch and opens one review
 (PR/MR) per repo, so committing and publishing is the whole path to review. Use
 `knit push --set-upstream` only when you want the branches on `origin` without

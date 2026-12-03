@@ -626,7 +626,8 @@ knit --bundle <b> status              # branches, commits and reviews of one bun
 knit bundle "Feature title"           # new bundle with the project's default repos (slug: feature-title)
 knit bundle "Fix" --repo <repo>       # only some repos; `knit bundle add <repo>` adds one later
 knit --bundle <b> diff                # the whole change across repositories
-knit --bundle <b> commit --all -m "…" # one commit in every changed repo, recorded as one group
+knit --bundle <b> commit --all -m "…" # one commit in every changed repo of the bundle, recorded as one group;
+                                      #   add repo ids to limit it to those repos, `--dry-run` to list them first
 knit --bundle <b> publish create      # push and open one cross-linked review per changed repo
 knit --bundle <b> push                # update open reviews after more commits
 knit --bundle <b> rebase              # replay onto the latest bases; on a conflict fix it, `git add`,

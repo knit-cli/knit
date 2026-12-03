@@ -16,16 +16,37 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-pub fn commit_staged(message: &str, stage_first: bool) -> Result<()> {
+pub fn commit_staged(
+    message: &str,
+    stage_first: bool,
+    selectors: &[String],
+    dry_run: bool,
+) -> Result<()> {
+    if dry_run {
+        return preview_commit(stage_first, selectors);
+    }
     let mut active = load_active_bundle_for_update()?;
     crate::commands::handoff::warn_elsewhere(&active.bundle);
-    commit_active(&mut active, message, stage_first).map(|_| ())
+    let selection = selected_repo_indexes(&active, selectors)?;
+    commit_selected(&mut active, message, stage_first, selection.as_deref()).map(|_| ())
 }
 
 pub(crate) fn commit_active(
     active: &mut ActiveBundle,
     message: &str,
     stage_first: bool,
+) -> Result<String> {
+    commit_selected(active, message, stage_first, None)
+}
+
+/// `selection` holds the indexes of the repos named on the command line;
+/// `None` covers every repo of the bundle. Unselected checkouts are neither
+/// staged nor committed, and get no entry in the commit group.
+fn commit_selected(
+    active: &mut ActiveBundle,
+    message: &str,
+    stage_first: bool,
+    selection: Option<&[usize]>,
 ) -> Result<String> {
     ensure_mutable_checkouts(active)?;
     let observed = sync_observed_changes(active)?;
@@ -46,16 +67,17 @@ pub(crate) fn commit_active(
         );
     }
 
+    print_commit_plan(&commit_plan(active, selection, stage_first)?, stage_first);
     if stage_first {
-        stage_all_tracked(active)?;
+        stage_all_tracked(active, selection)?;
     }
-    let repos_to_commit = repos_with_staged_changes(active)?;
+    let repos_to_commit = repos_with_staged_changes(active, selection)?;
 
     if repos_to_commit.is_empty() {
         if !observed.is_empty() {
             save_active_bundle(active)?;
         }
-        bail!("No staged changes found in tracked checkouts.");
+        bail!(no_changes_message(selection));
     }
 
     let group_id = commit_group_id();
@@ -196,8 +218,8 @@ fn run_commit(target: &CommitTarget, commit_message: &str) -> Result<CommitOutco
     })
 }
 
-pub(crate) fn stage_all_tracked(active: &ActiveBundle) -> Result<()> {
-    let targets = worktree_targets(active)?;
+fn stage_all_tracked(active: &ActiveBundle, selection: Option<&[usize]>) -> Result<()> {
+    let targets = worktree_targets(active, selection)?;
     if targets.is_empty() {
         return Ok(());
     }
@@ -242,9 +264,15 @@ struct WorktreeTarget {
     worktree_abs: PathBuf,
 }
 
-fn worktree_targets(active: &ActiveBundle) -> Result<Vec<WorktreeTarget>> {
+fn worktree_targets(
+    active: &ActiveBundle,
+    selection: Option<&[usize]>,
+) -> Result<Vec<WorktreeTarget>> {
     let mut targets = Vec::new();
-    for repo in &active.bundle.repos {
+    for (repo_index, repo) in active.bundle.repos.iter().enumerate() {
+        if !is_selected(selection, repo_index) {
+            continue;
+        }
         let Some(worktree_abs) = checkout_dir(active, repo) else {
             continue;
         };
@@ -257,12 +285,16 @@ fn worktree_targets(active: &ActiveBundle) -> Result<Vec<WorktreeTarget>> {
     Ok(targets)
 }
 
-fn repos_with_staged_changes(active: &ActiveBundle) -> Result<Vec<CommitTarget>> {
+fn repos_with_staged_changes(
+    active: &ActiveBundle,
+    selection: Option<&[usize]>,
+) -> Result<Vec<CommitTarget>> {
     let candidates: Vec<(usize, PathBuf)> = active
         .bundle
         .repos
         .iter()
         .enumerate()
+        .filter(|(repo_index, _)| is_selected(selection, *repo_index))
         .filter_map(|(repo_index, repo)| {
             checkout_dir(active, repo).map(|worktree_abs| (repo_index, worktree_abs))
         })
@@ -321,4 +353,202 @@ fn scan_staged_changes(
         worktree_abs: worktree_abs.to_path_buf(),
         before_sha,
     }))
+}
+
+/// Resolves the repos named on the command line. `None` means none were
+/// named, so the commit covers every repo of the bundle. Resolution happens
+/// before anything is staged, so an unknown selector changes nothing.
+fn selected_repo_indexes(
+    active: &ActiveBundle,
+    selectors: &[String],
+) -> Result<Option<Vec<usize>>> {
+    if selectors.is_empty() {
+        return Ok(None);
+    }
+    let unknown = selectors.iter().find(|selector| {
+        !active
+            .bundle
+            .repos
+            .iter()
+            .any(|repo| crate::repo_selectors::repo_matches(active, repo, selector))
+    });
+    if let Some(selector) = unknown {
+        let tracked: Vec<&str> = active
+            .bundle
+            .repos
+            .iter()
+            .map(|repo| repo.id.as_str())
+            .collect();
+        let tracked = if tracked.is_empty() {
+            "no repos".to_string()
+        } else {
+            tracked.join(", ")
+        };
+        bail!(
+            "No tracked repo matched `{selector}`; this bundle tracks {tracked}. Nothing was staged or committed. To commit single files, stage them with `knit add <repo> <path>`, then run `knit commit -m <message>`."
+        );
+    }
+    crate::repo_selectors::resolve_repo_indexes(active, selectors, false).map(Some)
+}
+
+fn is_selected(selection: Option<&[usize]>, repo_index: usize) -> bool {
+    selection.is_none_or(|indexes| indexes.contains(&repo_index))
+}
+
+fn no_changes_message(selection: Option<&[usize]>) -> &'static str {
+    if selection.is_some() {
+        "No staged changes found in the selected checkouts."
+    } else {
+        "No staged changes found in tracked checkouts."
+    }
+}
+
+/// What one repo is about to commit, read before anything is staged.
+enum PlannedCommit {
+    Files {
+        repo_id: String,
+        files: usize,
+        merge_in_progress: bool,
+    },
+    /// A named repo with nothing to commit.
+    Nothing { repo_id: String },
+    /// A named repo without a checkout in this workspace.
+    NoCheckout { repo_id: String },
+}
+
+/// Reads, without changing anything, what `knit commit` would commit in each
+/// selected repo: the staged files, or with `--all` every changed file that
+/// `git add -A` would stage. Repos with nothing to commit are listed only
+/// when they were named.
+fn commit_plan(
+    active: &ActiveBundle,
+    selection: Option<&[usize]>,
+    stage_first: bool,
+) -> Result<Vec<PlannedCommit>> {
+    let named = selection.is_some();
+    let candidates: Vec<(&RepoEntry, Option<PathBuf>)> = active
+        .bundle
+        .repos
+        .iter()
+        .enumerate()
+        .filter(|(repo_index, _)| is_selected(selection, *repo_index))
+        .map(|(_, repo)| (repo, checkout_dir(active, repo)))
+        .collect();
+    let results: Vec<Result<Option<PlannedCommit>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = candidates
+            .iter()
+            .map(|(repo, worktree_abs)| {
+                scope.spawn(move || {
+                    let repo_id = repo.id.clone();
+                    let Some(worktree_abs) = worktree_abs else {
+                        return Ok(named.then_some(PlannedCommit::NoCheckout { repo_id }));
+                    };
+                    let files = count_files_to_commit(repo, worktree_abs, stage_first)?;
+                    let merge_in_progress = git_output_optional(
+                        worktree_abs,
+                        ["rev-parse", "-q", "--verify", "MERGE_HEAD"],
+                    )?
+                    .is_some();
+                    if files == 0 && !merge_in_progress {
+                        return Ok(named.then_some(PlannedCommit::Nothing { repo_id }));
+                    }
+                    Ok(Some(PlannedCommit::Files {
+                        repo_id,
+                        files,
+                        merge_in_progress,
+                    }))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("plan worker thread panicked"))
+            .collect()
+    });
+    let mut plan = Vec::new();
+    for result in results {
+        plan.extend(result?);
+    }
+    Ok(plan)
+}
+
+/// Staged files, or with `--all` every path `git add -A` would stage:
+/// changed, deleted and untracked files that are not ignored.
+fn count_files_to_commit(
+    repo: &RepoEntry,
+    worktree_abs: &Path,
+    stage_first: bool,
+) -> Result<usize> {
+    ensure_expected_branch(repo, worktree_abs)?;
+    if stage_first {
+        let status = git_output(
+            worktree_abs,
+            ["status", "--porcelain", "--untracked-files=all"],
+        )?;
+        return Ok(status.lines().filter(|line| !line.is_empty()).count());
+    }
+    let status = git_output(
+        worktree_abs,
+        ["status", "--porcelain", "--untracked-files=no"],
+    )?;
+    Ok(status
+        .lines()
+        .filter(|line| !matches!(line.as_bytes().first(), None | Some(b' ' | b'?' | b'!')))
+        .count())
+}
+
+fn print_commit_plan(plan: &[PlannedCommit], stage_first: bool) {
+    for entry in plan {
+        match entry {
+            PlannedCommit::Files {
+                repo_id,
+                files,
+                merge_in_progress,
+            } => {
+                let noun = if *files == 1 { "file" } else { "files" };
+                let what = match (*files, stage_first) {
+                    (0, _) => "will commit the merge in progress".to_string(),
+                    (_, true) => format!("will stage and commit {files} {noun}"),
+                    (_, false) => format!("will commit {files} staged {noun}"),
+                };
+                let merge = if *merge_in_progress && *files > 0 {
+                    " and the merge in progress"
+                } else {
+                    ""
+                };
+                crate::human!("{}: {what}{merge}", out::repo(repo_id));
+            }
+            PlannedCommit::Nothing { repo_id } => {
+                crate::human!(
+                    "{}: {}",
+                    out::repo(repo_id),
+                    out::muted("nothing to commit")
+                );
+            }
+            PlannedCommit::NoCheckout { repo_id } => {
+                crate::human!("{}: {}", out::repo(repo_id), out::muted("no checkout"));
+            }
+        }
+    }
+}
+
+/// `knit commit --dry-run`: the same list a real commit prints first, read
+/// without taking the bundle lock, staging, committing or recording anything.
+fn preview_commit(stage_first: bool, selectors: &[String]) -> Result<()> {
+    let active = crate::store::load_active_bundle()?;
+    let selection = selected_repo_indexes(&active, selectors)?;
+    ensure_mutable_checkouts(&active)?;
+    let plan = commit_plan(&active, selection.as_deref(), stage_first)?;
+    print_commit_plan(&plan, stage_first);
+    if !plan
+        .iter()
+        .any(|entry| matches!(entry, PlannedCommit::Files { .. }))
+    {
+        crate::human!("{}", no_changes_message(selection.as_deref()));
+    }
+    crate::human!(
+        "{}",
+        out::muted("Dry run: nothing was staged or committed.")
+    );
+    Ok(())
 }

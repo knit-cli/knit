@@ -21,6 +21,7 @@ fn init_can_generate_agents_tutorial() {
         "knit bundle \"Feature title\"",
         "knit --bundle <b> diff",
         "knit --bundle <b> commit --all",
+        "add repo ids to limit it to those repos, `--dry-run`",
         "knit --bundle <b> publish create",
         "knit --bundle <b> rebase --continue",
         "knit --bundle <b> land",
@@ -1835,6 +1836,11 @@ fn bundle_agents_are_written_at_bundle_root_not_in_repo_checkouts() {
     assert!(bundle_agents.contains("## Agent Teamwork"));
     assert!(bundle_agents.contains("the main agent does not write the code"));
     assert!(bundle_agents.contains("knit commit --all"));
+    // `--all` reaches every checkout of the bundle; the guide says so and
+    // teaches how to narrow it and look first.
+    assert!(bundle_agents.contains("every changed checkout of this bundle"));
+    assert!(bundle_agents.contains("knit commit --all -m \"…\" <repo>..."));
+    assert!(bundle_agents.contains("knit commit --all --dry-run"));
     // The review path is commit then publish: `knit publish create` pushes the
     // branches itself, so the worktree guide must not teach a separate push.
     assert!(bundle_agents.contains("knit publish create"));

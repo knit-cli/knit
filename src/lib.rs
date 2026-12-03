@@ -1150,7 +1150,18 @@ pub fn run(cli: Cli) -> Result<()> {
             pull,
             remote.as_deref(),
         ),
-        Commands::Commit { message, all } => commands::commit_staged(&message, all),
+        Commands::Commit {
+            message,
+            all,
+            repo_flags,
+            dry_run,
+            repos,
+        } => commands::commit_staged(
+            message.as_deref().unwrap_or_default(),
+            all,
+            &[repo_flags, repos].concat(),
+            dry_run,
+        ),
         Commands::Sign {
             repos,
             all,

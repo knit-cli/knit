@@ -170,7 +170,8 @@ knit sync pull [--bundles] [--history] [--views] [--architecture] [--kg] [--all]
 knit history [list] [-n <count>] [--repo <repo>] [--bundle <bundle>] [--kind <kind>]... [--project <project>]
 knit history refresh [--rebuild] [--project <project>]
 knit related [--repo <repo>] [--project <project>] [--pull] [--remote <name>] [--limit <count>] [--commit-limit <count>] <path>...
-knit commit -m "<message>" [--stage]
+knit commit -m "<message>" [-a|--all] [-r <repo>]... [<repo>...]
+knit commit [-a|--all] --dry-run [-r <repo>]... [<repo>...]
 knit log [-<count>]
 knit log [-n [count]]
 knit log --all [--project <project>] [--repo <repo>]... [--view <view>]
@@ -697,6 +698,8 @@ knit --bundle fix-a add
 knit --bundle fix-a commit --all -m "Describe the feature change"
 knit --bundle fix-a push --set-upstream
 ```
+
+`commit --all` stages and commits every changed checkout of the bundle. When several agents share one bundle, name the repos you worked in (`knit --bundle fix-a commit --all -m "…" backend`), or run `--dry-run` first to see what it would take.
 
 Do not use bare `knit switch <bundle>` from the workspace root to recover context. Root-level switching requires `--workspace` so changing the shared fallback is always deliberate.
 
@@ -1455,7 +1458,15 @@ With reflogs disabled, or once every entry naming the recorded head has expired,
 
 Counts of unrecorded and rewound commits, and the commits a `git.observed` node lists, follow the branch's first-parent line. Merging the base branch into a feature branch counts as one commit, the merge. The same holds for any merge: a `git pull` that merges a teammate's commits records the merge commit, not each commit it brought in.
 
-`knit commit` commits only repos with staged changes in their tracked checkouts. With `-a`/`--all`, it stages first and then commits. `knit commit` also syncs unrecorded git commits before creating a new logical commit group, so the ledger remains ordered.
+`knit commit` commits only repos with staged changes in their tracked checkouts. With `-a`/`--all` (alias `--stage`), it stages every change first, like `git add -A` in each checkout, and then commits. `knit commit` also syncs unrecorded git commits before creating a new logical commit group, so the ledger remains ordered.
+
+Without repo selectors, `--all` covers every checkout of the bundle, including one another agent added or is still working in. Name repo ids or checkout paths, as positional arguments or with `-r`/`--repo` (the selectors `knit add` and `knit push` take), to limit the commit to those repos: other checkouts are not staged, not committed and get no entry in the commit group. A selector that matches no tracked repo stops the command before anything is staged. Before committing, `knit commit` prints one line per repo with what it is about to commit, for example `backend: will stage and commit 3 files` or `frontend: will commit 1 staged file`; a named repo with nothing to commit reads `nothing to commit`. `--dry-run` (which needs no `-m`) prints those lines and stops, exit 0, without taking the bundle lock, staging, committing or recording anything:
+
+```sh
+knit commit --all --dry-run                         # what would --all commit, repo by repo?
+knit commit --all -m "Add capacity API" backend     # stage and commit backend only
+knit commit -m "Add capacity API" -r backend -r web # commit what is staged in backend and web only
+```
 
 The git commits are created sequentially, one repo at a time. Knit records them as one logical commit group in the bundle. Every repo commit gets the same logical message plus trailers:
 
@@ -1513,7 +1524,7 @@ Sparse advice is enabled by default for new workspaces. It prints a `Next:` line
 - `knit land` resolves the host adapter per repo from its remote. A merge lands into the recorded base branch. Remote merges cannot be automatically unmerged by Knit, so failed land runs are recorded in `.knit/land-runs/`; fix the failed step and use `knit land resume`, or use `knit land rollback` to open revert PRs for the steps that already merged.
 - `knit land plan` never executes local commands. `run` steps execute only during `apply` or `resume`.
 - `knit clean --worktrees` removes generated worktree directories only. It leaves source repos and feature branches in place. `knit bundle delete --worktrees --branches --force-branches` is the explicit local discard path for a bundle's generated worktrees and local feature branches.
-- `knit commit` only looks for staged changes inside tracked checkouts.
+- `knit commit` only looks for staged changes inside tracked checkouts, and only in the named repos when selectors are given.
 - `knit revert --apply` preflights all affected repos before writing, but cross-repo revert commits are still created sequentially. If a conflict or commit failure happens after an earlier repo succeeds, inspect the affected repos manually before retrying.
 - `knit revert` cannot restore historical `repo.removed` nodes yet because older bundle nodes did not store the full removed repo record.
 - JSON Schema files are bundled for workspace artifacts; `knit doctor` uses serde-backed validation and structural checks.

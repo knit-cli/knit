@@ -666,13 +666,26 @@ pub enum Commands {
         remote: Option<String>,
     },
     /// Commit staged changes across tracked checkouts.
+    ///
+    /// Prints one line per repo with what it is about to commit before
+    /// committing. Name repos to limit the commit; other checkouts are not
+    /// staged, committed or recorded.
     Commit {
         /// Commit message to use in every repo with staged changes.
-        #[arg(short, long)]
-        message: String,
-        /// Stage every tracked change first, then commit, like `git commit -a`.
+        #[arg(short, long, required_unless_present = "dry_run")]
+        message: Option<String>,
+        /// Stage every change first, then commit, like `git commit -a`. Covers
+        /// every checkout of the bundle unless repos are named.
         #[arg(short = 'a', long = "all", alias = "stage")]
         all: bool,
+        /// Limit the commit to one or more repo ids or paths, like `knit add --repo`.
+        #[arg(short = 'r', long = "repo", value_name = "REPO")]
+        repo_flags: Vec<String>,
+        /// Print what each repo would commit, then stop without staging or committing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Optional repo ids or paths to limit the commit.
+        repos: Vec<String>,
     },
     /// Re-sign this bundle's commits in place, on the same base.
     ///
