@@ -445,6 +445,14 @@ fn settle_local_branch(
                 holder.display()
             ))
         );
+        if pushed {
+            println!(
+                "{}",
+                out::muted(format!(
+                    "{repo_id}: `knit pull --current` fast-forwards that checkout to the merge if it is a clean project source checkout."
+                ))
+            );
+        }
         return Ok(());
     }
     if !is_ancestor(repo_root, &local_sha, after_sha) {

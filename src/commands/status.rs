@@ -74,6 +74,15 @@ struct StatusPublications {
 }
 
 pub fn show_status(json: bool) -> Result<()> {
+    let shown = show_bundle_status(json);
+    // At the workspace base, a stale source checkout is the code people read
+    // there; say so after the bundle status, or before the error that refuses
+    // to pick a bundle. In `--json` mode it goes to stderr.
+    crate::commands::workspace::print_stale_source_checkouts_here(json);
+    shown
+}
+
+fn show_bundle_status(json: bool) -> Result<()> {
     let active = load_active_bundle()?;
     crate::commands::handoff::print_location(&active.bundle);
     ensure_workspace_fallback_status_is_unambiguous(&active)?;

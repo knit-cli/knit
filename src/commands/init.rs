@@ -642,6 +642,9 @@ knit log --all                        # commits on the base branches; landings r
 
 - Run bundle commands from the workspace root with `--bundle <b>`, or from inside a bundle worktree without
   it. With several open bundles, root commands without `--bundle` are refused.
+- Landing never moves the source checkouts at the workspace root, so they fall behind their base. Read
+  current code in a bundle worktree. At the root, `knit status` and `knit workspace status` name each source
+  checkout that is behind its cached `origin/<base>`; `knit pull --current` fast-forwards the clean ones.
 - Plain `git` works inside any worktree checkout for inspection (log, diff, status).
 - Land through `knit land`; do not merge Knit-owned reviews with `gh pr merge` or by hand.
 - Refresh this guide with `knit agents`. For anything else, use `knit <command> --help`.

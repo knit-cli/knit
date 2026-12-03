@@ -356,6 +356,8 @@ fn a_local_merge_target_is_left_alone_when_a_checkout_holds_it() {
         "{merged}"
     );
     assert!(merged.contains("the merge lives only in"), "{merged}");
+    // Not pushed, so no pull can bring the checkout to the merge.
+    assert!(!merged.contains("knit pull --current"), "{merged}");
 
     let managed = workspace.join(".knit/merge-worktrees/staging/backend");
     assert_eq!(git(&managed, ["branch", "--show-current"]).trim(), "");
@@ -464,6 +466,91 @@ fn a_merge_pushed_into_the_base_records_its_base_commits() {
         git(&remote, ["rev-parse", "main"]),
         git(&managed, ["rev-parse", "HEAD"])
     );
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A pushed merge into the base a clean source checkout holds leaves that
+/// checkout behind origin. The merge says which command brings it up, the
+/// workspace base keeps saying so until it has been run, and the inspection
+/// commands neither fetch nor move the checkout.
+#[test]
+fn a_pushed_merge_into_a_checked_out_base_is_reported_at_the_root_until_pulled() {
+    let root = unique_temp_dir();
+    let (remote, backend, _collaborator) = init_remote_repo(&root, "backend");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["init", "demo"]);
+    knit(
+        &workspace,
+        ["project", "add", "backend", backend.to_str().unwrap()],
+    );
+    knit(&workspace, ["bundle", "feature x"]);
+    fs::write(
+        workspace.join(".knit/worktrees/feature-x/backend/app.txt"),
+        "feature x\n",
+    )
+    .unwrap();
+    knit(
+        &workspace,
+        [
+            "--bundle",
+            "feature-x",
+            "commit",
+            "--all",
+            "-m",
+            "Feature X",
+        ],
+    );
+    let source_head_before = git(&backend, ["rev-parse", "HEAD"]);
+
+    let merged = knit(
+        &workspace,
+        ["merge", "feature-x", "--into", "main", "--push"],
+    );
+    assert!(
+        merged.contains("local main is checked out in")
+            && merged.contains("left alone; origin/main has the merge"),
+        "{merged}"
+    );
+    assert!(
+        merged.contains("`knit pull --current` fast-forwards that checkout to the merge"),
+        "{merged}"
+    );
+    assert_eq!(git(&backend, ["rev-parse", "HEAD"]), source_head_before);
+    let origin_main = git(&backend, ["rev-parse", "refs/remotes/origin/main"]);
+    assert_eq!(origin_main, git(&remote, ["rev-parse", "refs/heads/main"]));
+
+    let stale = "backend: source checkout is on main, 2 commits behind origin/main as of the last fetch; run `knit pull --current` to fast-forward it.";
+    let workspace_status = knit(&workspace, ["workspace", "status"]);
+    assert!(
+        workspace_status.contains("stale: source checkout is on main, 2 commits behind origin/main as of the last fetch; run `knit pull --current`"),
+        "{workspace_status}"
+    );
+    let status = knit(&workspace, ["status"]);
+    assert!(
+        status.contains("Source checkouts behind their base:"),
+        "{status}"
+    );
+    assert!(status.contains(stale), "{status}");
+    // Inside the bundle worktree the source checkouts are not the code at hand.
+    let in_bundle = knit(&workspace.join(".knit/worktrees/feature-x"), ["status"]);
+    assert!(
+        !in_bundle.contains("Source checkouts behind"),
+        "{in_bundle}"
+    );
+    // Inspection moved nothing and fetched nothing.
+    assert_eq!(git(&backend, ["rev-parse", "HEAD"]), source_head_before);
+    assert_eq!(
+        git(&backend, ["rev-parse", "refs/remotes/origin/main"]),
+        origin_main
+    );
+
+    let pulled = knit(&workspace, ["pull", "--current"]);
+    assert!(pulled.contains("advanced"), "{pulled}");
+    assert_eq!(git(&backend, ["rev-parse", "HEAD"]), origin_main);
+    assert!(!knit(&workspace, ["status"]).contains("Source checkouts behind"));
+    assert!(!knit(&workspace, ["workspace", "status"]).contains("stale:"));
 
     fs::remove_dir_all(root).unwrap();
 }
