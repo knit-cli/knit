@@ -132,7 +132,7 @@ knit related --repo <repo-id> path/inside/repo
 knit related --repo <repo-id> path/inside/repo --pull
 ```
 
-Knit uses Git history to find commits for the path, then expands matching Knit history into the related bundle, commit group, and companion repo commits. Inspect the printed `git show --stat` commands before changing risky areas.
+With `--repo`, the path is inside that repo from its root, exactly as given (in repo `catalog`, `catalog/schema.py` is the `catalog/` folder); without `--repo`, `<repo-id>/path/inside/repo` names the repo. Knit uses Git history to find commits for the path, then expands matching Knit history into the related bundle, commit group, and companion repo commits, including squash-merged commits through their `Knit-Bundle:` trailer. Inspect the printed `git show --stat` commands before changing risky areas.
 
 ## Useful Commands
 
@@ -502,7 +502,8 @@ fn project_agents_section(project: &KnitProject, include_teamwork: bool) -> Stri
 
 {default_repos}
 {observed_section}{draft_section}
-`knit project show {project_id}` lists paths and base branches. `knit related <repo-id>/<path>` shows earlier
+`knit project show {project_id}` lists paths and base branches. `knit related <repo-id>/<path>` (or
+`knit related --repo <repo-id> <path>`, with the path from the repo root as given) shows earlier
 bundles that touched a file, with their companion commits in other repos.
 {teamwork_section}{runtime_section}{landing_section}
 {end}

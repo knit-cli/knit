@@ -643,7 +643,7 @@ pub enum Commands {
     },
     /// Find Knit bundles related to paths touched in Git history.
     Related {
-        /// Paths to inspect. Paths are repo-relative unless they include a project repo id prefix.
+        /// Paths to inspect. With --repo, paths inside that repo from its root, as given (`./` and `../` from the current directory); otherwise `<repo-id>/<path>`, or a path from the current directory inside a checkout.
         #[arg(required = true)]
         paths: Vec<PathBuf>,
         /// Repo id. Defaults to the repo containing cwd or a repo id prefix in the path.

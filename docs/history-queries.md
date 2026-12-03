@@ -314,3 +314,14 @@ enrich existing hosted records:
 knit history refresh --rebuild
 knit sync push --history
 ```
+
+## Squash-landed work in related queries
+
+A base commit made by a squash or rebase merge is recorded as a `base.commit`
+event without a bundle: the commits the bundle recorded stayed on its feature
+branch. `knit related` ties such a commit to its bundle at query time, by the
+merged revision a landing run in this workspace recorded for the bundle's
+review, else by the `Knit-Bundle:` and `Knit-Group:` trailers in its message,
+and only for a bundle in this project's history with work in that repository.
+The link is shown with the evidence (`Linked by:`) and never written to the
+ledger. See [`knit related`](reference.md) for the path forms and output.

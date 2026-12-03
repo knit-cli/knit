@@ -1436,7 +1436,20 @@ knit related frontend/src/routes/billing.tsx
 knit related --repo frontend src/routes/billing.tsx --pull
 ```
 
+Paths name one repository, in one of three forms:
+
+- `--repo <repo> <path>`: the path is inside that repository, from its root, exactly as given. A leading folder named like the repository is a folder: in repository `catalog`, `knit related --repo catalog catalog/schema.py` queries `catalog/schema.py`. A path starting with `./` or `../` is read from the current directory when that directory is inside the repository's checkout.
+- `<repo>/<path>` without `--repo`: repository `<repo>`, `<path>` from its root.
+- `<path>` from inside a checkout: relative to the current directory, in that checkout's repository. When such a path also starts with a project repo id, Knit takes the reading that names a file or directory (in the working tree or in that checkout's Git history). When both readings do, it stops and prints the two commands that pick one (`--repo <repo> <path>`, or `./<path>`) instead of guessing; when neither does, the repository reading is kept.
+
 The output includes the touched-path commits, related commits in the same Knit scope, other commits from the same bundle, and `git show --stat` commands for inspection. Commits made wholly outside Knit appear in Git history but only appear in Knit-related results after they have been recorded into a bundle, for example with `knit sync`.
+
+A project that lands by squash or rebase merge puts new commits on the base branch, so the commits a bundle recorded are not the ones the path's history shows. `knit related` still ties such a base commit to its bundle, and shows the bundle, its commit group and the companion commits in the other repositories, with a `Linked by:` line naming the evidence:
+
+- a landing run in this workspace (`.knit/land-runs/`) recorded the commit as the merged revision of the bundle's review; otherwise
+- the commit message carries the `Knit-Bundle:` trailer Knit writes on every commit (a squash keeps the trailers of each squashed commit). `Knit-Group:` trailers narrow the scope to those commit groups.
+
+Either counts only for a bundle in this project's history that has work in that repository; a trailer naming a bundle that has none there is ignored. A trailer naming a bundle this project's history does not have is shown with that bundle id and `(not available here)`; `--pull` fetches shared history that may contain it. These links are worked out at query time and never written to the history ledger.
 
 `knit show <target>` uses the same bundle log selectors as `knit revert`: `HEAD`, `HEAD~1`, full node ids, unique node id prefixes, commit group ids, and recorded git commit SHAs. Commit and revert group nodes show `git show --stat --oneline` for each repo commit. Observed git nodes show the branch movement and the relevant added or dropped commits when those commits are still available locally.
 

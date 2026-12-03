@@ -407,3 +407,238 @@ fn artifacts_without_commit_details_still_name_their_commits() {
         "{observed}"
     );
 }
+
+/// The `Bundle:` block of `knit related` output that lists `sha`.
+fn related_block<'a>(output: &'a str, sha: &str) -> &'a str {
+    output
+        .split("\nBundle: ")
+        .skip(1)
+        .find(|block| block.contains(&sha[..7]))
+        .unwrap_or_else(|| panic!("no block lists {sha} in {output}"))
+}
+
+#[test]
+fn related_takes_repo_paths_as_given_and_never_guesses_between_readings() {
+    let root = unique_temp_dir();
+    let workspace = root.join("workspace");
+    // The source checkout lives in the workspace, so commands run inside it
+    // find the workspace.
+    let catalog = workspace.join("catalog");
+    fs::create_dir_all(&workspace).unwrap();
+    init_repo(&catalog, "catalog");
+    // A package directory named after its repository.
+    fs::create_dir_all(catalog.join("catalog")).unwrap();
+    fs::write(catalog.join("catalog/schema.py"), "SCHEMA = 1\n").unwrap();
+    git(&catalog, ["add", "catalog/schema.py"]);
+    git(&catalog, ["commit", "-m", "Add schema"]);
+    knit(&workspace, ["init", "demo"]);
+    knit(
+        &workspace,
+        ["project", "add", "catalog", catalog.to_str().unwrap()],
+    );
+
+    // With --repo the path is inside that repository, as given.
+    let explicit = knit(
+        &workspace,
+        ["related", "--repo", "catalog", "catalog/schema.py"],
+    );
+    assert!(
+        explicit.contains("Query: catalog catalog/schema.py"),
+        "{explicit}"
+    );
+    assert!(explicit.contains("Git commits: 1"), "{explicit}");
+    // The `<repo-id>/<path>` form still names the repository.
+    let prefixed = knit(&workspace, ["related", "catalog/catalog/schema.py"]);
+    assert!(
+        prefixed.contains("Query: catalog catalog/schema.py"),
+        "{prefixed}"
+    );
+    // A repo id doubled after --repo no longer silently means the root path,
+    // but the command says what to run instead.
+    let doubled = knit(
+        &workspace,
+        ["related", "--repo", "catalog", "catalog/app.txt"],
+    );
+    assert!(
+        doubled.contains("No Git commits touched those paths."),
+        "{doubled}"
+    );
+    assert!(
+        doubled.contains("knit related --repo catalog app.txt"),
+        "{doubled}"
+    );
+
+    // Inside the checkout only the folder exists, so that reading is taken.
+    let in_checkout = knit(&catalog, ["related", "catalog/schema.py"]);
+    assert!(
+        in_checkout.contains("Query: catalog catalog/schema.py"),
+        "{in_checkout}"
+    );
+
+    // Once both readings name a file, Knit asks instead of guessing.
+    fs::write(catalog.join("schema.py"), "ROOT = 1\n").unwrap();
+    git(&catalog, ["add", "schema.py"]);
+    git(&catalog, ["commit", "-m", "Add root schema"]);
+    let ambiguous = knit_fails(&catalog, ["related", "catalog/schema.py"]);
+    assert!(ambiguous.contains("could mean"), "{ambiguous}");
+    assert!(
+        ambiguous.contains("knit related --repo catalog schema.py"),
+        "{ambiguous}"
+    );
+    assert!(
+        ambiguous.contains("knit related ./catalog/schema.py"),
+        "{ambiguous}"
+    );
+    let dotted = knit(&catalog, ["related", "./catalog/schema.py"]);
+    assert!(
+        dotted.contains("Query: catalog catalog/schema.py"),
+        "{dotted}"
+    );
+
+    // From a subdirectory, --repo paths are still from the repository root;
+    // `./` paths are from the current directory.
+    let subdir = catalog.join("catalog");
+    let from_root = knit(&subdir, ["related", "--repo", "catalog", "schema.py"]);
+    assert!(
+        from_root.contains("Query: catalog schema.py"),
+        "{from_root}"
+    );
+    let from_cwd = knit(&subdir, ["related", "--repo", "catalog", "./schema.py"]);
+    assert!(
+        from_cwd.contains("Query: catalog catalog/schema.py"),
+        "{from_cwd}"
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn related_links_squash_landed_commits_to_their_bundle() {
+    let root = unique_temp_dir();
+    let workspace = root.join("workspace");
+    setup_three_repo_project(&workspace, &root);
+    knit(
+        &workspace,
+        [
+            "bundle",
+            "venue capacity",
+            "--repo",
+            "backend",
+            "--repo",
+            "frontend",
+        ],
+    );
+    let worktrees = workspace.join(".knit/worktrees/venue-capacity");
+    append_line(&worktrees.join("backend/app.txt"), "capacity form");
+    append_line(&worktrees.join("frontend/app.txt"), "capacity field");
+    knit(&workspace, ["commit", "--all", "-m", "Add capacity form"]);
+    let feature_message = git(&worktrees.join("backend"), ["log", "-1", "--format=%B"]);
+    let trailers = feature_message
+        .lines()
+        .filter(|line| line.starts_with("Knit-"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let group = feature_message
+        .lines()
+        .find_map(|line| line.strip_prefix("Knit-Group: "))
+        .unwrap()
+        .trim()
+        .to_string();
+    let frontend_sha = git(&worktrees.join("frontend"), ["rev-parse", "HEAD"]);
+    knit(&workspace, ["bundle", "other work", "--repo", "frontend"]);
+
+    // The forge squashes the review into a new commit on the base. Its SHA is
+    // not one the bundle recorded; its message carries the trailers.
+    let backend = root.join("backend");
+    let base_commit = |line: &str, message: &str| {
+        append_line(&backend.join("app.txt"), line);
+        git(&backend, ["add", "app.txt"]);
+        git(&backend, ["commit", "-m", message]);
+        git(&backend, ["rev-parse", "HEAD"]).trim().to_string()
+    };
+    let squash = base_commit(
+        "capacity form",
+        &format!("Add capacity form (#12)\n\n* Add capacity form\n\n{trailers}"),
+    );
+    let unknown = base_commit(
+        "hotfix",
+        "Hotfix (#13)\n\nKnit-Group: kg_elsewhere\nKnit-Bundle: someone-elses-work",
+    );
+    let not_tracked = base_commit("stray", "Stray (#14)\n\nKnit-Bundle: other-work");
+    let merged = base_commit("tweak", "Capacity tweak (#15)");
+    let foreign = base_commit("foreign", "Foreign landing (#16)");
+
+    // A landing run here recorded `merged` as the merged revision of the
+    // bundle's review; a run of another project names `foreign`.
+    let runs = workspace.join(".knit/land-runs");
+    fs::create_dir_all(&runs).unwrap();
+    for (name, project, revision) in [("here", "demo", &merged), ("there", "elsewhere", &foreign)] {
+        let run = serde_json::json!({
+            "kind": "KnitLandRun",
+            "bundleId": "venue-capacity",
+            "plan": { "sourceProjectId": project },
+            "steps": [{
+                "id": "merge-backend",
+                "type": "merge_pr",
+                "repoId": "backend",
+                "status": "succeeded",
+                "attribution": "performed",
+                "output": { "revision": revision, "targetBranch": "main" }
+            }]
+        });
+        fs::write(
+            runs.join(format!("{name}.run.json")),
+            serde_json::to_string_pretty(&run).unwrap(),
+        )
+        .unwrap();
+    }
+
+    let related = knit(&workspace, ["related", "--repo", "backend", "app.txt"]);
+
+    let block = related_block(&related, &squash);
+    assert!(block.starts_with("venue-capacity"), "{block}");
+    assert!(
+        block.contains(&format!("Scope: commit group {group}")),
+        "{block}"
+    );
+    assert!(
+        block.contains("Linked by: the Knit-Bundle trailer"),
+        "{block}"
+    );
+    assert!(block.contains("Related in same scope:"), "{block}");
+    assert!(block.contains(&frontend_sha.trim()[..7]), "{block}");
+
+    let block = related_block(&related, &unknown);
+    assert!(
+        block.starts_with("someone-elses-work (not available here)"),
+        "{block}"
+    );
+    assert!(!block.contains("Related in same scope:"), "{block}");
+
+    // A trailer never ties work to a bundle that has none in this repo.
+    let block = related_block(&related, &not_tracked);
+    assert!(block.starts_with("- untitled bundle"), "{block}");
+
+    let block = related_block(&related, &merged);
+    assert!(block.starts_with("venue-capacity"), "{block}");
+    assert!(block.contains("Scope: bundle venue-capacity"), "{block}");
+    assert!(
+        block.contains("Linked by: a landing in this workspace"),
+        "{block}"
+    );
+    assert!(block.contains(&frontend_sha.trim()[..7]), "{block}");
+
+    let block = related_block(&related, &foreign);
+    assert!(block.starts_with("- untitled bundle"), "{block}");
+
+    // Inspection never writes the made-up link into the ledger.
+    let events = history_events(&workspace);
+    assert!(
+        !events.iter().any(|event| {
+            event["commit"].as_str() == Some(squash.as_str()) && !event["bundleId"].is_null()
+        }),
+        "{events:#?}"
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}
