@@ -145,6 +145,7 @@ fn bundle_start_and_add_support_ad_hoc_work() {
     let bundle_agents =
         fs::read_to_string(workspace.join(".knit/worktrees/ad-hoc/AGENTS.md")).unwrap();
     assert!(bundle_agents.contains("bundle `ad-hoc`"));
+    assert!(bundle_agents.contains("knit diff --stat --bundle <bundle>"));
     assert!(!bundle_agents.contains("knit --bundle"));
     assert!(!workspace
         .join(".knit/worktrees/ad-hoc/backend/AGENTS.md")

@@ -680,6 +680,7 @@ knit --bundle <b> land apply --wait   # land once running checks pass; stops at 
 knit --bundle <b> revert landed --apply --land  # undo landed work: revert PRs merged in reverse plan order;
                                       #   its final `Revert verified:` line is the proof, no separate checking
 knit log --all --scope activity       # past bundles and their per-repo commits; add --grep <text>, --repo <repo>
+knit --bundle <b> diff --stat         # what a past bundle changed per repo, also once archived; drop --stat for patches
 knit log --all                        # commits on the base branches; landings record their own, `knit history refresh` the rest
 ```
 

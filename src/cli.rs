@@ -379,6 +379,9 @@ pub enum Commands {
         json: bool,
     },
     /// Show cross-repo diffs against each repo base.
+    ///
+    /// For an archived bundle, or a repo whose checkout is gone, shows the
+    /// committed change from local Git objects, without fetching.
     Diff {
         /// Compare tracked working state with the live head of each recorded PR/MR.
         #[arg(long)]

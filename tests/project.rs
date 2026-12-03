@@ -26,6 +26,7 @@ fn init_can_generate_agents_tutorial() {
         "knit --bundle <b> rebase --continue",
         "knit --bundle <b> land",
         "knit log --all --scope activity",
+        "knit --bundle <b> diff --stat",
         "knit history refresh",
         "root commands without `--bundle` are refused",
         "do not merge Knit-owned reviews with `gh pr merge`",

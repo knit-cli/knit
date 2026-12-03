@@ -132,7 +132,7 @@ knit related --repo <repo-id> path/inside/repo
 knit related --repo <repo-id> path/inside/repo --pull
 ```
 
-With `--repo`, the path is inside that repo from its root, exactly as given (in repo `catalog`, `catalog/schema.py` is the `catalog/` folder); without `--repo`, `<repo-id>/path/inside/repo` names the repo. Knit uses Git history to find commits for the path, then expands matching Knit history into the related bundle, commit group, and companion repo commits, including squash-merged commits through their `Knit-Bundle:` trailer. Inspect the printed `git show --stat` commands before changing risky areas.
+With `--repo`, the path is inside that repo from its root, exactly as given (in repo `catalog`, `catalog/schema.py` is the `catalog/` folder); without `--repo`, `<repo-id>/path/inside/repo` names the repo. Knit uses Git history to find commits for the path, then expands matching Knit history into the related bundle, commit group, and companion repo commits, including squash-merged commits through their `Knit-Bundle:` trailer. Inspect the printed `git show --stat` commands before changing risky areas. `knit diff --stat --bundle <bundle>` shows everything a related bundle changed in each repo, also once it is archived; drop `--stat` for patches.
 
 ## Useful Commands
 

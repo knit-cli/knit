@@ -1,7 +1,7 @@
 use crate::checkout::{checkout_dir, checkout_display_path};
 use crate::git::{current_branch, display_color_args, git_output, resolve_base_ref};
 use crate::ids::short_sha;
-use crate::model::RepoEntry;
+use crate::model::{BundleState, RepoEntry};
 use crate::output as out;
 use crate::store::{load_active_bundle, ActiveBundle};
 use anyhow::{bail, Context, Result};
@@ -45,14 +45,20 @@ pub fn show_diff(selectors: &[String], stat: bool, published: bool) -> Result<()
         return Ok(());
     }
     let mut shown = 0usize;
+    // An archived bundle is finished: its change is what was committed, not
+    // what a kept worktree or an in-place source checkout holds now.
+    let archived = active.bundle.state == Some(BundleState::Archived);
 
     for repo in repos {
-        let Some(checkout) = checkout_dir(&active, repo) else {
-            println!(
-                "{}: {}",
-                out::repo(&repo.id),
-                out::danger("checkout missing")
-            );
+        let checkout = if archived {
+            None
+        } else {
+            checkout_dir(&active, repo)
+        };
+        let Some(checkout) = checkout else {
+            if show_committed_diff(&active, repo, stat, !selectors.is_empty())? {
+                shown += 1;
+            }
             continue;
         };
         let base = diff_base(repo, &checkout)?;
@@ -251,6 +257,145 @@ fn print_no_diff_context(repo: &RepoEntry, checkout: &Path) -> Result<()> {
         out::sha(short_sha(&checkout_head))
     );
     Ok(())
+}
+
+/// Git environment for reading only what is already in a local object store:
+/// no lazy fetch from a partial clone's promisor remote, no credential prompt.
+const LOCAL_OBJECTS_ONLY: [(&str, &str); 2] =
+    [("GIT_NO_LAZY_FETCH", "1"), ("GIT_TERMINAL_PROMPT", "0")];
+
+/// Shows a repository's committed change when the bundle has no checkout for
+/// it: the bundle is archived, or its worktrees were removed after landing.
+/// The commits stay in the source repository's object store (worktrees share
+/// it), so this diffs the recorded base against the bundle's last commit
+/// there, reading only local objects and never fetching. Returns whether
+/// anything about the repository was printed besides "checkout missing".
+fn show_committed_diff(
+    active: &ActiveBundle,
+    repo: &RepoEntry,
+    stat: bool,
+    selected: bool,
+) -> Result<bool> {
+    let source = PathBuf::from(&repo.path);
+    let tip = source
+        .exists()
+        .then(|| committed_tip(active, repo, &source))
+        .flatten();
+    let Some((tip, tip_label)) = tip else {
+        println!(
+            "{}: {}",
+            out::repo(&repo.id),
+            out::danger("checkout missing")
+        );
+        return Ok(false);
+    };
+    let base = diff_base(repo, &source)?;
+    for sha in [&tip, &base] {
+        if !local_commit_exists(&source, sha) {
+            println!(
+                "{}: {}",
+                out::repo(&repo.id),
+                out::danger(format!(
+                    "commit {} is not in the local repository {}, so its change cannot be shown",
+                    short_sha(sha),
+                    source.display()
+                ))
+            );
+            println!("  {}", fetch_hint(&source, sha));
+            return Ok(true);
+        }
+    }
+
+    let mut args = vec![OsString::from("diff")];
+    args.extend(display_color_args());
+    if stat {
+        args.push(OsString::from("--stat"));
+    }
+    args.extend([
+        OsString::from(format!("{base}...{tip}")),
+        OsString::from("--"),
+    ]);
+    let output = crate::git::git_output_with_env(&source, args, &LOCAL_OBJECTS_ONLY)
+        .with_context(|| format!("{}: failed to diff {base}...{tip}", repo.id))?;
+    if output.trim().is_empty() {
+        if selected {
+            println!("{}: {}", out::repo(&repo.id), out::muted("no diff"));
+        }
+        return Ok(false);
+    }
+    println!(
+        "== {} {} {} ==",
+        out::repo(&repo.id),
+        out::muted("against"),
+        out::sha(short_sha(&base))
+    );
+    println!(
+        "{} none; committed change up to {} ({tip_label}), read from {}",
+        out::muted("checkout:"),
+        out::sha(short_sha(&tip)),
+        out::path(source.display())
+    );
+    println!("{output}");
+    Ok(true)
+}
+
+/// The bundle's last commit in a repository without a checkout: the local
+/// feature branch while it exists, otherwise the last commit the bundle
+/// recorded (the branch may be deleted after a squash landing while its
+/// commits are still in the object store).
+fn committed_tip(
+    active: &ActiveBundle,
+    repo: &RepoEntry,
+    source: &Path,
+) -> Option<(String, String)> {
+    if let Some(branch) = &repo.feature_branch {
+        if let Ok(Some(sha)) = crate::git::ref_commit_sha(source, &format!("refs/heads/{branch}")) {
+            return Some((sha, format!("branch {branch}")));
+        }
+    }
+    crate::tracking::ledger_recorded_head_sha(&active.bundle, repo)
+        .or_else(|| repo.head_sha.clone())
+        .map(|sha| (sha, "last recorded commit".to_string()))
+}
+
+pub(crate) fn local_commit_exists(repo_dir: &Path, sha: &str) -> bool {
+    crate::git::git_output_with_env(
+        repo_dir,
+        ["cat-file", "-e", &format!("{sha}^{{commit}}")],
+        &LOCAL_OBJECTS_ONLY,
+    )
+    .is_ok()
+}
+
+/// What would bring a missing commit into `repo_dir`. Inspection never
+/// fetches, so this names the command instead of running it.
+pub(crate) fn fetch_hint(repo_dir: &Path, sha: &str) -> String {
+    let remotes = crate::git::git_output_with_env(repo_dir, ["remote"], &LOCAL_OBJECTS_ONLY)
+        .unwrap_or_default();
+    let remotes = remotes
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>();
+    let Some(first) = remotes.first() else {
+        return "Knit reads only local Git objects, and this repository has no remote to fetch it from."
+            .to_string();
+    };
+    let preferred = crate::auth_git::default_remote(repo_dir, false);
+    let remote = if remotes.contains(&preferred.as_str()) {
+        preferred.as_str()
+    } else {
+        first
+    };
+    let dir = repo_dir.display().to_string();
+    let dir = if dir.contains(char::is_whitespace) {
+        format!("'{dir}'")
+    } else {
+        dir
+    };
+    format!(
+        "Knit reads only local Git objects. `git -C {dir} fetch {remote} {sha}` fetches it if {remote} still has it; after a branch is deleted, its review often still holds the commits."
+    )
 }
 
 fn run_diff(checkout: &Path, base: &str, stat: bool) -> Result<String> {

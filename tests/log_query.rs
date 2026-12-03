@@ -780,3 +780,98 @@ fn mixed_legacy_groups_and_lifecycle_nodes_preserve_head_timeline() {
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 }
+
+#[test]
+fn diff_shows_an_archived_bundle_from_local_objects_without_worktrees() {
+    let root = unique_temp_dir();
+    let workspace = setup_history_workspace(&root);
+    append_line(
+        &workspace.join(".knit/worktrees/cross-repo-change/backend/app.txt"),
+        "second group",
+    );
+    knit(
+        &workspace,
+        [
+            "--bundle",
+            "cross-repo-change",
+            "commit",
+            "--all",
+            "-m",
+            "Second group subject",
+        ],
+    );
+    knit(&workspace, ["bundle", "archive", "cross-repo-change"]);
+    assert!(!workspace
+        .join(".knit/worktrees/cross-repo-change/backend")
+        .exists());
+    let artifact = workspace.join(".knit/bundles/cross-repo-change.bundle.json");
+    let artifact_before = fs::read(&artifact).unwrap();
+
+    // Both commit groups, per repo, from the source repositories' object stores.
+    let stat = knit(
+        &workspace,
+        ["--bundle", "cross-repo-change", "diff", "--stat"],
+    );
+    assert!(!stat.contains("checkout missing"), "{stat}");
+    assert!(stat.contains("== backend against"), "{stat}");
+    assert!(stat.contains("== frontend against"), "{stat}");
+    assert!(stat.contains("app.txt | 2 ++"), "{stat}");
+    assert!(stat.contains("app.txt | 1 +"), "{stat}");
+    assert!(stat.contains("branch knit/cross-repo-change"), "{stat}");
+    let patch = knit(
+        &workspace,
+        ["--bundle", "cross-repo-change", "diff", "backend"],
+    );
+    assert!(patch.contains("+shared update"), "{patch}");
+    assert!(patch.contains("+second group"), "{patch}");
+    assert!(!patch.contains("frontend"), "{patch}");
+    let group = knit(
+        &workspace,
+        ["--bundle", "cross-repo-change", "show", "HEAD"],
+    );
+    assert!(group.contains("Second group subject"), "{group}");
+    assert!(group.contains("app.txt | 1 +"), "{group}");
+
+    // A squash landing may delete the branch; the recorded commits still show.
+    let backend = root.join("backend");
+    git(&backend, ["branch", "-D", "knit/cross-repo-change"]);
+    let recorded = knit(
+        &workspace,
+        ["--bundle", "cross-repo-change", "diff", "--stat", "backend"],
+    );
+    assert!(recorded.contains("last recorded commit"), "{recorded}");
+    assert!(recorded.contains("app.txt | 2 ++"), "{recorded}");
+
+    // Once the commits are gone locally, say so per repo instead of fetching.
+    let frontend = root.join("frontend");
+    git(&frontend, ["branch", "-D", "knit/cross-repo-change"]);
+    git(&frontend, ["reflog", "expire", "--expire=now", "--all"]);
+    git(&frontend, ["gc", "--quiet", "--prune=now"]);
+    let missing = knit(
+        &workspace,
+        ["--bundle", "cross-repo-change", "diff", "--stat"],
+    );
+    assert!(missing.contains("== backend against"), "{missing}");
+    assert!(
+        missing.contains("frontend: commit") && missing.contains("is not in the local repository"),
+        "{missing}"
+    );
+    assert!(missing.contains("no remote to fetch it from"), "{missing}");
+    assert!(!missing.contains("No diffs found"), "{missing}");
+    git(
+        &frontend,
+        [
+            "remote",
+            "add",
+            "origin",
+            "https://example.invalid/frontend.git",
+        ],
+    );
+    let hinted = knit(
+        &workspace,
+        ["--bundle", "cross-repo-change", "show", "HEAD~1"],
+    );
+    assert!(hinted.contains("commit unavailable locally"), "{hinted}");
+    assert!(hinted.contains("fetch origin"), "{hinted}");
+    assert_eq!(fs::read(&artifact).unwrap(), artifact_before);
+}

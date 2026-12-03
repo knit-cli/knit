@@ -876,6 +876,15 @@ knit diff backend
 knit diff --stat ../backend
 ```
 
+`knit --bundle <bundle> diff` is also the one command for what a past bundle changed. For an archived bundle, and for any repository whose bundle checkout is gone (for example after a landing removed the worktrees), Knit reads the committed change from the source repository's object store instead of a checkout: it diffs the recorded `baseSha` against the bundle's last commit (`git diff <baseSha>...<head>`), where the head is the local feature branch while it exists, and otherwise the last commit the bundle recorded, so a squash-landed bundle whose branch was deleted still shows its change while its commits remain in the local object store. The `checkout:` line says which commit was read and from where. It reads only local Git objects and never fetches; when a commit is missing, it says so for that repository and prints the `git fetch` command that would bring it back. `--stat` and repo selectors work the same way:
+
+```sh
+knit --bundle feature-a diff --stat
+knit --bundle feature-a diff backend
+```
+
+Use `knit --bundle <bundle> show <group>` for one commit group, and `knit log --all --scope activity --grep <text>` to find the bundle.
+
 Use `--published` to compare each selected repository's current published PR/MR head with its local bundle checkout:
 
 ```sh
@@ -1451,7 +1460,7 @@ A project that lands by squash or rebase merge puts new commits on the base bran
 
 Either counts only for a bundle in this project's history that has work in that repository; a trailer naming a bundle that has none there is ignored. A trailer naming a bundle this project's history does not have is shown with that bundle id and `(not available here)`; `--pull` fetches shared history that may contain it. These links are worked out at query time and never written to the history ledger.
 
-`knit show <target>` uses the same bundle log selectors as `knit revert`: `HEAD`, `HEAD~1`, full node ids, unique node id prefixes, commit group ids, and recorded git commit SHAs. Commit and revert group nodes show `git show --stat --oneline` for each repo commit. Observed git nodes show the branch movement and the relevant added or dropped commits when those commits are still available locally.
+`knit show <target>` uses the same bundle log selectors as `knit revert`: `HEAD`, `HEAD~1`, full node ids, unique node id prefixes, commit group ids, and recorded git commit SHAs. Commit and revert group nodes show `git show --stat --oneline` for each repo commit. Observed git nodes show the branch movement and the relevant added or dropped commits when those commits are still available locally. It reads the bundle checkout, or the source repository once the checkout is gone, and never fetches; a commit missing locally is reported with the `git fetch` command that would bring it back. For the whole change of a bundle across its repositories, use `knit --bundle <bundle> diff`.
 
 `knit revert <target>` resolves bundle log selectors like `HEAD`, `HEAD~1`, full node ids, unique node id prefixes, and git commit SHAs shown in `knit log`. A commit SHA resolves to the latest bundle node that mentions that commit, so if a commit was later observed as dropped by a reset, reverting by that SHA restores it from the latest rewind node. By default it writes a checked revert plan under `.knit/revert-plans/` and prints the per-repo operations. `knit revert <target> --apply` requires that plan to exist. For local git entries, it verifies each affected worktree is still clean and at the planned head, then creates one revert commit per affected repo and appends a `revert.group` node. For a landed PR group, it verifies the recorded PRs are merged, runs the provider-native PR revert for each repo (`gh pr revert` for GitHub; GitLab's revert API), records the newly opened revert PRs as the current publications, and appends a `pr.revert` node so the group can be landed through Knit. Forges without a native revert (Forgejo, Codeberg, Gitea, Bitbucket) get the same result from git: Knit reads the review's merge commit from the forge, clones the repository's remote into a disposable `.knit/revert-clones/` directory with the usual forge credentials, reverts the merge on a new `knit/revert-<number>-<timestamp>` branch from the base (`-m 1` for a merge commit; the squashed commit, or every rebased commit newest first, otherwise), pushes it and opens the review. A revert that conflicts with the current base pushes nothing and names the repository and review to revert by hand.
 

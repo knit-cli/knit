@@ -118,6 +118,13 @@ also accepts `--project` and `--json`. Recorded metadata remains available when
 a checkout or Git object is missing; patches require local Git objects. `HEAD`
 and relative selectors retain their current-bundle meaning.
 
+To see everything a past bundle changed, run `knit --bundle <bundle> diff --stat`
+(drop `--stat` for patches, or name a repository to limit it). It shows each
+repository's change from the recorded base to the bundle's last commit, also for
+an archived bundle whose worktrees are gone, reading only local Git objects; a
+repository whose commits are not available locally is named, with the `git fetch`
+command that would bring them back.
+
 ## Local storage and refresh
 
 Git owns commits, file contents, and patches. Knit retains portable history in

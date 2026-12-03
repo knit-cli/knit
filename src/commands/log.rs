@@ -1003,6 +1003,9 @@ fn show_repo_commit(active: &ActiveBundle, repo_id: &str, sha: &str) -> Result<(
                 "{}",
                 out::danger(format!("  commit unavailable locally: {error}"))
             );
+            if !crate::commands::diff::local_commit_exists(&repo_dir, sha) {
+                println!("  {}", crate::commands::diff::fetch_hint(&repo_dir, sha));
+            }
         }
     }
 
