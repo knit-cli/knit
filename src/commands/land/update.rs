@@ -217,7 +217,8 @@ fn preflight_update_targets(targets: &[LandUpdateTarget]) -> Result<()> {
             );
         }
     }
-    Ok(())
+    // The update merge commits are authored with the git-config identity.
+    crate::author::require_identity(targets.iter().map(|target| (&target.repo_id, &target.cwd)))
 }
 
 fn preflight_continue_targets(targets: &[LandUpdateTarget]) -> Result<()> {

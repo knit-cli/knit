@@ -17,12 +17,7 @@ pub(super) fn events(
         .and_then(|history| history.base_commit_depth);
     let mut events = Vec::new();
     for repo in project.repos {
-        let checkout = PathBuf::from(&repo.path);
-        let checkout = if checkout.is_absolute() {
-            checkout
-        } else {
-            root.join(checkout)
-        };
+        let checkout = repo_checkout(root, &repo);
         let reference = observed_reference(&repo);
         if !checkout.exists() {
             continue;
@@ -32,53 +27,161 @@ pub(super) fn events(
             continue;
         };
         let head = head.trim();
-        let limit = match depth {
-            Some(crate::model::BaseCommitDepth::Count(count)) => Some(count),
-            Some(crate::model::BaseCommitDepth::All(_)) => None,
-            None => Some(anchor_depth(&checkout, head, &anchors(bundles, &repo.id))?),
-        };
-        let mut args = vec![
-            "log".to_string(),
-            "--first-parent".into(),
-            "--no-show-signature".into(),
-            "--format=%H%x00%P%x00%cI%x00%s".into(),
-        ];
-        if let Some(limit) = limit {
-            args.push(format!("--max-count={limit}"));
+        let metadata = serde_json::json!({"observedRef": reference, "observedHead": head});
+        events.extend(first_parent_events(
+            &checkout, project_id, &repo, head, depth, bundles, &metadata,
+        )?);
+    }
+    Ok(events)
+}
+
+/// The `base.commit` events a landing can record for the repositories it
+/// landed in: what a refresh would record for each one now, plus the commits
+/// below the revision the landing itself put on the configured base when the
+/// cached base ref does not show it yet (a review merged by the code host is
+/// on the remote before anything fetches it). Same walk, same bounds, same
+/// event ids as a refresh, so a later refresh adds none of them again.
+///
+/// A landing revision is used only for a repository with a remote (the base
+/// ledger never substitutes a local commit for the remote base) and only when
+/// the commit is already in the local repository: nothing is fetched here.
+pub(super) fn landed_events(
+    root: &Path,
+    project_id: &str,
+    bundles: &[(PathBuf, ChangeGroup)],
+    landed: &[LandedBase],
+) -> Result<Vec<HistoryEvent>> {
+    let path = project_path(root, project_id);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let project: crate::model::KnitProject = crate::store::read_json(&path)?;
+    let depth = project
+        .history
+        .as_ref()
+        .and_then(|history| history.base_commit_depth);
+    let mut events = Vec::new();
+    for repo in project.repos {
+        let landings = landed
+            .iter()
+            .filter(|landing| landing.repo_id == repo.id && landing.branch == repo.base_branch)
+            .collect::<Vec<_>>();
+        if landings.is_empty() {
+            continue;
         }
-        args.extend([head.to_string(), "--".into()]);
-        let log = crate::git::git_output(&checkout, args)?;
-        for line in log.lines() {
-            let columns = line.splitn(4, '\0').collect::<Vec<_>>();
-            if columns.len() != 4 {
-                continue;
+        let checkout = repo_checkout(root, &repo);
+        if !checkout.exists() {
+            continue;
+        }
+        let reference = observed_reference(&repo);
+        let mut heads = Vec::new();
+        if let Ok(head) = crate::git::git_output(&checkout, ["rev-parse", "--verify", &reference]) {
+            let head = head.trim().to_string();
+            let metadata = serde_json::json!({"observedRef": reference, "observedHead": head});
+            heads.push((head, metadata));
+        }
+        if repo.remote.is_some() {
+            for revision in landings
+                .iter()
+                .filter_map(|landing| landing.revision.as_deref())
+            {
+                // A recorded SHA must not become a Git option or revision syntax.
+                if !matches!(revision.len(), 40 | 64)
+                    || !revision.bytes().all(|b| b.is_ascii_hexdigit())
+                    || heads
+                        .iter()
+                        .any(|(head, _)| head.eq_ignore_ascii_case(revision))
+                {
+                    continue;
+                }
+                let object = format!("{revision}^{{commit}}");
+                if crate::git::git_output(&checkout, ["rev-parse", "--verify", "--quiet", &object])
+                    .is_err()
+                {
+                    continue;
+                }
+                let metadata = serde_json::json!({"landedHead": revision});
+                heads.push((revision.to_string(), metadata));
             }
-            let [sha, parents, occurred_at, message] = <[&str; 4]>::try_from(columns).unwrap();
-            events.push(HistoryEvent {
-                schema_version: HISTORY_EVENT_SCHEMA_VERSION.into(),
-                event_id: event_id(project_id, &repo, sha),
-                project_id: project_id.into(),
-                kind: "base.commit".into(),
-                bundle_id: None,
-                bundle_title: None,
-                repo_id: Some(repo.id.clone()),
-                repo_remote: repo.remote.clone(),
-                base_branch: Some(repo.base_branch.clone()),
-                branch: Some(repo.base_branch.clone()),
-                commit: Some(sha.into()),
-                before_sha: parents.split_whitespace().next().map(Into::into),
-                after_sha: Some(sha.into()),
-                movement: None,
-                node_id: Some(format!("base:{}:{}:{sha}", repo.id, repo.base_branch)),
-                node_type: Some("base.commit".into()),
-                commit_group_id: None,
-                message: Some(message.into()),
-                occurred_at: Some(occurred_at.into()),
-                recorded_at: now_iso(),
-                recorded_by: "knit".into(),
-                metadata: Some(serde_json::json!({"observedRef": reference, "observedHead": head})),
-            });
         }
+        for (head, metadata) in heads {
+            events.extend(first_parent_events(
+                &checkout, project_id, &repo, &head, depth, bundles, &metadata,
+            )?);
+        }
+    }
+    let mut seen = BTreeSet::new();
+    events.retain(|event| seen.insert(event.event_id.clone()));
+    Ok(events)
+}
+
+fn repo_checkout(root: &Path, repo: &crate::model::ProjectRepoEntry) -> PathBuf {
+    let checkout = PathBuf::from(&repo.path);
+    if checkout.is_absolute() {
+        checkout
+    } else {
+        root.join(checkout)
+    }
+}
+
+/// One repository's base commits: the first-parent line below `head`, bounded
+/// by the configured depth or the oldest usable bundle anchor.
+fn first_parent_events(
+    checkout: &Path,
+    project_id: &str,
+    repo: &crate::model::ProjectRepoEntry,
+    head: &str,
+    depth: Option<crate::model::BaseCommitDepth>,
+    bundles: &[(PathBuf, ChangeGroup)],
+    metadata: &serde_json::Value,
+) -> Result<Vec<HistoryEvent>> {
+    let limit = match depth {
+        Some(crate::model::BaseCommitDepth::Count(count)) => Some(count),
+        Some(crate::model::BaseCommitDepth::All(_)) => None,
+        None => Some(anchor_depth(checkout, head, &anchors(bundles, &repo.id))?),
+    };
+    let mut args = vec![
+        "log".to_string(),
+        "--first-parent".into(),
+        "--no-show-signature".into(),
+        "--format=%H%x00%P%x00%cI%x00%s".into(),
+    ];
+    if let Some(limit) = limit {
+        args.push(format!("--max-count={limit}"));
+    }
+    args.extend([head.to_string(), "--".into()]);
+    let log = crate::git::git_output(checkout, args)?;
+    let mut events = Vec::new();
+    for line in log.lines() {
+        let columns = line.splitn(4, '\0').collect::<Vec<_>>();
+        if columns.len() != 4 {
+            continue;
+        }
+        let [sha, parents, occurred_at, message] = <[&str; 4]>::try_from(columns).unwrap();
+        events.push(HistoryEvent {
+            schema_version: HISTORY_EVENT_SCHEMA_VERSION.into(),
+            event_id: event_id(project_id, repo, sha),
+            project_id: project_id.into(),
+            kind: "base.commit".into(),
+            bundle_id: None,
+            bundle_title: None,
+            repo_id: Some(repo.id.clone()),
+            repo_remote: repo.remote.clone(),
+            base_branch: Some(repo.base_branch.clone()),
+            branch: Some(repo.base_branch.clone()),
+            commit: Some(sha.into()),
+            before_sha: parents.split_whitespace().next().map(Into::into),
+            after_sha: Some(sha.into()),
+            movement: None,
+            node_id: Some(format!("base:{}:{}:{sha}", repo.id, repo.base_branch)),
+            node_type: Some("base.commit".into()),
+            commit_group_id: None,
+            message: Some(message.into()),
+            occurred_at: Some(occurred_at.into()),
+            recorded_at: now_iso(),
+            recorded_by: "knit".into(),
+            metadata: Some(metadata.clone()),
+        });
     }
     Ok(events)
 }

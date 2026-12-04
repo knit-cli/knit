@@ -824,7 +824,11 @@ fn run_up_binds_services_across_colliding_ports_and_parallel_bundles() {
         )
         .unwrap();
     }
-    knit_with_env(&workspace, ["run", "up"], &env);
+    knit_with_env(
+        &workspace,
+        ["--bundle", "parallel-endpoints", "run", "up"],
+        &env,
+    );
     assert_ne!(assert_binding("parallel-endpoints"), first_port);
     knit_with_env(
         &workspace,

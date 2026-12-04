@@ -46,6 +46,8 @@ pub(crate) fn create_review(
     let cwd = &target.cwd;
     git_output(cwd, ["rev-parse", "--git-dir"])
         .context("fork compensation requires a local repository binding")?;
+    // The compensation commit is authored with the git-config identity.
+    crate::author::identity(cwd)?;
     let source = contribution::source(repo).context("missing source remote")?;
     let destination = contribution::destination(repo).context("missing target remote")?;
     let mut source_target = PrTarget::explicit(cwd, &identity.source);

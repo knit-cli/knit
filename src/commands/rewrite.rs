@@ -457,6 +457,13 @@ fn start_selected(
     });
     let selected = crate::repo_selectors::resolve_repo_indexes(&active, selectors, false)?;
     let mut repos = Vec::new();
+    // A squash authors new commits with the git-config identity.
+    if squash {
+        crate::author::require_identity(selected.iter().filter_map(|index| {
+            let repo = &active.bundle.repos[*index];
+            checkout_dir(&active, repo).map(|checkout| (&repo.id, checkout))
+        }))?;
+    }
     // Complete local preflight for every repo before even fetching a base.
     for repo in selected.iter().map(|i| &active.bundle.repos[*i]) {
         let repo_message = assignments.get(&repo.id).unwrap_or(&fallback);

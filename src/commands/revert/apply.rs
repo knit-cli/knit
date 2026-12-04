@@ -25,6 +25,7 @@ pub(super) fn apply_local_revert(
     plan: &RevertPlan,
     path: PathBuf,
 ) -> Result<()> {
+    preflight_local_identity(active, plan)?;
     let group_id = revert_group_id();
     let created_at = now_iso();
     let logical_message = format!("Revert {}", plan.target_message);
@@ -387,6 +388,20 @@ pub(crate) fn create_provider_revert_prs(
         out::node(&group_id)
     );
     Ok(group_id)
+}
+
+/// Revert commits are authored with the git-config identity; refuse before
+/// any repository is reverted when one of them has none.
+fn preflight_local_identity(active: &ActiveBundle, plan: &RevertPlan) -> Result<()> {
+    let checkouts = plan
+        .repos
+        .iter()
+        .map(|repo_plan| {
+            repo_context(active, &repo_plan.repo_id)
+                .map(|(_, worktree)| (repo_plan.repo_id.clone(), worktree))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    crate::author::require_identity(checkouts)
 }
 
 pub(super) fn preflight_plan(active: &ActiveBundle, plan: &RevertPlan) -> Result<()> {

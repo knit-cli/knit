@@ -1,7 +1,7 @@
 //! Read-side merge commands: `knit merge status` / `show`, and pushing a
 //! recorded merge run's branch-target steps to their remotes.
 
-use super::run::settle_local_branches;
+use super::run::{record_landed_bases, settle_local_branches};
 use super::{
     acquire_run_locks, latest_merge_run, resolve_stored_path, short_or_dash, short_sha, MergeRun,
     MergeRunStatus, MergeStepStatus, MergeTargetKind,
@@ -95,11 +95,17 @@ pub(super) fn push_recorded_merge_run(
         &[MergeRunStatus::Succeeded, MergeRunStatus::PushFailed],
     )?;
     let _locks = acquire_run_locks(root, &run)?;
-    push_merge_run_steps(root, &mut run, repos, set_upstream)?;
+    let pushed = push_merge_run_steps(root, &mut run, repos, set_upstream);
+    if pushed.is_err() {
+        // Steps that did push put their merges on the remote base all the same.
+        record_landed_bases(root, &run);
+    }
+    pushed?;
     settle_local_branches(root, &run)?;
     run.status = MergeRunStatus::Succeeded;
     run.updated_at = now_iso();
     write_json(&path, &run)?;
+    record_landed_bases(root, &run);
     Ok(())
 }
 

@@ -836,6 +836,9 @@ pub fn run(cli: Cli) -> Result<()> {
                     remote,
                     no_remote,
                     skip_checks,
+                    skip_requirements,
+                    wait,
+                    timeout,
                     keep_worktrees,
                     tag,
                     no_tag,
@@ -862,6 +865,9 @@ pub fn run(cli: Cli) -> Result<()> {
                                 anyhow::bail!(
                                     "requested destination differs from the exact saved plan"
                                 );
+                            }
+                            if !resume && !skip_requirements {
+                                commands::land::v2::refuse_artifact(plan, repo_roots.as_deref())?;
                             }
                             return commands::land::v2::apply_with_checks(
                                 plan,
@@ -923,6 +929,7 @@ pub fn run(cli: Cli) -> Result<()> {
                             &remote,
                             no_remote,
                             skip_checks,
+                            skip_requirements,
                             keep_worktrees,
                             tag,
                             no_tag,
@@ -931,6 +938,9 @@ pub fn run(cli: Cli) -> Result<()> {
                             expected_plan_hash.as_deref(),
                             json,
                             no_cache,
+                            wait.then(|| {
+                                timeout.unwrap_or(commands::land::DEFAULT_WAIT_TIMEOUT)
+                            }),
                         )
                     }
                 },
@@ -1150,7 +1160,18 @@ pub fn run(cli: Cli) -> Result<()> {
             pull,
             remote.as_deref(),
         ),
-        Commands::Commit { message, all } => commands::commit_staged(&message, all),
+        Commands::Commit {
+            message,
+            all,
+            repo_flags,
+            dry_run,
+            repos,
+        } => commands::commit_staged(
+            message.as_deref().unwrap_or_default(),
+            all,
+            &[repo_flags, repos].concat(),
+            dry_run,
+        ),
         Commands::Sign {
             repos,
             all,

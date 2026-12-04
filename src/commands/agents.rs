@@ -108,11 +108,21 @@ knit commit --all -m "Describe the feature change"
 knit publish create
 ```
 
+`knit commit --all` stages and commits every changed checkout of this bundle,
+including ones another agent is still working in, and prints one line per repo
+before it commits. Name repos to commit only those
+(`knit commit --all -m "…" <repo>...`); `knit commit --all --dry-run` lists what each
+repo would commit without staging or committing.
+
 `knit publish create` pushes every tracked feature branch and opens one review
 (PR/MR) per repo, so committing and publishing is the whole path to review. Use
 `knit push --set-upstream` only when you want the branches on `origin` without
 reviews. `knit publish create --dry-run` shows each review's title, body and draft
 choice; `PR-<repo>.md` or `PR.md` in this directory becomes the review body.
+
+`knit commit` prints, for each repo, what its commit changed and whether the
+checkout is clean or what is still uncommitted, and why a repo got no commit;
+there is no need to follow it with `git status` or `git log --stat` per repo.
 
 {teamwork_section}
 Before editing a path that may have cross-repo coupling, ask Knit which prior bundle work touched it:
@@ -122,7 +132,7 @@ knit related --repo <repo-id> path/inside/repo
 knit related --repo <repo-id> path/inside/repo --pull
 ```
 
-Knit uses Git history to find commits for the path, then expands matching Knit history into the related bundle, commit group, and companion repo commits. Inspect the printed `git show --stat` commands before changing risky areas.
+With `--repo`, the path is inside that repo from its root, exactly as given (in repo `catalog`, `catalog/schema.py` is the `catalog/` folder); without `--repo`, `<repo-id>/path/inside/repo` names the repo. Knit uses Git history to find commits for the path, then expands matching Knit history into the related bundle, commit group, and companion repo commits, including squash-merged commits through their `Knit-Bundle:` trailer. Inspect the printed `git show --stat` commands before changing risky areas. `knit diff --stat --bundle <bundle>` shows everything a related bundle changed in each repo, also once it is archived; drop `--stat` for patches.
 
 ## Useful Commands
 
@@ -492,7 +502,8 @@ fn project_agents_section(project: &KnitProject, include_teamwork: bool) -> Stri
 
 {default_repos}
 {observed_section}{draft_section}
-`knit project show {project_id}` lists paths and base branches. `knit related <repo-id>/<path>` shows earlier
+`knit project show {project_id}` lists paths and base branches. `knit related <repo-id>/<path>` (or
+`knit related --repo <repo-id> <path>`, with the path from the repo root as given) shows earlier
 bundles that touched a file, with their companion commits in other repos.
 {teamwork_section}{runtime_section}{landing_section}
 {end}

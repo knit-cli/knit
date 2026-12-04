@@ -371,6 +371,9 @@
               "type": "string",
               "minLength": 1
             }
+          },
+          "requirements": {
+            "$ref": "#/$defs/requirements"
           }
         },
         "additionalProperties": false
@@ -784,6 +787,38 @@
           "additionalProperties": false
         }
       ]
+    },
+    "requirements": {
+      "type": "object",
+      "description": "What the machine running this step needs, carried from the project recipe. Knit checks it locally before applying, without running anything; the result is shown, never stored in the plan.",
+      "additionalProperties": false,
+      "properties": {
+        "programs": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[^/\\\\]+$"
+          }
+        },
+        "files": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^(~(/|$)|\\$|/|[A-Za-z]:[\\\\/]|\\\\\\\\)"
+          }
+        },
+        "env": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+          }
+        }
+      }
     }
   },
   "allOf": [

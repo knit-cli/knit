@@ -5160,3 +5160,107 @@ fn scoped_history_retry_preserves_all_project_cursors() {
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+/// Source checkouts the workspace base reports as behind their base: each
+/// line says what brings that checkout up to date, nothing is fetched or
+/// moved, the lines survive a root `knit status` that refuses to pick a
+/// bundle, and `--json` keeps them out of the document.
+#[test]
+fn root_status_names_how_to_update_each_stale_source_checkout() {
+    let root = unique_temp_dir();
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["init", "demo"]);
+    let mut repos = Vec::new();
+    for label in ["backend", "frontend", "worker"] {
+        let (_remote, local, collaborator) = init_remote_repo(&root, label);
+        knit(
+            &workspace,
+            ["project", "add", label, local.to_str().unwrap()],
+        );
+        repos.push((local, collaborator));
+    }
+    knit(&workspace, ["bundle", "first"]);
+    knit(&workspace, ["bundle", "second"]);
+
+    let push_base = |collaborator: &Path, line: &str| {
+        append_line(&collaborator.join("app.txt"), line);
+        git(collaborator, ["commit", "-am", line]);
+        git(collaborator, ["push", "origin", "main"]);
+    };
+    for (local, collaborator) in &repos {
+        push_base(collaborator, "landed elsewhere");
+        git(local, ["fetch", "origin", "main"]);
+    }
+    let (backend, backend_collaborator) = &repos[0];
+    let (frontend, _) = &repos[1];
+    let (worker, _) = &repos[2];
+    append_line(&backend.join("app.txt"), "uncommitted local edit");
+    git(frontend, ["checkout", "-b", "topic"]);
+    fs::write(worker.join("notes.txt"), "local commit\n").unwrap();
+    git(worker, ["add", "notes.txt"]);
+    git(worker, ["commit", "-m", "Local commit"]);
+    // Never fetched here, so it is not counted: the report is as of the last fetch.
+    push_base(backend_collaborator, "not fetched yet");
+
+    let heads_before: Vec<_> = repos
+        .iter()
+        .map(|(local, _)| {
+            (
+                git(local, ["rev-parse", "HEAD"]),
+                git(local, ["rev-parse", "refs/remotes/origin/main"]),
+            )
+        })
+        .collect();
+
+    let refused = knit_fails(&workspace, ["status"]);
+    assert!(refused.contains("open bundles"), "{refused}");
+    assert!(
+        refused.contains("Source checkouts behind their base:"),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("backend: source checkout is on main, 1 commit behind origin/main as of the last fetch, and has uncommitted changes; commit or stash them, then run `knit pull --current`."),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("frontend: source checkout is on topic, 1 commit behind origin/main as of the last fetch; Knit leaves it there. Switch it to main and run `knit pull --current`"),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("worker: source checkout is on main, 1 commit behind origin/main as of the last fetch, with 1 commit of its own; run `knit pull --current --rebase`"),
+        "{refused}"
+    );
+
+    let workspace_status = knit(&workspace, ["workspace", "status"]);
+    assert_eq!(
+        workspace_status
+            .matches("stale: source checkout is")
+            .count(),
+        3,
+        "{workspace_status}"
+    );
+
+    let (stdout, stderr, ok) =
+        knit_split_output(&workspace, &["--bundle", "first", "status", "--json"], &[]);
+    assert!(ok, "{stdout}{stderr}");
+    let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(document["bundle"], "first");
+    assert!(
+        stderr.contains("Source checkouts behind their base:"),
+        "{stderr}"
+    );
+
+    // Inspection fetched nothing and moved nothing.
+    for ((local, _), before) in repos.iter().zip(&heads_before) {
+        assert_eq!(&git(local, ["rev-parse", "HEAD"]), &before.0);
+        assert_eq!(
+            &git(local, ["rev-parse", "refs/remotes/origin/main"]),
+            &before.1
+        );
+    }
+    assert!(git(backend, ["status", "--porcelain"]).contains(" M app.txt"));
+    assert_eq!(git(frontend, ["branch", "--show-current"]).trim(), "topic");
+
+    fs::remove_dir_all(root).unwrap();
+}

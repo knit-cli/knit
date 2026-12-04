@@ -379,6 +379,9 @@ pub enum Commands {
         json: bool,
     },
     /// Show cross-repo diffs against each repo base.
+    ///
+    /// For an archived bundle, or a repo whose checkout is gone, shows the
+    /// committed change from local Git objects, without fetching.
     Diff {
         /// Compare tracked working state with the live head of each recorded PR/MR.
         #[arg(long)]
@@ -643,7 +646,7 @@ pub enum Commands {
     },
     /// Find Knit bundles related to paths touched in Git history.
     Related {
-        /// Paths to inspect. Paths are repo-relative unless they include a project repo id prefix.
+        /// Paths to inspect. With --repo, paths inside that repo from its root, as given (`./` and `../` from the current directory); otherwise `<repo-id>/<path>`, or a path from the current directory inside a checkout.
         #[arg(required = true)]
         paths: Vec<PathBuf>,
         /// Repo id. Defaults to the repo containing cwd or a repo id prefix in the path.
@@ -666,13 +669,26 @@ pub enum Commands {
         remote: Option<String>,
     },
     /// Commit staged changes across tracked checkouts.
+    ///
+    /// Prints one line per repo with what it is about to commit before
+    /// committing. Name repos to limit the commit; other checkouts are not
+    /// staged, committed or recorded.
     Commit {
         /// Commit message to use in every repo with staged changes.
-        #[arg(short, long)]
-        message: String,
-        /// Stage every tracked change first, then commit, like `git commit -a`.
+        #[arg(short, long, required_unless_present = "dry_run")]
+        message: Option<String>,
+        /// Stage every change first, then commit, like `git commit -a`. Covers
+        /// every checkout of the bundle unless repos are named.
         #[arg(short = 'a', long = "all", alias = "stage")]
         all: bool,
+        /// Limit the commit to one or more repo ids or paths, like `knit add --repo`.
+        #[arg(short = 'r', long = "repo", value_name = "REPO")]
+        repo_flags: Vec<String>,
+        /// Print what each repo would commit, then stop without staging or committing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Optional repo ids or paths to limit the commit.
+        repos: Vec<String>,
     },
     /// Re-sign this bundle's commits in place, on the same base.
     ///
@@ -1786,6 +1802,20 @@ pub enum LandCommand {
         /// Land even when required checks are missing, red, or stale.
         #[arg(long)]
         skip_checks: bool,
+        /// Start even when steps declare requirements (programs, files,
+        /// environment variables) this machine does not meet.
+        #[arg(long)]
+        skip_requirements: bool,
+        /// First wait until every review the plan merges is ready: re-read its
+        /// live readiness until running checks finish and mergeability is known,
+        /// then apply. Stops at once on anything waiting cannot clear, such as a
+        /// failed check, a closed review, requested changes or a conflict.
+        #[arg(long, conflicts_with = "from_artifact")]
+        wait: bool,
+        /// How long --wait waits before giving up: seconds, or a value like
+        /// 90s, 45m, 2h or 1h30m. Defaults to 1h.
+        #[arg(long, value_name = "DURATION", requires = "wait", value_parser = crate::commands::land::parse_wait_timeout)]
+        timeout: Option<std::time::Duration>,
         /// Keep generated bundle worktrees after a successful land.
         #[arg(long = "keep-worktrees")]
         keep_worktrees: bool,

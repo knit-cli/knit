@@ -1854,3 +1854,202 @@ fn a_new_run_of_the_bundle_removes_the_checkouts_of_the_failed_run_it_replaces()
     assert_eq!(checkout_entries(&second).len(), 1);
     assert_eq!(linked_worktrees(&f.service).len(), 1);
 }
+
+/// A project whose deployment declares what this machine lacks, next to a
+/// step whose declaration is met. `marker` is written only if the
+/// deployment actually runs, `notified` only if the other step does.
+fn requirements_fixture() -> (Fixture, PathBuf, PathBuf) {
+    let f = Fixture::new();
+    let marker = f.root.join("deployed");
+    let notified = f.root.join("notified");
+    let script = "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text('ran')";
+    let mut p = read(&f.project);
+    p["landing"] = json!({
+        "merge": {"enabled": false},
+        "onFailure": "stop",
+        "deployments": [{
+            "id": "release",
+            "repoId": "service",
+            "whenChanged": ["*"],
+            "command": [python_executable(), "-c", script, marker],
+            "requirements": {
+                "programs": ["knit-missing-synthetic-program"],
+                "files": ["$KNIT_ROOT/missing-deploy-key"],
+                "env": ["KNIT_SYNTHETIC_UNSET_TOKEN"]
+            },
+            "verify": {"command": [python_executable(), "-c", "pass"]},
+            "recovery": {"mode": "manual", "reason": "Synthetic deployment"}
+        }],
+        "steps": [{
+            "id": "notify",
+            "type": "run",
+            "repoId": "service",
+            "effect": "read_only",
+            "recovery": {"mode": "none"},
+            "command": [python_executable(), "-c", script, notified],
+            "requirements": {"programs": ["git"], "files": ["$KNIT_ROOT/state"]}
+        }]
+    });
+    write(&f.project, &p);
+    (f, marker, notified)
+}
+
+fn text(output: &std::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+#[test]
+fn steps_this_machine_cannot_run_are_marked_and_apply_refuses_before_any_effect() {
+    let (f, marker, notified) = requirements_fixture();
+    let missing = "program knit-missing-synthetic-program is not on PATH; file $KNIT_ROOT/missing-deploy-key does not exist; environment variable KNIT_SYNTHETIC_UNSET_TOKEN is not set";
+
+    let generated = f.cmd(&["land", "plan"]);
+    assert!(generated.status.success(), "{}", text(&generated));
+    let shown = String::from_utf8_lossy(&generated.stdout).to_string();
+    for id in ["release", "release-verify"] {
+        assert!(
+            shown.contains(&format!("{id}: cannot run on this machine: {missing}")),
+            "{shown}"
+        );
+    }
+    assert!(!shown.contains("notify: cannot run"), "{shown}");
+    assert!(shown.contains("Not runnable on this machine: release, release-verify. Take them out with `knit land remove release release-verify`, or run `knit land apply --skip-requirements` to start anyway."), "{shown}");
+
+    // The declaration travels into the plan; this machine's check result and
+    // paths do not.
+    let path = f.root.join(".knit/land-plans/demo.land.json");
+    let saved = fs::read_to_string(&path).unwrap();
+    let plan: Value = serde_json::from_str(&saved).unwrap();
+    let step = |id: &str| {
+        plan["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        step("release")["requirements"]["files"],
+        json!(["$KNIT_ROOT/missing-deploy-key"])
+    );
+    assert_eq!(
+        step("release-verify")["requirements"],
+        step("release")["requirements"]
+    );
+    assert!(!saved.contains(&f.root.join("missing-deploy-key").display().to_string()));
+    assert!(!saved.contains("cannot run"), "{saved}");
+
+    let show = f.cmd(&["land", "show", "--plan", path.to_str().unwrap()]);
+    assert!(show.status.success(), "{}", text(&show));
+    assert!(String::from_utf8_lossy(&show.stdout)
+        .contains(&format!("release: cannot run on this machine: {missing}")));
+
+    let preflight = f.cmd(&[
+        "land",
+        "preflight",
+        "--plan",
+        path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(!preflight.status.success(), "{}", text(&preflight));
+    let report: Value = serde_json::from_slice(&preflight.stdout).unwrap();
+    assert_eq!(report["structural"]["valid"], true, "{report}");
+    assert_eq!(report["machine"]["valid"], false, "{report}");
+    let expected_missing = json!({
+        "programs": ["knit-missing-synthetic-program"],
+        "files": ["$KNIT_ROOT/missing-deploy-key"],
+        "env": ["KNIT_SYNTHETIC_UNSET_TOKEN"]
+    });
+    assert_eq!(
+        report["machine"]["unrunnable"],
+        json!([
+            {"step": "release", "missing": expected_missing},
+            {"step": "release-verify", "missing": expected_missing}
+        ])
+    );
+
+    let before = fs::read(&f.bundle).unwrap();
+    let refused = f.cmd(&["land", "apply", "--no-remote", "--keep-worktrees"]);
+    assert!(!refused.status.success());
+    let message = text(&refused);
+    assert!(
+        message.contains("Steps release, release-verify cannot run on this machine"),
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!("release: {missing}")),
+        "{message}"
+    );
+    assert!(
+        message.contains("`knit land remove release release-verify`"),
+        "{message}"
+    );
+    assert!(
+        message.contains("`knit land apply --skip-requirements`"),
+        "{message}"
+    );
+    assert!(!marker.exists() && !notified.exists());
+    assert_eq!(fs::read(&f.bundle).unwrap(), before);
+    assert!(!f.root.join(".knit/land-runs").exists());
+
+    // A runner applying the exact plan refuses the same way.
+    let artifact = f.cmd(&[
+        "land",
+        "apply",
+        "--plan",
+        path.to_str().unwrap(),
+        "--from-artifact",
+        f.bundle.to_str().unwrap(),
+        "--project-file",
+        f.project.to_str().unwrap(),
+        "--repo-roots",
+        "roots.json",
+        "--run-out",
+        "run.json",
+        "--out",
+        "out.json",
+    ]);
+    assert!(!artifact.status.success());
+    assert!(
+        text(&artifact).contains("cannot run on this machine"),
+        "{}",
+        text(&artifact)
+    );
+    assert!(!f.root.join("run.json").exists() && !marker.exists());
+
+    // Taking the steps out is one way through; the met step still runs.
+    let removed = f.cmd(&["land", "remove", "release", "release-verify"]);
+    assert!(removed.status.success(), "{}", text(&removed));
+    let shown = f.cmd(&["land"]);
+    assert!(
+        !text(&shown).contains("cannot run on this machine"),
+        "{}",
+        text(&shown)
+    );
+    let applied = f.cmd(&["land", "apply", "--no-remote", "--keep-worktrees"]);
+    assert!(applied.status.success(), "{}", text(&applied));
+    assert!(notified.exists());
+    assert!(!marker.exists());
+}
+
+#[test]
+fn skip_requirements_starts_a_plan_with_unmet_requirements() {
+    let (f, marker, notified) = requirements_fixture();
+    let generated = f.cmd(&["land", "plan"]);
+    assert!(generated.status.success(), "{}", text(&generated));
+    let applied = f.cmd(&[
+        "land",
+        "apply",
+        "--skip-requirements",
+        "--no-remote",
+        "--keep-worktrees",
+    ]);
+    assert!(applied.status.success(), "{}", text(&applied));
+    // The declaration is only checked: the command itself did not need it.
+    assert!(marker.exists() && notified.exists());
+}

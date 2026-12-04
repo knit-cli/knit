@@ -18,8 +18,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use related::{
-    git_commits_for_paths, prefetch_commit_subjects, print_related_instance, related_instance_time,
-    related_instances, related_repo_paths,
+    git_commits_for_paths, landed_commits, prefetch_commit_subjects, print_related_instance,
+    related_instance_time, related_instances, related_repo_paths,
 };
 use target::resolve_related_target;
 
@@ -145,11 +145,28 @@ pub fn show_related_history(
 
     if git_commits.is_empty() {
         println!("{}", out::muted("No Git commits touched those paths."));
+        for command in &target.prefix_hints {
+            println!(
+                "{}",
+                out::muted(format!(
+                    "Paths after --repo are inside that repository, so a leading `{}/` is a folder. For the path at the repository root, run `{command}`.",
+                    target.repo_id
+                ))
+            );
+        }
         return Ok(());
     }
 
     let events = load_history_events(&root, &project_id)?;
-    let mut instances = related_instances(&events, &target.repo_id, &commit_set);
+    let landed = landed_commits(
+        &root,
+        &project_id,
+        &target.repo_id,
+        &target.checkout,
+        &git_commits,
+        &events,
+    );
+    let mut instances = related_instances(&events, &target.repo_id, &commit_set, &landed);
     if instances.is_empty() {
         println!(
             "{}",

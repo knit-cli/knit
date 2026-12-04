@@ -102,7 +102,13 @@ fn rich_landing() -> Value {
                         "repoId": "backend",
                         "whenChanged": ["*"],
                         "timeoutSeconds": 60,
-                        "command": ["sh", "-c", "true"]
+                        "command": ["sh", "-c", "true"],
+                        "requirements": {
+                            "programs": ["sh"],
+                            "files": ["$KNIT_ROOT"],
+                            "env": ["PATH"]
+                        },
+                        "verify": { "command": ["sh", "-c", "true"] }
                     }
                 ]
             }
@@ -218,6 +224,16 @@ fn published_schemas_describe_the_artifacts_knit_writes() {
     let release_plan = read(&release_plan_path);
     assert_eq!(release_plan["requiredExecutorVersion"], "0.4");
     assert_eq!(release_plan["preflight"]["mergeability"], "all");
+    // A deployment's declared requirements reach its step and its verify step.
+    for id in ["stage-backend", "stage-backend-verify"] {
+        let step = release_plan["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["id"] == id)
+            .unwrap_or_else(|| panic!("{id} missing from {release_plan}"));
+        assert_eq!(step["requirements"]["programs"], json!(["sh"]), "{id}");
+    }
     assert_valid(
         &plan_schema,
         &release_plan,
@@ -911,6 +927,66 @@ fn ordinary_plan_versions_remain_valid_without_release_policies() {
     legacy["onFailure"] = json!("resume");
     legacy["requiredExecutorVersion"] = json!("0.4");
     assert_invalid(&schema, &legacy, "executor 0.4 on a legacy plan");
+}
+
+/// Step requirements are additive: the same small vocabulary is accepted on
+/// project recipes and on plan steps, and malformed declarations are refused.
+#[test]
+fn step_requirements_shapes_match_in_project_and_plan() {
+    let plan_schema = schema_file("land-plan");
+    let project_schema = schema_file("project");
+    let valid = json!({
+        "programs": ["docker", "ssh"],
+        "files": ["~/.ssh/deploy_key", "$KNIT_ROOT/svartal/deploy.sh", "/etc/hosts"],
+        "env": ["HCLOUD_TOKEN"]
+    });
+    let invalids = [
+        json!({"programs": ["/usr/bin/docker"]}),
+        json!({"programs": [""]}),
+        json!({"files": ["relative/key"]}),
+        json!({"files": ["~other/key"]}),
+        json!({"env": ["NOT-A-NAME"]}),
+        json!({"program": ["docker"]}),
+        json!(["docker"]),
+    ];
+    let plan_with = |requirements: Value| {
+        let mut plan = base_plan();
+        plan["steps"].as_array_mut().unwrap().push(json!({
+            "id": "deploy-api", "type": "deploy", "repoId": "api",
+            "deploymentMode": "command", "command": ["deploy"], "needs": ["merge-api"],
+            "requirements": requirements
+        }));
+        plan
+    };
+    let project_with = |requirements: Value| {
+        json!({"schemaVersion": "0.1", "kind": "KnitProject", "id": "synthetic",
+        "createdAt": "2026-09-25T00:00:00Z", "updatedAt": "2026-09-25T00:00:00Z",
+        "repos": [], "landing": {
+            "deployments": [{"id": "deploy-api", "repoId": "api", "command": ["deploy"],
+                "requirements": requirements.clone(),
+                "verify": {"command": ["check"], "requirements": requirements.clone()}}],
+            "steps": [{"id": "notify", "command": ["notify"], "requirements": requirements}]
+        }})
+    };
+    assert_valid(
+        &plan_schema,
+        &plan_with(valid.clone()),
+        "plan step requirements",
+    );
+    assert_valid(&project_schema, &project_with(valid), "recipe requirements");
+    assert_valid(&plan_schema, &base_plan(), "a plan without requirements");
+    for invalid in invalids {
+        assert_invalid(
+            &plan_schema,
+            &plan_with(invalid.clone()),
+            "bad plan requirements",
+        );
+        assert_invalid(
+            &project_schema,
+            &project_with(invalid),
+            "bad recipe requirements",
+        );
+    }
 }
 
 #[test]

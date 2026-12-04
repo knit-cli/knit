@@ -112,6 +112,59 @@ pub fn base_tip_event_ids(root: &Path, project_id: &str) -> Result<Vec<(String, 
     base::tip_event_ids(root, project_id)
 }
 
+/// One repository a landing put work on: the branch it landed in and, when
+/// the landing knows it, the commit it left on that branch on the remote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandedBase {
+    pub repo_id: String,
+    pub branch: String,
+    pub revision: Option<String>,
+}
+
+/// Record the `base.commit` events a landing created, for the repositories it
+/// landed in on their configured base branch, without waiting for a refresh.
+/// See [`base::landed_events`] for what is observed; landings into any other
+/// branch record nothing here. Never fetches. The project is the bundle's, or
+/// the workspace's active project when the landing has no bundle.
+pub fn record_landed_base_commits(
+    root: &Path,
+    bundle: Option<&ChangeGroup>,
+    landed: &[LandedBase],
+) -> Result<usize> {
+    if landed.is_empty() {
+        return Ok(0);
+    }
+    let project_id = match bundle {
+        Some(bundle) => history_project_id(root, bundle)?,
+        None => load_config(root)
+            .ok()
+            .and_then(|config| config.active_project)
+            .filter(|project_id| project_path(root, project_id).exists()),
+    };
+    let Some(project_id) = project_id else {
+        return Ok(0);
+    };
+    let bundles = project_bundles(root, &project_id)?;
+    let events = base::landed_events(root, &project_id, &bundles, landed)?;
+    append_history_events(root, &project_id, &events)
+}
+
+/// [`record_landed_base_commits`] for a landing command. The merges already
+/// happened, so recording is bookkeeping: a failure is a warning that says
+/// how to catch up, never a failed or rolled-back landing.
+pub fn record_landed_base_commits_or_warn(
+    root: &Path,
+    bundle: Option<&ChangeGroup>,
+    landed: &[LandedBase],
+) {
+    if let Err(error) = record_landed_base_commits(root, bundle, landed) {
+        crate::human!(
+            "{} the landing went through, but the base commits it created were not recorded in the project history ({error:#}). Run `knit history refresh` to record them.",
+            crate::output::warn("warning:")
+        );
+    }
+}
+
 pub fn record_bundle_history(root: &Path, bundle: &ChangeGroup) -> Result<usize> {
     let Some(project_id) = history_project_id(root, bundle)? else {
         return Ok(0);

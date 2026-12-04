@@ -1,0 +1,6 @@
+# Test threads get the stack the CLI itself runs on (see src/main.rs). Building
+# or parsing the whole clap command in a debug build needs more than the 2 MiB
+# a test thread gets by default, and on Windows that overflow aborts the test
+# binary, taking every test after it down too.
+[env]
+RUST_MIN_STACK = "16777216"

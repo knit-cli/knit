@@ -8,10 +8,14 @@
 //! isolated temp checkouts). Nothing is mutated: no remote ref changes, no
 //! source checkout writes, no run receipts.
 //!
+//! It also checks the requirements steps declare (programs on PATH, files,
+//! environment variables) against this machine, without running anything.
+//!
 //! The JSON contract is machine-readable for an attached local UI handoff:
-//! `{valid, planHash, structural, live, checks[], errors[], handoff}` where
-//! each check is `{repoId, sourceBranch, sourceSha, targetBranch, targetSha,
-//! status, conflicts[]}`.
+//! `{valid, planHash, structural, live, machine, checks[], errors[], handoff}`
+//! where each check is `{repoId, sourceBranch, sourceSha, targetBranch,
+//! targetSha, status, conflicts[]}` and `machine` is `{valid, unrunnable[]}`
+//! with each entry `{step, missing: {programs?, files?, env?}}`.
 
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
@@ -96,7 +100,20 @@ pub fn preflight(
     }
     errors.extend(live_errors.iter().cloned());
     let live_valid = live_errors.is_empty();
-    let valid = structural["valid"] == true && live_valid;
+    // Declared step requirements, checked on this machine without running anything.
+    let machine_root = match &active {
+        Some(active) => active.root.clone(),
+        None => super::requirements::runner_root(plan_path),
+    };
+    let unrunnable = super::requirements::unmet(&plan, &machine_root, &roots);
+    for unmet in &unrunnable {
+        errors.push(format!(
+            "{} cannot run on this machine: {}",
+            unmet.id,
+            unmet.describe()
+        ));
+    }
+    let valid = structural["valid"] == true && live_valid && unrunnable.is_empty();
     let report = json!({
         "valid": valid,
         "planHash": super::graph::canonical_hash(&plan),
@@ -105,6 +122,10 @@ pub fn preflight(
         "live": {
             "mergeability": if super::mergeability::mergeability_enabled(&plan) { json!("all") } else { Value::Null },
             "valid": live_valid,
+        },
+        "machine": {
+            "valid": unrunnable.is_empty(),
+            "unrunnable": unrunnable.iter().map(|u| u.to_json()).collect::<Vec<_>>(),
         },
         "checks": super::mergeability::checks_to_json(&checks),
         "errors": errors,
@@ -154,6 +175,7 @@ pub fn preflight(
         if !super::mergeability::mergeability_enabled(&plan) {
             println!("  mergeability policy absent: no merge simulation required");
         }
+        super::requirements::print(&plan, &unrunnable);
     }
     if !valid {
         bail!("landing preflight failed");

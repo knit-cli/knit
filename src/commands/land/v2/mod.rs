@@ -1,5 +1,6 @@
 //! Versioned saved-plan entry points. The JSON document is the execution identity;
 //! workflow compilation never mutates that document or its hash.
+mod base_commits;
 mod branch_checkout;
 pub(crate) mod checkouts;
 mod destinations;
@@ -16,6 +17,8 @@ mod ledger;
 mod runtime;
 pub(crate) use ledger::repair_landed_nodes;
 mod remove;
+mod requirements;
+pub(crate) use requirements::{refuse_artifact, refuse_local};
 mod sequence;
 pub use remove::remove;
 mod source;

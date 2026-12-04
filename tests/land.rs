@@ -4719,3 +4719,314 @@ fn a_lane_landing_never_touches_a_source_checkout_on_the_lane_branch() {
 
     fs::remove_dir_all(root).unwrap();
 }
+
+/// A published two-repo bundle whose saved v0.2 plan is ready to apply: the
+/// fake forge reports the real feature heads, and readiness reads the scripted
+/// CI in `ci-<repo>` (one line per reading: pending, pass or fail).
+fn wait_ready_bundle(
+    root: &Path,
+    backend_ci: &str,
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let (workspace, fake_bin, fake_gh_dir) = publish_two_repo_bundle(root);
+    let bundle = read_bundle(&workspace);
+    for repo in bundle["repos"].as_array().unwrap() {
+        let id = repo["id"].as_str().unwrap();
+        fs::write(
+            fake_gh_dir.join(format!("head-{id}")),
+            repo["headSha"].as_str().unwrap(),
+        )
+        .unwrap();
+        // A real merge on the remote, so the landed revision exists.
+        fs::write(
+            fake_gh_dir.join(format!("clone-{id}")),
+            root.join(format!("{id}-collaborator")).to_str().unwrap(),
+        )
+        .unwrap();
+    }
+    fs::write(fake_gh_dir.join("ci-backend"), backend_ci).unwrap();
+    fs::write(fake_gh_dir.join("ci-frontend"), "pass\n").unwrap();
+    common::knit_with_fake_gh(&workspace, ["land"], &fake_bin, &fake_gh_dir);
+    (workspace, fake_bin, fake_gh_dir)
+}
+
+const WAIT_ENV: &[(&str, &str)] = &[
+    ("KNIT_LAND_WAIT_INTERVAL_MS", "20"),
+    ("KNIT_MERGEABILITY_SETTLE_MS", "0"),
+];
+
+fn ci_reads(fake_gh_dir: &Path, repo: &str) -> usize {
+    fs::read_to_string(fake_gh_dir.join(format!("ci-reads-{repo}")))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+fn nothing_landed(workspace: &Path, fake_gh_dir: &Path) {
+    assert!(!fake_gh_dir.join("merge-order.txt").exists());
+    assert!(
+        !workspace.join(".knit/land-runs").exists()
+            || fs::read_dir(workspace.join(".knit/land-runs"))
+                .unwrap()
+                .next()
+                .is_none()
+    );
+    assert_eq!(read_bundle(workspace)["state"].as_str(), Some("open"));
+}
+
+#[test]
+fn land_apply_wait_lands_once_running_checks_pass() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) =
+        wait_ready_bundle(&root, "pending\npending\npending\npass\n");
+
+    // `knit land check` reads the same readiness and points at --wait.
+    let check = common::knit_with_fake_gh_env(
+        &workspace,
+        ["land", "check"],
+        &fake_bin,
+        &fake_gh_dir,
+        WAIT_ENV,
+    );
+    assert!(check.contains("waiting on host (checks)"), "{check}");
+    assert!(
+        check.contains("`knit land apply --wait` lands once it is done"),
+        "{check}"
+    );
+
+    let apply = common::knit_with_fake_gh_env(
+        &workspace,
+        ["land", "apply", "--no-remote", "--wait"],
+        &fake_bin,
+        &fake_gh_dir,
+        WAIT_ENV,
+    );
+    assert!(
+        apply.contains("Waiting up to 1h for 2 reviews to be ready, checking every 20ms:"),
+        "{apply}"
+    );
+    // One line when a review's state changes, not one per reading.
+    assert!(ci_reads(&fake_gh_dir, "backend") >= 3, "{apply}");
+    assert_eq!(
+        apply
+            .matches("backend #101: waiting: checks running: build")
+            .count(),
+        1,
+        "{apply}"
+    );
+    assert_eq!(apply.matches("frontend #202: ready").count(), 1, "{apply}");
+    let ready = apply.find("backend #101: ready").expect(&apply);
+    let applying = apply
+        .find("Every review is ready; applying the inspected plan.")
+        .expect(&apply);
+    assert!(ready < applying, "{apply}");
+    assert!(
+        fs::read_to_string(fake_gh_dir.join("merge-order.txt"))
+            .unwrap()
+            .contains("backend"),
+        "{apply}"
+    );
+    assert_eq!(read_bundle(&workspace)["state"].as_str(), Some("archived"));
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn land_apply_wait_stops_at_once_when_a_check_fails() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) = wait_ready_bundle(&root, "pending\nfail\n");
+
+    let error = common::knit_fails_with_fake_gh_env(
+        &workspace,
+        ["land", "apply", "--no-remote", "--wait", "--timeout", "30s"],
+        &fake_bin,
+        &fake_gh_dir,
+        WAIT_ENV,
+    );
+    assert!(
+        error.contains("backend #101: waiting: checks running: build"),
+        "{error}"
+    );
+    assert!(
+        error.contains("Not landing: backend #101 is blocked: checks failing: build."),
+        "{error}"
+    );
+    assert!(error.contains("nothing was landed"), "{error}");
+    // It stopped on the reading that showed the failure.
+    assert_eq!(ci_reads(&fake_gh_dir, "backend"), 2, "{error}");
+    nothing_landed(&workspace, &fake_gh_dir);
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn land_apply_wait_times_out_without_landing() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) = wait_ready_bundle(&root, "pending\n");
+
+    let error = common::knit_fails_with_fake_gh_env(
+        &workspace,
+        ["land", "apply", "--no-remote", "--wait", "--timeout", "1s"],
+        &fake_bin,
+        &fake_gh_dir,
+        WAIT_ENV,
+    );
+    assert!(
+        error.contains("Timed out after 1s waiting for backend #101 (checks running: build)."),
+        "{error}"
+    );
+    assert!(error.contains("Nothing was landed"), "{error}");
+    assert!(ci_reads(&fake_gh_dir, "backend") >= 1, "{error}");
+    nothing_landed(&workspace, &fake_gh_dir);
+
+    // --timeout only qualifies --wait.
+    let error = common::knit_fails_with_fake_gh_env(
+        &workspace,
+        ["land", "apply", "--no-remote", "--timeout", "1s"],
+        &fake_bin,
+        &fake_gh_dir,
+        WAIT_ENV,
+    );
+    assert!(error.contains("--wait"), "{error}");
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn land_apply_wait_refuses_a_plan_changed_while_waiting() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) = wait_ready_bundle(&root, "pending\npass\n");
+    let plan = workspace.join(".knit/land-plans/venue-capacity.land.json");
+    let mut edited: Value = serde_json::from_str(&fs::read_to_string(&plan).unwrap()).unwrap();
+    edited["steps"][0]["timeoutSeconds"] = json!(1234);
+    let edited_path = root.join("edited.land.json");
+    fs::write(&edited_path, serde_json::to_string_pretty(&edited).unwrap()).unwrap();
+    assert_ne!(
+        fs::read_to_string(&plan).unwrap(),
+        fs::read_to_string(&edited_path).unwrap()
+    );
+    fs::write(
+        fake_gh_dir.join("ci-hook-backend"),
+        format!(
+            "cp {} {}\n",
+            shell_quote(edited_path.to_str().unwrap()),
+            shell_quote(plan.to_str().unwrap())
+        ),
+    )
+    .unwrap();
+
+    let error = common::knit_fails_with_fake_gh_env(
+        &workspace,
+        ["land", "apply", "--no-remote", "--wait"],
+        &fake_bin,
+        &fake_gh_dir,
+        WAIT_ENV,
+    );
+    assert!(
+        error.contains("changed while waiting, so nothing was landed"),
+        "{error}"
+    );
+    nothing_landed(&workspace, &fake_gh_dir);
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn land_apply_wait_does_not_wait_for_a_required_check_nobody_recorded() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) = wait_ready_bundle(&root, "pending\n");
+    let plan = workspace.join(".knit/land-plans/venue-capacity.land.json");
+    let mut document: Value = serde_json::from_str(&fs::read_to_string(&plan).unwrap()).unwrap();
+    document["requireChecks"] = json!(["ci"]);
+    fs::write(&plan, serde_json::to_string_pretty(&document).unwrap()).unwrap();
+
+    let error = common::knit_fails_with_fake_gh_env(
+        &workspace,
+        ["land", "apply", "--no-remote", "--wait"],
+        &fake_bin,
+        &fake_gh_dir,
+        WAIT_ENV,
+    );
+    assert!(
+        error.contains("Not waiting: required checks are not green"),
+        "{error}"
+    );
+    assert!(error.contains("ci (missing)"), "{error}");
+    assert_eq!(ci_reads(&fake_gh_dir, "backend"), 0, "{error}");
+    nothing_landed(&workspace, &fake_gh_dir);
+
+    // --skip-checks still only skips Knit's recorded checks: the host's
+    // running checks are waited for all the same.
+    let error = common::knit_fails_with_fake_gh_env(
+        &workspace,
+        [
+            "land",
+            "apply",
+            "--no-remote",
+            "--wait",
+            "--skip-checks",
+            "--timeout",
+            "0",
+        ],
+        &fake_bin,
+        &fake_gh_dir,
+        WAIT_ENV,
+    );
+    assert!(
+        error.contains("Timed out after 0s waiting for backend #101 (checks running: build)."),
+        "{error}"
+    );
+    nothing_landed(&workspace, &fake_gh_dir);
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn land_apply_wait_can_be_interrupted_without_landing() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) = wait_ready_bundle(&root, "pending\n");
+    let path = std::env::join_paths(
+        std::iter::once(fake_bin.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_knit"))
+        .args(["land", "apply", "--no-remote", "--wait"])
+        .current_dir(&workspace)
+        .env("KNIT_HOME", isolated_knit_home())
+        .env("GIT_CONFIG_GLOBAL", isolated_git_config_global())
+        .env_remove("KNIT_BUNDLE")
+        .env_remove("KNIT_SESSION")
+        .env("PATH", path)
+        .env("GH_FAKE_DIR", &fake_gh_dir)
+        .envs(WAIT_ENV.iter().copied())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    while ci_reads(&fake_gh_dir, "backend") < 2 {
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let pid = child.id().to_string();
+    assert!(std::process::Command::new("kill")
+        .args(["-INT", &pid])
+        .status()
+        .unwrap()
+        .success());
+    let output = child.wait_with_output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("Stopped waiting: interrupted. Nothing was landed"),
+        "{text}"
+    );
+    nothing_landed(&workspace, &fake_gh_dir);
+
+    fs::remove_dir_all(root).unwrap();
+}

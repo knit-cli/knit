@@ -65,7 +65,7 @@ Expected result:
 - The bundle has `feature.created`, `repo.added`, and `worktree.materialized` nodes after `knit bundle`.
 - `.knit/worktrees/venue-capacity/backend` and `.knit/worktrees/venue-capacity/frontend` exist, while `docs` is not tracked until explicitly added.
 - `knit add` reports staged changes before the commit.
-- `knit commit` creates one commit in each staged checkout.
+- `knit commit` creates one commit in each staged checkout and prints, under each, the files changed with insertions and deletions and whether the checkout is clean.
 - `knit log -1` shows one logical commit group with both repo SHAs, and the bundle has a `commit.group` node.
 - `knit show HEAD` shows the node details and git stats for the latest logical group.
 - `knit revert HEAD` writes a plan, and `knit revert HEAD --apply` creates one revert commit per affected repo plus a `revert.group` node. When `HEAD` is a `feature.landed` node, the plan uses provider-native PR reverts and records the newly opened cross-repo review group as `pr.revert`.

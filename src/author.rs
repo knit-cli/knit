@@ -11,16 +11,66 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+const SET_IDENTITY: &str = "Set them with `git config --global user.name \"Your Name\"` and `git config --global user.email you@example.com` (or without --global, inside one repository)";
+
+/// The configured `user.name` and `user.email`, from any git config scope.
+/// Knit treats this pair as the usable identity: commits it creates are
+/// authored with it, and outgoing commits are checked against it.
 pub(crate) fn identity(cwd: &Path) -> Result<(String, String)> {
-    let read = |key| -> Result<String> {
-        let value = git_output_optional(cwd, ["config", "--get", key])?
-            .filter(|value| !value.trim().is_empty())
-            .with_context(|| {
-                format!("Configure {key} in git config before creating or pushing commits")
-            })?;
-        Ok(value)
+    match read_identity(cwd)? {
+        (Some(name), Some(email)) => Ok((name, email)),
+        (name, email) => bail!(
+            "Configure {} in git config before creating or pushing commits. {SET_IDENTITY}.",
+            missing_keys(&name, &email)
+        ),
+    }
+}
+
+fn read_identity(cwd: &Path) -> Result<(Option<String>, Option<String>)> {
+    let read = |key| -> Result<Option<String>> {
+        Ok(git_output_optional(cwd, ["config", "--get", key])?
+            .filter(|value| !value.trim().is_empty()))
     };
     Ok((read("user.name")?, read("user.email")?))
+}
+
+fn missing_keys(name: &Option<String>, email: &Option<String>) -> &'static str {
+    match (name, email) {
+        (None, None) => "user.name and user.email",
+        (None, Some(_)) => "user.name",
+        _ => "user.email",
+    }
+}
+
+/// Refuse before Knit creates any commit when a checkout it is about to commit
+/// in has no usable identity. Without `user.name` and `user.email`, git would
+/// make one up from the operating-system user and this computer's host name,
+/// and that invented identity would end up in the commit and in the bundle's
+/// record. Every checkout is checked first, so a refusal never leaves some
+/// repositories committed and others not.
+pub(crate) fn require_identity<S, P>(checkouts: impl IntoIterator<Item = (S, P)>) -> Result<()>
+where
+    S: AsRef<str>,
+    P: AsRef<Path>,
+{
+    let mut failures = Vec::new();
+    for (repo_id, cwd) in checkouts {
+        let (name, email) = read_identity(cwd.as_ref())?;
+        if name.is_none() || email.is_none() {
+            failures.push(format!(
+                "{}: missing {}",
+                repo_id.as_ref(),
+                missing_keys(&name, &email)
+            ));
+        }
+    }
+    if failures.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "Git config does not set user.name and user.email for every repository below, so git would make up an identity from this computer's user and host name. Stopped before creating any commit.\n{}\n{SET_IDENTITY}, then run the command again.",
+        failures.join("\n")
+    )
 }
 
 /// Ignore ambient author overrides without changing process-global environment.

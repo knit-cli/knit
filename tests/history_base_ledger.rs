@@ -156,3 +156,102 @@ fn configured_base_tracks_external_merges_but_not_an_intermediate_branch() {
     assert!(combined.contains("[bundle activity]"));
     fs::remove_dir_all(root).unwrap();
 }
+
+/// `knit land apply` merges a review through the code host, which puts the
+/// merge on the remote base without anything fetching it. The landing already
+/// reads the merged revision from the provider and fetches that commit to pin
+/// its receipt, so it records the base commits from there: `knit log --all`
+/// lists the merge right after the landing, without a refresh and without a
+/// note that the ledger is behind, and a refresh after fetching adds none of
+/// those base commits again.
+#[test]
+fn a_landing_records_the_base_commits_its_merges_created() {
+    let root = unique_temp_dir();
+    let (_remote, backend, _collaborator) = init_remote_repo(&root, "backend");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["init", "demo"]);
+    knit(
+        &workspace,
+        ["project", "add", "backend", backend.to_str().unwrap()],
+    );
+    let project_path = workspace.join(".knit/projects/demo.project.json");
+    let mut project: Value =
+        serde_json::from_str(&fs::read_to_string(&project_path).unwrap()).unwrap();
+    project["landing"] = serde_json::json!({"provider": "github", "merge": {"method": "merge"}});
+    fs::write(
+        &project_path,
+        serde_json::to_string_pretty(&project).unwrap(),
+    )
+    .unwrap();
+    knit(&workspace, ["bundle", "venue capacity"]);
+    append_line(
+        &workspace.join(".knit/worktrees/venue-capacity/backend/app.txt"),
+        "landed change",
+    );
+    knit(&workspace, ["commit", "--all", "-m", "Landing change"]);
+
+    let fake_gh_dir = root.join("fake-gh");
+    let fake_bin = root.join("fake-bin");
+    write_fake_gh(&fake_bin, &fake_gh_dir);
+    knit_with_fake_gh(
+        &workspace,
+        ["publish", "create", "--github", "--no-sync"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    let bundle: Value = serde_json::from_str(
+        &fs::read_to_string(workspace.join(".knit/bundles/venue-capacity.bundle.json")).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        fake_gh_dir.join("head-backend"),
+        bundle["repos"][0]["headSha"].as_str().unwrap(),
+    )
+    .unwrap();
+    // The fake host really merges, from a clone of its own.
+    fs::write(
+        fake_gh_dir.join("clone-backend"),
+        root.join("backend-collaborator").to_str().unwrap(),
+    )
+    .unwrap();
+
+    knit_with_fake_gh(&workspace, ["land"], &fake_bin, &fake_gh_dir);
+    knit_with_fake_gh(
+        &workspace,
+        ["land", "apply", "--no-remote"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    let merged = fs::read_to_string(fake_gh_dir.join("merged-backend.sha"))
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    let base = events(&workspace, "base");
+    assert!(
+        base.iter()
+            .any(|e| e["kind"] == "base.commit" && e["commit"] == merged),
+        "{base:?}"
+    );
+    let (stdout, stderr, ok) = knit_split_output(&workspace, &["log", "--all", "--oneline"], &[]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains(&merged[..7]), "{stdout}");
+    assert!(!stderr.contains("history refresh"), "{stderr}");
+
+    let base_ids = |workspace: &std::path::Path| {
+        let mut ids = events(workspace, "base")
+            .iter()
+            .filter(|e| e["kind"] == "base.commit")
+            .map(|e| e["eventId"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        ids.sort();
+        ids
+    };
+    let recorded = base_ids(&workspace);
+    git(&backend, ["fetch", "origin"]);
+    assert_eq!(git(&backend, ["rev-parse", "origin/main"]).trim(), merged);
+    knit(&workspace, ["history", "refresh"]);
+    assert_eq!(base_ids(&workspace), recorded);
+    fs::remove_dir_all(root).unwrap();
+}

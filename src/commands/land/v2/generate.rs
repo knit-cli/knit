@@ -312,6 +312,7 @@ pub(super) fn build(
                 "interactive",
                 "runner",
                 "cache",
+                "requirements",
             ] {
                 if let Some(v) = recipe.get(k) {
                     s[k] = v.clone();
@@ -695,7 +696,7 @@ fn command_inherit(command: &Value, parent: &Value) -> Value {
     if !env.is_empty() {
         result["env"] = json!(env);
     }
-    for key in ["cwd", "timeoutSeconds", "checkout", "cache"] {
+    for key in ["cwd", "timeoutSeconds", "checkout", "cache", "requirements"] {
         if result.get(key).is_none() {
             if let Some(value) = parent.get(key) {
                 result[key] = value.clone();
@@ -707,6 +708,12 @@ fn command_inherit(command: &Value, parent: &Value) -> Value {
 
 pub(crate) fn display_plan(active: &ActiveBundle, plan: &Value, path: &Path) -> Result<()> {
     let (steps, waves) = super::graph::compile(plan)?;
+    let project = local_project(active).unwrap_or(Value::Null);
+    let unrunnable = super::requirements::unmet(
+        plan,
+        &active.root,
+        &super::requirements::local_roots(active, &project),
+    );
     let mut effective = plan.clone();
     effective["steps"] = json!(steps);
     let display: super::super::LandPlan = serde_json::from_value(effective)?;
@@ -771,6 +778,15 @@ pub(crate) fn display_plan(active: &ActiveBundle, plan: &Value, path: &Path) -> 
             );
         }
         println!("{} recovery={}", step["id"], recovery(&step));
+        if let Some(unmet) = unrunnable.iter().find(|u| step["id"] == u.id.as_str()) {
+            println!(
+                "{}: {} {}",
+                step["id"].as_str().unwrap_or(""),
+                crate::output::warn("cannot run on this machine:"),
+                unmet.describe()
+            );
+        }
     }
+    super::requirements::print(plan, &unrunnable);
     Ok(())
 }

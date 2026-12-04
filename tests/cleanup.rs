@@ -291,6 +291,8 @@ fn bundle_prune_removes_only_bundles_with_all_recorded_prs_merged() {
     knit(
         &workspace,
         [
+            "--bundle",
+            "open-cleanup",
             "bundle",
             "add",
             backend.to_str().unwrap(),
@@ -419,10 +421,28 @@ fn bundle_prune_removes_clean_dead_work_with_missing_publications() {
     write_bundle_publications_for_repos(&workspace, "partial-landed", "MERGED", &["backend"]);
 
     knit(&workspace, ["bundle", "abandoned cleanup"]);
-    knit(&workspace, ["bundle", "add", backend.to_str().unwrap()]);
+    knit(
+        &workspace,
+        [
+            "--bundle",
+            "abandoned-cleanup",
+            "bundle",
+            "add",
+            backend.to_str().unwrap(),
+        ],
+    );
 
     knit(&workspace, ["bundle", "dirty cleanup"]);
-    knit(&workspace, ["bundle", "add", frontend.to_str().unwrap()]);
+    knit(
+        &workspace,
+        [
+            "--bundle",
+            "dirty-cleanup",
+            "bundle",
+            "add",
+            frontend.to_str().unwrap(),
+        ],
+    );
     let dirty_feature = workspace.join(".knit/worktrees/dirty-cleanup/frontend");
     append_line(&dirty_feature.join("app.txt"), "dirty local edit");
 
@@ -491,7 +511,16 @@ fn bundle_prune_untracked_flag_prunes_untracked_only_dead_work() {
 
     // Dead work with a tracked modification must stay protected even with --untracked.
     knit(&workspace, ["bundle", "dirty cleanup"]);
-    knit(&workspace, ["bundle", "add", frontend.to_str().unwrap()]);
+    knit(
+        &workspace,
+        [
+            "--bundle",
+            "dirty-cleanup",
+            "bundle",
+            "add",
+            frontend.to_str().unwrap(),
+        ],
+    );
     let dirty_feature = workspace.join(".knit/worktrees/dirty-cleanup/frontend");
     append_line(&dirty_feature.join("app.txt"), "dirty local edit");
 
@@ -748,7 +777,16 @@ fn bundle_prune_keeps_bundles_with_unpublished_commits() {
     git(&collaborator, ["commit", "-m", "Remote unpublished work"]);
     git(&collaborator, ["push", "origin", "knit/remote-only-work"]);
     knit(&workspace, ["bundle", "remote only work"]);
-    knit(&workspace, ["bundle", "add", backend.to_str().unwrap()]);
+    knit(
+        &workspace,
+        [
+            "--bundle",
+            "remote-only-work",
+            "bundle",
+            "add",
+            backend.to_str().unwrap(),
+        ],
+    );
 
     let report = knit(
         &workspace,

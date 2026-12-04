@@ -394,3 +394,261 @@ fn revert_plans_and_applies_commit_groups_and_observed_git() {
 
     fs::remove_dir_all(root).unwrap();
 }
+
+fn commit_group_repos(workspace: &std::path::Path) -> Vec<Vec<String>> {
+    read_bundle(workspace)["commitGroups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|group| {
+            group["commits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|commit| commit["repoId"].as_str().unwrap().to_string())
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn commit_names_its_reach_and_limits_itself_to_selected_repos() {
+    let root = unique_temp_dir();
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    for repo in ["backend", "frontend", "scraper"] {
+        init_repo(&root.join(repo), repo);
+    }
+    knit(&workspace, ["bundle", "venue capacity"]);
+    knit(
+        &workspace,
+        [
+            "bundle",
+            "add",
+            root.join("backend").to_str().unwrap(),
+            root.join("frontend").to_str().unwrap(),
+            root.join("scraper").to_str().unwrap(),
+        ],
+    );
+    let checkout = |repo: &str| workspace.join(".knit/worktrees/venue-capacity").join(repo);
+    append_line(&checkout("backend").join("app.txt"), "backend change");
+    append_line(&checkout("frontend").join("app.txt"), "frontend change");
+    fs::write(checkout("frontend").join("new.txt"), "new file\n").unwrap();
+    // Another agent's unfinished work in a checkout this agent never touched.
+    append_line(&checkout("scraper").join("app.txt"), "someone else's work");
+
+    // A dry run, which needs no message, lists every repo an unqualified
+    // --all would commit, and stops.
+    let dry_run = knit(&workspace, ["commit", "--all", "--dry-run"]);
+    assert!(
+        dry_run.contains("backend: will stage and commit 1 file"),
+        "{dry_run}"
+    );
+    assert!(
+        dry_run.contains("frontend: will stage and commit 2 files"),
+        "{dry_run}"
+    );
+    assert!(
+        dry_run.contains("scraper: will stage and commit 1 file"),
+        "{dry_run}"
+    );
+    assert!(dry_run.contains("Dry run: nothing was staged or committed."));
+    for repo in ["backend", "frontend", "scraper"] {
+        assert_eq!(
+            git(&checkout(repo), ["diff", "--cached", "--name-only"]),
+            ""
+        );
+    }
+    assert!(commit_group_repos(&workspace).is_empty());
+
+    // A selector that matches no tracked repo fails before anything is staged.
+    let unknown = knit_fails(&workspace, ["commit", "--all", "-m", "Typo", "backnd"]);
+    assert!(
+        unknown.contains("No tracked repo matched `backnd`"),
+        "{unknown}"
+    );
+    assert!(unknown.contains("this bundle tracks backend, frontend, scraper"));
+    for repo in ["backend", "frontend", "scraper"] {
+        assert_eq!(
+            git(&checkout(repo), ["diff", "--cached", "--name-only"]),
+            ""
+        );
+    }
+    assert!(commit_group_repos(&workspace).is_empty());
+
+    // Positional selectors and -r/--repo both limit --all; the scraper
+    // checkout is neither staged nor committed nor recorded.
+    let committed = knit(
+        &workspace,
+        [
+            "commit",
+            "--all",
+            "-m",
+            "Backend and frontend",
+            "backend",
+            "-r",
+            "frontend",
+        ],
+    );
+    let plan_line = committed
+        .find("backend: will stage and commit 1 file")
+        .expect(&committed);
+    let commit_line = committed.find("backend: committed").expect(&committed);
+    assert!(
+        plan_line < commit_line,
+        "the plan is printed before committing"
+    );
+    assert!(committed.contains("frontend: will stage and commit 2 files"));
+    assert!(!committed.contains("scraper"), "{committed}");
+    assert_eq!(
+        commit_group_repos(&workspace),
+        vec![vec!["backend".to_string(), "frontend".to_string()]]
+    );
+    assert_eq!(
+        git(&checkout("scraper"), ["status", "--short"]).trim_end(),
+        " M app.txt"
+    );
+
+    // Without --all, a selector limits the commit to staged changes in the
+    // named repos; staged work elsewhere stays staged.
+    append_line(
+        &checkout("backend").join("app.txt"),
+        "second backend change",
+    );
+    knit(&workspace, ["add", "backend"]);
+    knit(&workspace, ["add", "scraper"]);
+    let staged = knit(
+        &workspace,
+        ["commit", "-m", "Backend follow-up", "--repo", "backend"],
+    );
+    assert!(
+        staged.contains("backend: will commit 1 staged file"),
+        "{staged}"
+    );
+    assert!(!staged.contains("scraper"), "{staged}");
+    assert_eq!(
+        git(&checkout("scraper"), ["status", "--short"]).trim_end(),
+        "M  app.txt"
+    );
+    assert_eq!(commit_group_repos(&workspace).len(), 2);
+    assert_eq!(
+        commit_group_repos(&workspace)[1],
+        vec!["backend".to_string()]
+    );
+
+    // A named repo with nothing to commit says so.
+    let nothing = knit_fails(&workspace, ["commit", "-m", "Nothing", "frontend"]);
+    assert!(nothing.contains("frontend: nothing to commit"), "{nothing}");
+    assert!(nothing.contains("No staged changes found in the selected checkouts."));
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// After committing, `knit commit` says per repository what went into each
+/// commit and what is still uncommitted, and why a repository got no commit,
+/// so nobody has to run `git status` and `git log --stat` in each checkout.
+/// The existing `committed` and `Recorded commit group` lines keep their text.
+#[test]
+fn commit_reports_what_each_repo_committed_and_what_is_left() {
+    let root = unique_temp_dir();
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let repos = ["alpha", "beta", "gamma", "delta"].map(|name| root.join(name));
+    for repo in &repos {
+        init_repo(repo, repo.file_name().unwrap().to_str().unwrap());
+    }
+    knit(&workspace, ["bundle", "report"]);
+    let mut add = vec!["bundle".to_string(), "add".to_string()];
+    add.extend(repos.iter().map(|repo| repo.to_str().unwrap().to_string()));
+    knit(&workspace, add);
+    let checkout = |name: &str| workspace.join(".knit/worktrees/report").join(name);
+
+    // alpha: one staged line, then an unstaged edit and an untracked file.
+    append_line(&checkout("alpha").join("app.txt"), "staged");
+    git(&checkout("alpha"), ["add", "app.txt"]);
+    append_line(&checkout("alpha").join("app.txt"), "not staged");
+    fs::write(checkout("alpha").join("notes.txt"), "scratch\n").unwrap();
+    // beta: everything staged, two files.
+    append_line(&checkout("beta").join("app.txt"), "beta change");
+    fs::write(checkout("beta").join("new.txt"), "one\ntwo\n").unwrap();
+    git(&checkout("beta"), ["add", "-A"]);
+    // gamma: changes, none staged. Every untracked file counts, not the dir.
+    append_line(&checkout("gamma").join("app.txt"), "gamma change");
+    fs::create_dir_all(checkout("gamma").join("new")).unwrap();
+    fs::write(checkout("gamma").join("new/a.txt"), "a\n").unwrap();
+    fs::write(checkout("gamma").join("new/b.txt"), "b\n").unwrap();
+    // delta: untouched.
+
+    let output = knit(&workspace, ["commit", "-m", "Report what was committed"]);
+    let lines: Vec<&str> = output.lines().collect();
+    let alpha = lines
+        .iter()
+        .position(|line| line.starts_with("alpha: committed "))
+        .unwrap_or_else(|| panic!("{output}"));
+    assert_eq!(
+        lines[alpha + 1],
+        "  1 file changed, 1 insertion(+); still uncommitted: 1 tracked change, 1 untracked file",
+        "{output}"
+    );
+    let beta = lines
+        .iter()
+        .position(|line| line.starts_with("beta: committed "))
+        .unwrap_or_else(|| panic!("{output}"));
+    assert_eq!(
+        lines[beta + 1],
+        "  2 files changed, 3 insertions(+); checkout clean",
+        "{output}"
+    );
+    assert!(
+        lines.contains(
+            &"gamma: nothing committed, not staged: 1 tracked change, 2 untracked files (stage with `knit add`)"
+        ),
+        "{output}"
+    );
+    assert!(
+        lines.contains(&"delta: nothing to commit, checkout clean"),
+        "{output}"
+    );
+    assert!(
+        lines.last().unwrap().starts_with("Recorded commit group "),
+        "{output}"
+    );
+
+    // Nothing staged anywhere: the run fails as before, and says per repo why.
+    let nothing = knit_fails(&workspace, ["commit", "-m", "Nothing staged"]);
+    assert!(nothing.contains("No staged changes found in tracked checkouts."));
+    assert!(
+        nothing
+            .contains("alpha: nothing committed, not staged: 1 tracked change, 1 untracked file"),
+        "{nothing}"
+    );
+    assert!(
+        nothing.contains("beta: nothing to commit, checkout clean"),
+        "{nothing}"
+    );
+
+    // --all stages everything, so every committed checkout ends clean.
+    let all = knit(&workspace, ["commit", "--all", "-m", "Commit the rest"]);
+    assert!(
+        all.contains("alpha: committed ") && all.contains("gamma: committed "),
+        "{all}"
+    );
+    assert!(
+        all.contains("  2 files changed, 2 insertions(+); checkout clean"),
+        "{all}"
+    );
+    assert!(
+        all.contains("  3 files changed, 3 insertions(+); checkout clean"),
+        "{all}"
+    );
+    assert!(
+        all.contains("beta: nothing to commit, checkout clean"),
+        "{all}"
+    );
+    assert!(
+        !all.contains("still uncommitted") && !all.contains("not staged"),
+        "{all}"
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}

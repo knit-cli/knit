@@ -80,6 +80,14 @@ pub(super) fn start_merge(
         let step = prepare_merge_step(root, &target_plan, repo, source_ref, fetch)?;
         run.steps.push(step);
     }
+    // Merge commits are authored with the git-config identity; refuse before
+    // the run is recorded or any repository is merged.
+    crate::author::require_identity(run.steps.iter().map(|step| {
+        (
+            &step.repo_id,
+            resolve_stored_path(root, &step.checkout_path),
+        )
+    }))?;
     write_json(&run_path, &run)?;
 
     apply_pending_merge_steps(root, &run_path, &mut run, target_plan.bundle_id().is_some())
@@ -175,6 +183,7 @@ fn apply_pending_merge_steps(
                 run.status = MergeRunStatus::PushFailed;
                 run.updated_at = now_iso();
                 write_json(run_path, run)?;
+                record_landed_bases(root, run);
                 bail!("Merge succeeded locally, but push failed:\n{error:#}");
             }
         }
@@ -188,6 +197,7 @@ fn apply_pending_merge_steps(
             out::branch(&run.source),
             out::branch(&run.into)
         );
+        record_landed_bases(root, run);
     }
 
     Ok(())
@@ -214,6 +224,38 @@ pub(super) fn settle_local_branches(root: &Path, run: &MergeRun) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// Record the base commits this run put on its repositories' configured base
+/// branches, so `knit log --all` lists them without a refresh. A step's merge
+/// commit counts as on the remote base only once this run pushed exactly that
+/// commit to `origin`; an unpushed merge shows up only for a repository whose
+/// base ledger reads the local branch, and only if `settle_local_branch` could
+/// move that branch. Recording never fails the merge.
+pub(super) fn record_landed_bases(root: &Path, run: &MergeRun) {
+    let landed = run
+        .steps
+        .iter()
+        .filter(|step| {
+            step.target_kind == MergeTargetKind::Branch && step.status == MergeStepStatus::Succeeded
+        })
+        .map(|step| crate::history::LandedBase {
+            repo_id: step.repo_id.clone(),
+            branch: step.target.clone(),
+            revision: step.pushed_sha.clone().filter(|pushed| {
+                step.after_sha.as_ref() == Some(pushed)
+                    && step
+                        .push_remote
+                        .as_deref()
+                        .is_none_or(|remote| remote == "origin")
+            }),
+        })
+        .collect::<Vec<_>>();
+    let bundle = run
+        .source_bundle_id
+        .as_deref()
+        .and_then(|id| load_bundle(root, id).ok());
+    crate::history::record_landed_base_commits_or_warn(root, bundle.as_ref(), &landed);
 }
 
 /// How one merge step failed. `Conflict` carries git's conflict report (text
