@@ -252,6 +252,7 @@ knit log --all --scope base                 # configured bases only (project def
 knit log --all --scope ongoing              # activity in currently open bundles
 knit log --all --scope base-and-ongoing     # configured bases plus open bundles
 knit log --all --scope landings             # recorded merges, every destination
+knit log --all --scope snapshots            # recorded project snapshots
 knit log --all --scope activity             # complete preserved activity ledger
 ```
 

@@ -41,6 +41,7 @@ pub fn doctor_workspace() -> Result<()> {
     inspect_land_run_checkouts(&root, &mut issues);
     inspect_locks(&root, &mut issues);
     inspect_bundle_paths(&root, &mut issues);
+    inspect_snapshots(&root, &mut issues);
 
     if issues.is_empty() {
         println!("{}", out::ok("Knit doctor: ok"));
@@ -215,6 +216,48 @@ fn inspect_land_run_checkouts(root: &Path, issues: &mut Vec<String>) {
             }
         }
         Err(error) => issues.push(format!("land run checkouts: {error:#}")),
+    }
+}
+
+/// Every snapshot line must parse, hash to its own IDs, and name parents
+/// that exist in the same file.
+fn inspect_snapshots(root: &Path, issues: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(root.join(".knit/snapshots")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(project_id) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".snapshots.jsonl"))
+        else {
+            continue;
+        };
+        let snapshots = match crate::snapshot::load_snapshots(root, project_id) {
+            Ok(snapshots) => snapshots,
+            Err(error) => {
+                issues.push(format!("snapshots: {error:#}"));
+                continue;
+            }
+        };
+        let known: std::collections::BTreeSet<&str> = snapshots
+            .iter()
+            .map(|snapshot| snapshot.id.as_str())
+            .collect();
+        for snapshot in &snapshots {
+            if let Err(error) = snapshot.verify() {
+                issues.push(format!("snapshots `{project_id}`: {error:#}"));
+            }
+            for parent in &snapshot.parents {
+                if !known.contains(parent.as_str()) {
+                    issues.push(format!(
+                        "snapshots `{project_id}`: {} names parent {parent}, which is not in the file",
+                        snapshot.id
+                    ));
+                }
+            }
+        }
     }
 }
 

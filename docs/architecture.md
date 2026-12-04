@@ -39,6 +39,7 @@ src/
     runtime/          thin adapter for `knit run up/status/down`: translates bundle state into the knit-runtime crate's RuntimeContext
     schema.rs
     shape.rs          live reshaping: `knit bundle add/remove/apply-view`
+    snapshot.rs       `knit snapshot`: capture, record, show, diff; the landing and tag hooks
     stage.rs
     status.rs
     sync.rs
@@ -70,6 +71,7 @@ src/
   paths.rs      path comparison helpers
   repo_selectors.rs shared tracked-repo selector resolution
   selectors.rs  bundle log selector resolution for HEAD, node ids, and SHAs
+  snapshot.rs   project snapshot record, ids, JSONL persistence, history events
   status.rs     git status classification
   time.rs       timestamp formatting
   tracking.rs   tracked-branch ancestry helpers
@@ -77,7 +79,7 @@ tests/
   common/       shared test harness (toy repos, isolated KNIT_HOME)
   bitbucket.rs  bundle.rs  bundle_pull.rs  check.rs  cleanup.rs  clone.rs
   config.rs  docs.rs  feature_flow.rs  forgejo.rs  gitlab.rs  ids.rs  land.rs
-  merge.rs  model.rs  project.rs  publish.rs  runtime.rs  status.rs  sync.rs  tag.rs
+  merge.rs  model.rs  project.rs  publish.rs  runtime.rs  snapshot.rs  status.rs  sync.rs  tag.rs
 ```
 
 Rust does not use classes in the TypeScript sense. The equivalent separation here is modules plus explicit data types. `model/` owns the long-lived schema types, including the `ChangeGroup` bundle and node ledger; each module in `commands/` coordinates one user-facing command with filesystem and git operations. A command starts as a single file and becomes a directory module only when it grows distinct phases (plan/execute/report), as `bundle/`, `history/`, `land/`, `merge/`, `publish/`, `remote/`, `revert/`, and `runtime/` have. Keep command files under ~700 lines; split by phase or concern once they pass it.
@@ -131,6 +133,16 @@ This split enables related-work queries without duplicating Git. `knit related` 
 Local inspection uses a shared query engine for `knit log` and the compatible `knit history list`. Project queries maintain a disposable SQLite index below `.knit/cache/history/`, incorporating appended events and rebuilding when the source ledger is replaced or rewritten. The JSONL ledger remains authoritative; the cache is never synchronized. Rebuilding from the ledger preserves events whose bundle artifacts no longer exist. Bundle-only inspection can use the same query logic over a local bundle snapshot without a project or a canonical-ledger write.
 
 Queries select events, recorded groups, or bundles before applying the result limit. Repository sets, resolved local views, event kinds, dates, and message patterns compose independently of formatting. Inspection does not implicitly refresh bundle history, run Git fetch, or contact a sync remote. Explicit refresh and synchronization commands change the available history; query-cache maintenance only changes derived local files. See [history queries](history-queries.md) for the CLI contract.
+
+## Project Snapshots
+
+A bundle ledger records a change. A project snapshot records the state a change produced: the base commit of every project repository, as one set. Records live one JSON object per line in `.knit/snapshots/<project>.snapshots.jsonl`; that file is append-only and authoritative.
+
+`src/snapshot.rs` owns the record: its two ids (`stateId` hashes the pinned commits, `id` hashes the whole record without its time), loading, appending, the parent links that order the sequence, and the `project.snapshot` history event that carries a record to `knit log` and to sync remotes. It does no git and no network. `commands/snapshot.rs` owns capture (fetching every project base) and the user-facing verbs.
+
+Three callers write a record through `commands::snapshot::record`: a terminal landing (`finalization.snapshot` in `commands/land/v2/runtime.rs`, before landing ownership is released, and the same call at the end of a legacy landing), `knit tag`, and `knit snapshot record`. Bundles do not own snapshots; a node only points at one through its optional `snapshot` field.
+
+Snapshots cannot be regenerated from Git or from bundles, which is why they have their own source file instead of living only in the history ledger. The direction is one way: `knit history refresh` derives events from the file, and `append_history_events` adds the records carried by incoming events to the file, whichever door they came through.
 
 ## Remote Artifact Sync
 

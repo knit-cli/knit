@@ -115,6 +115,14 @@ Current node types:
 
 `commit.group` nodes include `commitGroupId`, `message`, `commits`, and `repoChanges`. `revert.group` nodes include the same fields plus `targetNodeId`, pointing at the bundle node that was reverted. `git.observed` nodes include `repoChanges`. `land.update` nodes include `provider` and `repoChanges` for feature-branch updates performed during landing preparation. Repo/worktree nodes include `repoIds`. `feature.landed` nodes include `planId`, `runId`, `provider`, `repoIds`, and `publicationUrls`. `pr.revert` nodes include `targetNodeId`, `provider`, `repoIds`, and the newly created revert PR `publicationUrls`. `feature.closed` nodes include an optional `reason`. `check.recorded` nodes carry the check name in `title`, the verdict in `message` (a machine-parsable `pass`/`fail` prefix followed by detail), and the per-repo head pins the verdict applies to in `commits`. `tag.created` nodes carry the tag name in `title` (exported as git tag `knit/<title>` in each repo), the full annotation text in `message`, and the per-repo tagged origin-base SHAs in `commits`.
 
+Three node types can carry an optional `snapshot` object that points at a project snapshot (see the Snapshots section of the reference):
+
+```json
+{ "snapshot": { "stateId": "ks_3f9a1c07e2b84d15", "exact": true } }
+```
+
+On `feature.landed` it is the state the landing produced. On `tag.created` it is the state the tag names. On `repo.added` it is the state the added repositories' bases came from, and `exact` says whether every repository in the bundle starts from the commit that snapshot pins. The snapshot record itself lives in `.knit/snapshots/<project>.snapshots.jsonl`, not in the bundle.
+
 `repoChanges` records how a repo moved:
 
 ```json

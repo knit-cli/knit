@@ -225,6 +225,12 @@ fn print_entry(entry: &HistoryEntry, oneline: bool, bundle_context: bool) {
         .all(|event| event.kind == "branch.landed")
     {
         "[branch merge]"
+    } else if entry
+        .events
+        .iter()
+        .all(|event| event.kind == crate::snapshot::SNAPSHOT_EVENT_KIND)
+    {
+        "[snapshot]"
     } else {
         "[bundle activity]"
     };
@@ -248,6 +254,22 @@ fn print_entry(entry: &HistoryEntry, oneline: bool, bundle_context: bool) {
         return;
     }
     for event in &entry.events {
+        if event.kind == crate::snapshot::SNAPSHOT_EVENT_KIND {
+            // One snapshot is one event; its repositories are in the record.
+            let pins = event
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata["snapshot"]["repos"].as_array());
+            for pin in pins.into_iter().flatten() {
+                println!(
+                    "  {} {} [base: {}]",
+                    out::repo_field(pin["id"].as_str().unwrap_or("-"), 10),
+                    short_sha(pin["sha"].as_str().unwrap_or_default()),
+                    pin["baseBranch"].as_str().unwrap_or("?")
+                );
+            }
+            continue;
+        }
         let repo = event.repo_id.as_deref().unwrap_or("-");
         let detail = event
             .commit

@@ -189,6 +189,9 @@ pub fn refresh_project_history(root: &Path, project_id: &str) -> Result<usize> {
     let recorded = recorded_event_ids(root, project_id)?;
     let mut lookup = CommitLookup::new(root);
     let mut generated = base::events(root, project_id, &bundles)?;
+    // A damaged snapshot file is `knit doctor`'s to report, not a reason to
+    // stop refreshing history.
+    generated.extend(crate::snapshot::history_events(root, project_id).unwrap_or_default());
     for (_, bundle) in bundles {
         generated.extend(events_for_bundle(
             project_id,
@@ -224,6 +227,9 @@ pub fn rebuild_project_history(root: &Path, project_id: &str) -> Result<RebuildS
     let bundles = project_bundles(root, project_id)?;
     let mut lookup = CommitLookup::new(root);
     let mut generated = base::events(root, project_id, &bundles)?;
+    // A damaged snapshot file is `knit doctor`'s to report, not a reason to
+    // stop refreshing history.
+    generated.extend(crate::snapshot::history_events(root, project_id).unwrap_or_default());
     for (_, bundle) in &bundles {
         generated.extend(events_for_bundle(project_id, bundle, &mut lookup, None));
     }
@@ -294,6 +300,18 @@ pub fn append_history_events(
         return Ok(0);
     }
 
+    // Project snapshots travel as history events. Whatever door the events
+    // came through (a pull, a clone, a local record), the records they carry
+    // belong in the project's snapshot file.
+    // Best effort: the events are kept either way, so a busy or damaged
+    // snapshot file never fails a pull, and the next pull tries again.
+    if events
+        .iter()
+        .any(|event| event.kind == crate::snapshot::SNAPSHOT_EVENT_KIND)
+    {
+        let _ = crate::snapshot::import_from_events(root, project_id, events);
+    }
+
     let _lock = acquire_named_lock(root, &format!("history-{project_id}"))?;
     let path = history_path(root, project_id);
     if let Some(parent) = path.parent() {
@@ -349,6 +367,7 @@ pub fn format_history_event(event: &HistoryEvent) -> String {
             event.branch.as_deref().unwrap_or("unknown destination")
         ),
         "bundle.landed" => "bundle landing recorded".to_string(),
+        crate::snapshot::SNAPSHOT_EVENT_KIND => "project snapshot".to_string(),
         _ => "bundle activity".to_string(),
     };
     format!("{when}  [{label}] {repo:<18} {sha:<8} {bundle:<18} {message}")

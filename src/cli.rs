@@ -66,7 +66,7 @@ pub struct LogArgs {
     #[arg(long, value_name = "EXPRESSION")]
     pub query: Option<String>,
     /// History reading: base ledger (project default), base with ongoing work, ongoing, landings, or all activity.
-    #[arg(long, value_parser = ["base", "base-and-ongoing", "ongoing", "landings", "activity"], value_name = "SCOPE")]
+    #[arg(long, value_parser = ["base", "base-and-ongoing", "ongoing", "landings", "snapshots", "activity"], value_name = "SCOPE")]
     pub scope: Option<String>,
     /// Inspect every locally recorded bundle in the selected project.
     #[arg(long)]
@@ -503,6 +503,15 @@ pub enum Commands {
         no_git: bool,
         #[command(subcommand)]
         command: Option<TagCommand>,
+    },
+    /// Show or record the state of the whole project: every repo's base commit as one set.
+    #[command(args_conflicts_with_subcommands = true)]
+    Snapshot {
+        /// Print the newest snapshot as JSON.
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        command: Option<SnapshotCommand>,
     },
     /// Run a project command inside resolved bundle checkouts.
     Run {
@@ -1494,7 +1503,7 @@ pub enum ConfigCommand {
 pub enum SchemaCommand {
     /// Print a bundled JSON Schema.
     Print {
-        /// Schema name: bundle, project, merge-run, land-plan, land-run, config.
+        /// Schema name: bundle, project, merge-run, land-plan, land-run, config, snapshot.
         name: String,
     },
 }
@@ -1661,6 +1670,28 @@ pub enum CheckCommand {
     },
     /// Show the latest verdict per check and whether it is still fresh.
     Status,
+}
+
+#[derive(Subcommand)]
+pub enum SnapshotCommand {
+    /// Fetch every project base and record the current state.
+    Record {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one snapshot by state id, record id, unique prefix, or tag name.
+    Show {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show what moved between two snapshots and which bundles landed in between.
+    Diff {
+        from: String,
+        to: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]

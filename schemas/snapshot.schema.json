@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Knit project snapshot",
+  "description": "One line of .knit/snapshots/<project>.snapshots.jsonl: the base commit of every project repository at one moment.",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "kind",
+    "id",
+    "stateId",
+    "projectId",
+    "parents",
+    "recordedAt",
+    "cause",
+    "complete",
+    "repos"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "string"
+    },
+    "kind": {
+      "const": "KnitProjectSnapshot"
+    },
+    "id": {
+      "type": "string",
+      "description": "Names this record: a hash of everything but id and recordedAt."
+    },
+    "stateId": {
+      "type": "string",
+      "description": "Names the state: a hash of projectId and every repository's id, baseBranch and sha."
+    },
+    "projectId": {
+      "type": "string"
+    },
+    "parents": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The records that were newest when this one was written."
+    },
+    "recordedAt": {
+      "type": "string"
+    },
+    "cause": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "description": "landing or observed."
+        },
+        "bundleId": {
+          "type": "string"
+        },
+        "runId": {
+          "type": "string"
+        },
+        "nodeId": {
+          "type": "string"
+        }
+      }
+    },
+    "complete": {
+      "type": "boolean",
+      "description": "False when a repository was carried from the parent or left out."
+    },
+    "repos": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "baseBranch",
+          "sha",
+          "source"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "baseBranch": {
+            "type": "string"
+          },
+          "sha": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "description": "fetched, local or carried."
+          },
+          "landed": {
+            "type": "object",
+            "required": [
+              "revision"
+            ],
+            "properties": {
+              "before": {
+                "type": "string"
+              },
+              "revision": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

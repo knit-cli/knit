@@ -439,13 +439,14 @@ fn query_sql(
     let ongoing = if ongoing_ids.is_empty() {
         "0".to_string()
     } else {
-        format!("bundle IN ({ongoing_ids}) AND kind NOT IN ('base.commit','branch.landed','bundle.landed')")
+        format!("bundle IN ({ongoing_ids}) AND kind NOT IN ('base.commit','branch.landed','bundle.landed','project.snapshot')")
     };
     let scope = match q.scope.as_deref() {
         Some("base") => base.to_string(),
         Some("base-and-ongoing") => format!("({base} OR ({ongoing}))"),
         Some("ongoing") => ongoing,
         Some("landings") => "(kind = 'branch.landed' OR (kind = 'bundle.landed' AND COALESCE(json_extract(payload, '$.metadata.hasBranchReceipts'), 0) != 1))".to_string(),
+        Some("snapshots") => "kind = 'project.snapshot'".to_string(),
         _ => "1".to_string(),
     };
     let mut conditions = Vec::new();

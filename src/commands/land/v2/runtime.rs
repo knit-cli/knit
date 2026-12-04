@@ -42,6 +42,59 @@ fn ownership_dir() -> Result<PathBuf> {
         .join("landing-ownership"))
 }
 
+/// The repositories whose configured bases a plan moves. Recorded on the
+/// generation so other commands can tell which bases a running landing is
+/// about to change. An intermediate landing merges into lane branches and
+/// moves none of them.
+fn merged_repo_ids(plan: &Value) -> Vec<String> {
+    if plan["terminal"] == false {
+        return Vec::new();
+    }
+    let mut repos: Vec<String> = plan["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|step| matches!(step["type"].as_str(), Some("merge_pr" | "merge_branch")))
+        .filter_map(|step| step["repoId"].as_str().map(str::to_owned))
+        .collect();
+    repos.sort();
+    repos.dedup();
+    repos
+}
+
+/// A landing that is executing, or that stopped with effects it has not
+/// accounted for, in this project on this machine.
+pub(crate) struct LandingInFlight {
+    /// The repositories it merges. `None` when the record was written by a
+    /// Knit release that did not list them.
+    pub(crate) repos: Option<Vec<String>>,
+}
+
+/// Whether a landing of `project_id` is in flight. A paused or cleanly failed
+/// run is quiescent and does not count: its bases stand still until someone
+/// resumes it.
+pub(crate) fn landing_in_flight(project_id: &str) -> Option<LandingInFlight> {
+    let name = format!("{}.generation.json", canonical_hash(&json!(project_id)));
+    let path = [
+        ownership_dir().ok()?.join(&name),
+        legacy_ownership_dir().join(&name),
+    ]
+    .into_iter()
+    .find(|path| path.exists())?;
+    let record: Value = read_json(&path).ok()?;
+    if record["quiescent"] != false {
+        return None;
+    }
+    Some(LandingInFlight {
+        repos: record["repos"].as_array().map(|repos| {
+            repos
+                .iter()
+                .filter_map(|repo| repo.as_str().map(str::to_owned))
+                .collect()
+        }),
+    })
+}
+
 /// Where earlier Knit releases kept these records. A landing still
 /// running under such a release, or the unresolved generation it left behind,
 /// keeps blocking after an upgrade.
@@ -3644,7 +3697,7 @@ fn execute(
     }
     durable(
         &generation,
-        &json!({"runId":journal.snapshot()["id"],"planHash":canonical_hash(plan),"quiescent":false}),
+        &json!({"runId":journal.snapshot()["id"],"planHash":canonical_hash(plan),"quiescent":false,"repos":merged_repo_ids(plan)}),
     )?;
     super::super::process::begin_execution()?;
     let result = if recovering {
@@ -3719,7 +3772,7 @@ fn execute(
     });
     durable(
         &generation,
-        &json!({"runId":snapshot["id"],"planHash":canonical_hash(plan),"quiescent":quiescent}),
+        &json!({"runId":snapshot["id"],"planHash":canonical_hash(plan),"quiescent":quiescent,"repos":merged_repo_ids(plan)}),
     )?;
     if quiescent {
         // Still inside this project's landing ownership, so no other run of
@@ -4011,6 +4064,53 @@ pub(crate) fn local_apply(
     )
 }
 
+/// Record the project state this landing produced and point the bundle's
+/// landed node at it. This runs before landing ownership is released, so no
+/// other Knit landing in the project merges while the bases are read. The
+/// reviews have already merged: a failure here warns and leaves the step open,
+/// and never fails the landing.
+fn record_project_snapshot(
+    active: &mut crate::store::ActiveBundle,
+    journal: &Journal,
+) -> Result<()> {
+    let run = journal.snapshot();
+    let run_id = run["id"].as_str().unwrap_or_default().to_owned();
+    match crate::commands::snapshot::record_for_landing(
+        &active.root,
+        &mut active.bundle,
+        &run_id,
+        Some(&run),
+    ) {
+        Ok(Some(recorded)) => {
+            crate::store::save_active_bundle(active)?;
+            let mut raw = journal.bundle.lock().unwrap();
+            *raw = crate::model::preserve_bundle_extensions(
+                &raw,
+                serde_json::to_value(&active.bundle)?,
+            )?;
+            durable(&active.bundle_path, &raw)?;
+            drop(raw);
+            crate::commands::snapshot::print_landing_result(&recorded);
+            // Under `finalization`, which the run's synced receipt leaves out:
+            // recording a snapshot must not change a receipt a host accepted.
+            journal.edit(|r| {
+                r["finalization"]["snapshot"] = json!("succeeded");
+                r["finalization"]["snapshotStateId"] = json!(recorded.snapshot.state_id);
+            })
+        }
+        Ok(None) => journal.edit(|r| r["finalization"]["snapshot"] = json!("skipped")),
+        Err(error) => {
+            crate::human!(
+                "{} the landing succeeded, but its project snapshot was not recorded: {error:#}\n  Record the current state with `knit snapshot record`.",
+                crate::output::warn("warning:")
+            );
+            // The error text names local paths, and runs are uploaded: the
+            // warning above is its only copy.
+            journal.edit(|r| r["finalization"]["snapshot"] = json!("failed"))
+        }
+    }
+}
+
 fn finish_local(
     active: &mut crate::store::ActiveBundle,
     plan: &Value,
@@ -4019,6 +4119,14 @@ fn finish_local(
 ) -> Result<()> {
     active.bundle = read_json(&active.bundle_path)?;
     let run = journal.snapshot();
+    if plan["terminal"] != false
+        && !matches!(
+            run["finalization"]["snapshot"].as_str(),
+            Some("succeeded" | "skipped")
+        )
+    {
+        record_project_snapshot(active, journal)?;
+    }
     if run["finalization"]["cleanup"] != "succeeded" {
         journal.edit(|r| r["finalization"]["cleanup"] = json!("pending"))?;
         if plan["terminal"] != false && !options.is_some_and(|o| o.keep_worktrees) {
