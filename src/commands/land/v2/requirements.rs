@@ -68,7 +68,7 @@ pub(super) fn validate(step: &Value) -> Result<()> {
                     if !(entry == "~"
                         || entry.starts_with("~/")
                         || entry.starts_with('$')
-                        || Path::new(entry).is_absolute())
+                        || absolute_on_any_platform(entry))
                     {
                         bail!("{id}: requirements.files entry {entry} must be absolute or start with ~/ or a $VARIABLE such as $KNIT_ROOT");
                     }
@@ -219,6 +219,20 @@ fn checkout_suffix(repo: &str) -> String {
             }
         })
         .collect()
+}
+
+/// Whether `entry` is an absolute path on some platform: `/etc/hosts`,
+/// `C:\keys\deploy`, `C:/keys/deploy` or `\\server\share\key`. A plan is
+/// read and validated on machines other than the one that runs its steps, so
+/// its shape must not depend on the platform doing the reading; `Path` would
+/// call `/etc/hosts` relative on Windows and `C:\keys` relative elsewhere.
+fn absolute_on_any_platform(entry: &str) -> bool {
+    let bytes = entry.as_bytes();
+    let drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\');
+    entry.starts_with('/') || entry.starts_with("\\\\") || drive
 }
 
 /// Expand a leading `~` and `$NAME`/`${NAME}`. The error is the name of the
@@ -452,12 +466,16 @@ mod tests {
     fn declarations_are_validated_by_shape() {
         let step = |requirements: Value| json!({"id":"deploy","type":"deploy","requirements":requirements});
         assert!(validate(&step(json!({"programs":["docker"],"files":["~/.ssh/key","$KNIT_ROOT/x","/etc/hosts"],"env":["TOKEN"]}))).is_ok());
+        // The same on every platform: a plan written on one is read on another.
+        assert!(validate(&step(json!({"files":["/etc/hosts","C:\\keys\\deploy","C:/keys/deploy","\\\\server\\share\\key"]}))).is_ok());
         for bad in [
             json!(["docker"]),
             json!({"program":["docker"]}),
             json!({"programs":["/usr/bin/docker"]}),
             json!({"programs":[""]}),
             json!({"files":["relative/key"]}),
+            json!({"files":["C:relative"]}),
+            json!({"files":["\\rooted-not-unc"]}),
             json!({"files":["~other/key"]}),
             json!({"env":["NOT-A-NAME"]}),
             json!({"env":"TOKEN"}),
