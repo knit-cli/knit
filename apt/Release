@@ -1,17 +1,17 @@
 Architectures: amd64 arm64
-Date: Wed, 02 Dec 2026 12:41:13 +0000
+Date: Fri, 04 Dec 2026 18:40:44 +0000
 Description: Knit Linux packages
 Label: Knit
 Origin: Knit
 MD5Sum:
- e954b3e9d965c29855891ac19eff16bd            42560 Packages
- 31cf9f846912883b1ab57ebb79fd6f91             8338 Packages.gz
+ daff5f7387ccea147173d883f8571331            43680 Packages
+ c01106d9aefd44bfb1df33116ad98551             8551 Packages.gz
 SHA1:
- 7ad757ada89c622fe349f757c99719ce8d3de76a            42560 Packages
- 1d6aae5b5d79f9bb3be4ed5a6bd8dc28e056dc9f             8338 Packages.gz
+ d6108729f39ebd1473910a020015275b922a535c            43680 Packages
+ e2b7efd29c92dfd5f603c9927eb66dc4b42d5de7             8551 Packages.gz
 SHA256:
- 6420cc046c1a61f7ab2886967092f58952aa5a7d20da1f1aefc7da8102209f79            42560 Packages
- 95408d0b40135efb6283a068ef5abae08ef50147e7b145e4dcee232f93c9e4b4             8338 Packages.gz
+ 88038728dc1fe2382890ef01c64dd67a566c8510087da38f198c1dfd2101ae4b            43680 Packages
+ 801cc209b541e30bc4e71c58b871da406d43159d40eaaeddabe0b9314faa4c16             8551 Packages.gz
 SHA512:
- 3ac782f9efcdc18c5a8f7dc962d14469dea614756abbc036511e8315ec91c7c3f385c308ccdb655b96a63f56e11a3826f84fe8fe2511a65724b89733c5f9364c            42560 Packages
- 9fecd20562d6a0f3eb27243f04cb5986710d207e47a95f92b15a3978a49556e0237201f1936cfadda5b2904d614be5443b8c5fffeffb7357909d5e3f4faa78dd             8338 Packages.gz
+ 499dac982aa7d26672bd50154cae94b23f45202febf5449d844d9af05fc43732115c0f8c9c484d185a49ad32f74b01e5e31034a0c08f6bd56aca593e0c4dbb21            43680 Packages
+ 7dc2c2cc8e9cf1e06efa67319904d6471e7a515671aa01a96f3df1b0f9c7a364a4cfcdf28f46c4758537e6d26591916ca136c9642c861ff3c7a6ea128e4de266             8551 Packages.gz
