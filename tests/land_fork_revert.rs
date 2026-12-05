@@ -134,6 +134,7 @@ if args[:2]==['pr','merge']:
  (root/'open').unlink(missing_ok=True)
  with (root/'calls').open('a', newline='\n') as f:f.write('MERGE repos/upstream/service/pulls/7\n')
  sys.exit(0)
+if args[:2]==['pr','checks']:print('[]');sys.exit(0)
 assert args[0]=='api',args
 endpoint=next(a for a in args if a.startswith('repos/'));method=args[args.index('--method')+1] if '--method' in args else 'GET'
 with (root/'calls').open('a', newline='\n') as f:f.write(method+' '+endpoint+'\n')

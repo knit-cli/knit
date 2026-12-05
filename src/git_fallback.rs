@@ -44,11 +44,7 @@ pub(crate) fn ssh_url(remote: &str) -> Option<String> {
 }
 
 fn raw_git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .ok()?;
+    let output = crate::git::git_command(cwd).args(args).output().ok()?;
     output
         .status
         .success()
@@ -109,11 +105,10 @@ enum Probe {
 }
 
 fn probe(cwd: &Path, remote: &str, ssh: bool) -> Result<Probe> {
-    let mut command = Command::new("git");
+    let mut command = crate::git::git_command(cwd);
     configure_native(cwd, &mut command, ssh);
     command
         .args(["ls-remote", "--", remote, "HEAD"])
-        .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());

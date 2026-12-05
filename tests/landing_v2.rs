@@ -91,13 +91,8 @@ elif sys.argv[1]=='verify': assert state.read_text()==json.loads(os.environ['KNI
         }
     }
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_knit"));
-        command
-            .current_dir(&self.root)
-            .args(args)
-            .env_remove("KNIT_BUNDLE")
-            .env_remove("KNIT_SESSION")
-            .env("KNIT_HOME", self.root.join("home"));
+        let mut command = knit_command(&self.root, args, &[]);
+        command.env("KNIT_HOME", self.root.join("home"));
         command
     }
     fn cmd(&self, args: &[&str]) -> std::process::Output {

@@ -357,6 +357,7 @@ fn remove_git_worktree(repo_root: &Path, worktree: &Path, force: bool) -> Result
         args.push(OsString::from("--force"));
     }
     args.push(worktree.as_os_str().to_os_string());
+    crate::auth_git::uninstall(worktree);
     if let Err(error) = git_output(repo_root, args) {
         finish_interrupted_removal(repo_root, worktree).map_err(|finish| match finish {
             Some(finish) => finish,

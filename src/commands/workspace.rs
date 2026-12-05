@@ -1,15 +1,15 @@
 //! Project-wide workspace state that is intentionally independent of bundle context.
 
-use crate::commands::base::inspect_base;
 use crate::commands::bundle::list_open_bundles;
 use crate::commands::project::load_project_by_id;
-use crate::git::{current_branch, git_output, git_output_optional, ref_commit_sha};
+use crate::git::{git_output, git_output_optional, ref_commit_sha};
 use crate::ids::short_sha;
 use crate::model::{ChangeGroup, CheckoutMode, ProjectRepoEntry};
 use crate::output as out;
 use crate::review_base;
+use crate::status::RepoSnapshot;
 use crate::store::{find_knit_root, load_config};
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use std::path::Path;
 
 pub fn show_workspace_status() -> Result<()> {
@@ -23,62 +23,34 @@ pub fn show_workspace_status() -> Result<()> {
     let bundles = list_open_bundles(&root)?;
 
     println!("{} {}", out::heading("Project:"), out::repo(&project_id));
-    for repo in &project.repos {
-        let state = inspect_base(Path::new(&repo.path), &repo.base_branch)
-            .with_context(|| format!("{}: failed to inspect workspace state", repo.id))?;
-        let local = state
-            .local_sha
-            .as_deref()
-            .map(short_sha)
-            .unwrap_or_else(|| "missing".to_string());
-        let remote = state
-            .remote_sha
-            .as_deref()
-            .map(short_sha)
-            .unwrap_or_else(|| "missing".to_string());
-        let ahead = state
-            .ahead
-            .map(|value| value.to_string())
-            .unwrap_or_else(|| "?".to_string());
-        let behind = state
-            .behind
-            .map(|value| value.to_string())
-            .unwrap_or_else(|| "?".to_string());
-        let cleanliness = if state.dirty { "dirty" } else { "clean" };
-        println!(
-            "  {} current={} base={} local={} origin={} ahead={} behind={} {}",
-            out::repo(&repo.id),
-            out::branch(&state.current_branch),
-            out::branch(&repo.base_branch),
-            out::sha(local),
-            out::sha(remote),
-            ahead,
-            behind,
-            out::muted(cleanliness)
-        );
-        if let Some(stale) = stale_source_checkout(repo)
-            .with_context(|| format!("{}: failed to compare with origin", repo.id))?
-        {
+    let mut broken = 0;
+    crate::parallel::fan_out(
+        &project.repos,
+        crate::parallel::local_jobs()?,
+        |repo| repo.id.clone(),
+        |repo| {
+            let state = SourceState::read(repo)?;
+            let notes = review_base_notes(repo, &bundles)
+                .with_context(|| format!("failed to resolve review bases for {}", repo.id))?;
+            Ok((state, notes))
+        },
+        |_, _| {},
+    )
+    .into_iter()
+    .zip(&project.repos)
+    .for_each(|(result, repo)| match result {
+        Ok((state, notes)) => print_source_state(repo, &state, &notes),
+        Err(error) => {
+            broken += 1;
             println!(
-                "    {} source checkout is {}.",
-                out::warn("stale:"),
-                stale.describe()
+                "  {} {}: {}; {}",
+                out::repo(&repo.id),
+                out::danger("broken"),
+                format!("{error:#}").lines().next().unwrap_or_default(),
+                source_repair(repo)
             );
         }
-        let notes = review_base_notes(repo, &bundles)
-            .with_context(|| format!("{}: failed to resolve review bases", repo.id))?;
-        if !notes.is_empty() {
-            println!(
-                "    {} ahead/behind compare {} with origin/{}; open reviews target another base:",
-                out::warn("note:"),
-                repo.base_branch,
-                repo.base_branch
-            );
-            for note in notes {
-                println!("      {note}");
-            }
-        }
-    }
+    });
 
     if bundles.is_empty() {
         println!("{} 0", out::heading("Open bundles:"));
@@ -91,7 +63,152 @@ pub fn show_workspace_status() -> Result<()> {
             ids.join(", ")
         );
     }
-    Ok(())
+    match broken {
+        0 => Ok(()),
+        1 => bail!("1 source checkout could not be read; its line above says what repairs it."),
+        _ => bail!(
+            "{broken} source checkouts could not be read; their lines above say what repairs them."
+        ),
+    }
+}
+
+fn print_source_state(repo: &ProjectRepoEntry, state: &SourceState, notes: &[String]) {
+    let sha = |sha: &Option<String>| {
+        sha.as_deref()
+            .map(short_sha)
+            .unwrap_or_else(|| "missing".to_string())
+    };
+    let count = |count: Option<u64>| {
+        count
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "?".to_string())
+    };
+    let snapshot = &state.snapshot;
+    println!(
+        "  {} current={} base={} local={} origin={} ahead={} behind={} {}",
+        out::repo(&repo.id),
+        out::branch(snapshot.branch.as_deref().unwrap_or("(detached)")),
+        out::branch(&repo.base_branch),
+        out::sha(sha(&state.local_sha)),
+        out::sha(sha(&state.remote_sha)),
+        count(state.base_counts.map(|(ahead, _)| ahead)),
+        count(state.base_counts.map(|(_, behind)| behind)),
+        out::muted(if snapshot.dirty() { "dirty" } else { "clean" })
+    );
+    if let Some(stale) = state.stale(repo) {
+        println!(
+            "    {} source checkout is {}.",
+            out::warn("stale:"),
+            stale.describe()
+        );
+    }
+    if !notes.is_empty() {
+        println!(
+            "    {} ahead/behind compare {} with origin/{}; open reviews target another base:",
+            out::warn("note:"),
+            repo.base_branch,
+            repo.base_branch
+        );
+        for note in notes {
+            println!("      {note}");
+        }
+    }
+}
+
+/// What brings back a project source checkout that git cannot read.
+fn source_repair(repo: &ProjectRepoEntry) -> String {
+    if Path::new(&repo.path).exists() {
+        "run `knit doctor` to diagnose".to_string()
+    } else {
+        format!(
+            "move it back to {}, or record where it is now with `knit project add {} <new-path>`",
+            repo.path, repo.id
+        )
+    }
+}
+
+/// A project source checkout, its configured base and that base's `origin`
+/// counterpart, read with as few git processes as the checkout allows.
+struct SourceState {
+    snapshot: RepoSnapshot,
+    local_sha: Option<String>,
+    remote_sha: Option<String>,
+    /// Local base ahead of and behind `origin/<base>`.
+    base_counts: Option<(u64, u64)>,
+    /// HEAD ahead of and behind `origin/<base>`.
+    head_counts: Option<(u64, u64)>,
+}
+
+impl SourceState {
+    fn read(repo: &ProjectRepoEntry) -> Result<Self> {
+        let cwd = Path::new(&repo.path);
+        let snapshot = RepoSnapshot::read(cwd)?;
+        let local_ref = format!("refs/heads/{}", repo.base_branch);
+        let remote_ref = format!("refs/remotes/origin/{}", repo.base_branch);
+        let refs = git_output(
+            cwd,
+            [
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                local_ref.as_str(),
+                remote_ref.as_str(),
+            ],
+        )?;
+        let sha_of = |wanted: &str| {
+            refs.lines()
+                .filter_map(|line| line.split_once(' '))
+                .find(|(name, _)| *name == wanted)
+                .map(|(_, sha)| sha.to_string())
+        };
+        let (local_sha, remote_sha) = (sha_of(&local_ref), sha_of(&remote_ref));
+        let tracks_origin_base =
+            snapshot.upstream.as_deref() == Some(&format!("origin/{}", repo.base_branch));
+        let base_counts = match (&local_sha, &remote_sha) {
+            (Some(local), Some(remote)) if local == remote => Some((0, 0)),
+            (Some(local), Some(_))
+                if tracks_origin_base && snapshot.head.as_ref() == Some(local) =>
+            {
+                snapshot.ahead_behind
+            }
+            (Some(_), Some(_)) => counts(cwd, &local_ref, &remote_ref)?,
+            _ => None,
+        };
+        let head_counts = match (&snapshot.head, &remote_sha) {
+            (Some(head), Some(_)) if Some(head) == local_sha.as_ref() => base_counts,
+            (Some(head), Some(remote)) if head == remote => Some((0, 0)),
+            (Some(_), Some(_)) => counts(cwd, "HEAD", &remote_ref)?,
+            _ => None,
+        };
+        Ok(Self {
+            snapshot,
+            local_sha,
+            remote_sha,
+            base_counts,
+            head_counts,
+        })
+    }
+
+    fn stale(&self, repo: &ProjectRepoEntry) -> Option<StaleSourceCheckout> {
+        let (ahead, behind) = self.head_counts?;
+        stale_from(repo, &self.snapshot, ahead, behind)
+    }
+}
+
+/// `git rev-list --left-right --count from...to`.
+fn counts(cwd: &Path, from: &str, to: &str) -> Result<Option<(u64, u64)>> {
+    let range = format!("{from}...{to}");
+    let Some(output) = git_output_optional(
+        cwd,
+        ["rev-list", "--left-right", "--count", range.as_str(), "--"],
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut fields = output.split_whitespace().map(str::parse::<u64>);
+    Ok(match (fields.next(), fields.next()) {
+        (Some(Ok(ahead)), Some(Ok(behind))) => Some((ahead, behind)),
+        _ => None,
+    })
 }
 
 /// One line per open bundle whose recorded review for this repo targets a
@@ -231,45 +348,46 @@ pub(crate) fn stale_source_checkout(
     // One git call for the common, up-to-date case. It fails, and the
     // checkout is not reported, when HEAD is unborn or origin/<base> was never
     // fetched.
-    let range = format!("HEAD...refs/remotes/origin/{}", repo.base_branch);
-    let Some(counts) = git_output_optional(
-        cwd,
-        ["rev-list", "--left-right", "--count", range.as_str(), "--"],
-    )?
-    else {
-        return Ok(None);
-    };
-    let mut fields = counts.split_whitespace().map(str::parse::<u64>);
-    let (Some(Ok(ahead)), Some(Ok(behind))) = (fields.next(), fields.next()) else {
+    let remote_ref = format!("refs/remotes/origin/{}", repo.base_branch);
+    let Some((ahead, behind)) = counts(cwd, "HEAD", &remote_ref)? else {
         return Ok(None);
     };
     if behind == 0 {
         return Ok(None);
     }
-    let branch = current_branch(cwd)?;
-    if repo.checkout_mode == CheckoutMode::InPlace
-        && branch.as_deref() != Some(repo.base_branch.as_str())
-    {
-        return Ok(None);
+    Ok(stale_from(repo, &RepoSnapshot::read(cwd)?, ahead, behind))
+}
+
+fn stale_from(
+    repo: &ProjectRepoEntry,
+    snapshot: &RepoSnapshot,
+    ahead: u64,
+    behind: u64,
+) -> Option<StaleSourceCheckout> {
+    if behind == 0 {
+        return None;
     }
-    let dirty = !git_output(cwd, ["--no-optional-locks", "status", "--porcelain"])?
-        .trim()
-        .is_empty();
-    Ok(Some(StaleSourceCheckout {
+    if repo.checkout_mode == CheckoutMode::InPlace
+        && snapshot.branch.as_deref() != Some(repo.base_branch.as_str())
+    {
+        return None;
+    }
+    Some(StaleSourceCheckout {
         repo_id: repo.id.clone(),
         base_branch: repo.base_branch.clone(),
-        branch,
+        branch: snapshot.branch.clone(),
         behind,
         ahead,
-        dirty,
-    }))
+        dirty: snapshot.dirty(),
+    })
 }
 
 /// For a command run at the workspace base (anywhere in the workspace but
 /// inside `.knit/`), list the active project's source checkouts that are
-/// behind their cached `origin/<base>`. Best-effort and offline: it reads
-/// local refs only and never fails the command it is printed by.
-pub(crate) fn print_stale_source_checkouts_here(to_stderr: bool) {
+/// behind their cached `origin/<base>`, only those in `repo_ids` when given.
+/// Best-effort and offline: it reads local refs only and never fails the
+/// command it is printed by.
+pub(crate) fn print_stale_source_checkouts_here(to_stderr: bool, repo_ids: Option<&[String]>) {
     let Ok(cwd) = std::env::current_dir() else {
         return;
     };
@@ -285,23 +403,34 @@ pub(crate) fn print_stale_source_checkouts_here(to_stderr: bool) {
     let Ok(project) = load_project_by_id(&root, &project_id) else {
         return;
     };
-    let lines: Vec<String> = project
+    let repos: Vec<ProjectRepoEntry> = project
         .repos
         .into_iter()
+        .filter(|repo| repo_ids.is_none_or(|ids| ids.contains(&repo.id)))
         .map(|mut repo| {
             // Run from a source checkout, a relative path would not resolve.
             repo.path = root.join(&repo.path).to_string_lossy().into_owned();
             repo
         })
-        .filter_map(|repo| stale_source_checkout(&repo).ok().flatten())
-        .map(|stale| {
-            format!(
-                "  {}: source checkout is {}.",
-                out::repo(&stale.repo_id),
-                stale.describe()
-            )
-        })
         .collect();
+    let jobs = crate::parallel::local_jobs().unwrap_or(1);
+    let lines: Vec<String> = crate::parallel::fan_out(
+        &repos,
+        jobs,
+        |repo| repo.id.clone(),
+        stale_source_checkout,
+        |_, _| {},
+    )
+    .into_iter()
+    .filter_map(|stale| stale.ok().flatten())
+    .map(|stale| {
+        format!(
+            "  {}: source checkout is {}.",
+            out::repo(&stale.repo_id),
+            stale.describe()
+        )
+    })
+    .collect();
     if lines.is_empty() {
         return;
     }

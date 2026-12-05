@@ -121,6 +121,7 @@ pub fn create_publications_with_options(
     }
     let destination = resolve_publish_destination(&active, target, lane)?;
     let mut failures = Vec::new();
+    let mut failed_repos = Vec::new();
     let mut bundle_changed = false;
 
     let jobs = resolve_publish_jobs(&active.bundle.repos, &indexes, &destination)?;
@@ -283,6 +284,7 @@ pub fn create_publications_with_options(
     for (repo_id, result) in &pushed {
         if let Err(error) = result {
             failures.push(format!("{repo_id}: {error:#}"));
+            failed_repos.push(repo_id.clone());
         }
     }
     for wave in policy::waves(
@@ -349,6 +351,7 @@ pub fn create_publications_with_options(
                                     out::danger("PR create failed")
                                 );
                                 failures.push(format!("{repo_id}: {error:#}"));
+                                failed_repos.push(repo_id);
                             }
                         }
                     }
@@ -357,16 +360,22 @@ pub fn create_publications_with_options(
             outcomes
         });
 
+        let mut wave_changed = false;
         for outcome in &outcomes {
             let repo_id = active.bundle.repos[outcome.repo_index].id.clone();
             if apply_publish_remote_result(&mut active, outcome, resolved.get(&repo_id))? {
-                bundle_changed = true;
+                wave_changed = true;
             }
+        }
+        // Saved per wave: an interrupted run must not leave created reviews
+        // unrecorded, or the next run would have to find them again.
+        if wave_changed {
+            save_active_bundle(&active)?;
+            bundle_changed = true;
         }
     }
 
     if bundle_changed {
-        save_active_bundle(&active)?;
         let targets_changed = active.bundle.publications.iter().any(|publication| {
             publication_for_repo(&bundle_snapshot, &publication.repo_id)
                 .is_some_and(|previous| previous.base_branch != publication.base_branch)
@@ -389,10 +398,17 @@ pub fn create_publications_with_options(
         }
     }
 
-    if failures.is_empty() && sync {
+    // Reviews that were created link to each other even when other repos
+    // failed; a re-run adds the failed ones.
+    let synced: Vec<usize> = indexes
+        .iter()
+        .copied()
+        .filter(|&index| !failed_repos.contains(&active.bundle.repos[index].id))
+        .collect();
+    if sync && !synced.is_empty() {
         failures.extend(sync_publications_for_indexes(
             &mut active,
-            &indexes,
+            &synced,
             &Default::default(),
         )?);
     } else if !sync {
@@ -413,12 +429,21 @@ pub fn create_publications_with_options(
 
     if !failures.is_empty() {
         bail!(
-            "PR publishing completed with failures:\n{}\n\nre-run `knit publish create` to retry only these repos; repos that already have a review object are left alone.",
-            failures.join("\n")
+            "PR publishing completed with failures:\n{}\n\n{}",
+            failures.join("\n"),
+            retry_advice(sync && !failed_repos.is_empty())
         );
     }
 
     Ok(())
+}
+
+fn retry_advice(links_missing: bool) -> &'static str {
+    if links_missing {
+        "re-run `knit publish create` to retry only these repos; repos that already have a review object are left alone, and the cross-links to the retried repos are added to every review then."
+    } else {
+        "re-run `knit publish create` to retry only these repos; repos that already have a review object are left alone."
+    }
 }
 
 // Command entry point: these arguments are the subcommand's flags.
@@ -482,6 +507,7 @@ pub fn create_publications_from_artifact_with_options(
     let indexes = filter_indexes_by_provider(&bundle.repos, indexes, provider)?;
     let destination = resolve_publish_destination_for_artifact(target, lane)?;
     let mut failures = Vec::new();
+    let mut failed_repos = Vec::new();
 
     let jobs = resolve_publish_jobs(&bundle.repos, &indexes, &destination)?;
     if bundle.project_id.is_some() {
@@ -597,6 +623,7 @@ pub fn create_publications_from_artifact_with_options(
                                     out::danger("PR create failed")
                                 );
                                 failures.push(format!("{repo_id}: {error:#}"));
+                                failed_repos.push(repo_id);
                             }
                         }
                     }
@@ -605,11 +632,16 @@ pub fn create_publications_from_artifact_with_options(
         });
     }
 
-    if failures.is_empty() && sync {
+    let synced: Vec<usize> = indexes
+        .iter()
+        .copied()
+        .filter(|&index| !failed_repos.contains(&bundle.repos[index].id))
+        .collect();
+    if sync && !synced.is_empty() {
         failures.extend(sync_publications_for_indexes_from_artifact(
             &cwd,
             &mut bundle,
-            &indexes,
+            &synced,
         )?);
     } else if !sync {
         println!(
@@ -620,8 +652,9 @@ pub fn create_publications_from_artifact_with_options(
 
     if !failures.is_empty() {
         bail!(
-            "PR publishing completed with failures:\n{}\n\nre-run `knit publish create` to retry only these repos; repos that already have a review object are left alone.",
-            failures.join("\n")
+            "PR publishing completed with failures:\n{}\n\n{}",
+            failures.join("\n"),
+            retry_advice(sync && !failed_repos.is_empty())
         );
     }
 

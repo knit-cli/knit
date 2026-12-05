@@ -3,12 +3,13 @@ use crate::{
     contribution,
     git::{git_output, is_ancestor, rev_parse},
     model::RepoEntry,
-    providers::{self, Forge, PrTarget},
+    providers::{self, Forge, PrTarget, PullRequest},
 };
 use anyhow::{bail, Context, Result};
 
 /// Return the new review and its own identity; the original contribution's
-/// branch/SHA must never be reused to verify a compensation review.
+/// branch/SHA must never be reused to verify a compensation review. A re-run
+/// with the same `key` (the reverted node or run) adopts the review it opened.
 pub(crate) fn create_review(
     forge: &dyn Forge,
     target: &PrTarget,
@@ -16,6 +17,7 @@ pub(crate) fn create_review(
     selector: &str,
     title: &str,
     body: &str,
+    key: &str,
 ) -> Result<(String, PrTarget)> {
     providers::target_credential(target, forge.id())?;
     let original = forge.view(target, selector)?;
@@ -23,12 +25,31 @@ pub(crate) fn create_review(
         bail!("only a verified merged review can be reverted");
     }
     if target.contribution.is_none() {
-        let url = if forge.native_revert() {
-            forge.revert_pull_request(target, selector, title, body)?
+        let branch = format!("knit/revert-{}-{key}", original.number);
+        let base = original
+            .base_ref_name
+            .clone()
+            .unwrap_or_else(|| repo.base_branch.clone());
+        let head = native_revert_head(forge, &original).unwrap_or_else(|| branch.clone());
+        if let Some(existing) = forge
+            .find_existing(target, &head, &base)?
+            .filter(|review| !is_closed(review))
+        {
+            return Ok((existing.url, target.clone()));
+        }
+        let created = if forge.native_revert() {
+            forge.revert_pull_request(target, selector, &branch, title, body)
         } else {
             super::fallback::create_revert_review(
-                forge, target, repo, &original, selector, title, body,
-            )?
+                forge, target, repo, &original, selector, &branch, title, body,
+            )
+        };
+        let url = match created {
+            Ok(url) => url,
+            Err(error) => {
+                return providers::adopt_after_failed_create(forge, target, &head, &base, error)
+                    .map(|existing| (existing.url, target.clone()))
+            }
         };
         return Ok((url, target.clone()));
     }
@@ -154,4 +175,21 @@ pub(crate) fn create_review(
             "compensation review was created but its temporary checkout could not be removed",
         )),
     }
+}
+
+/// The branch a host that reverts reviews itself names its revert after.
+/// GitHub names it `revert-<number>-<head branch>`; other hosts take Knit's.
+fn native_revert_head(forge: &dyn Forge, original: &PullRequest) -> Option<String> {
+    if !forge.native_revert() || forge.id() != "github" {
+        return None;
+    }
+    let head = original.head_ref_name.as_deref()?;
+    Some(format!("revert-{}-{head}", original.number))
+}
+
+pub(super) fn is_closed(review: &PullRequest) -> bool {
+    review
+        .state
+        .as_deref()
+        .is_some_and(|state| state.eq_ignore_ascii_case("closed"))
 }

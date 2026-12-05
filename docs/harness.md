@@ -88,6 +88,11 @@ CLI prints is for humans: do not parse it.
 }
 ```
 
+A checkout git cannot read (its source repository moved, say) has `status`
+`broken` and a `problem` note that says what is wrong and what repairs it; the
+other repos are still listed, and the command exits non-zero after printing the
+document.
+
 `unrecorded` appears on a repo when a tracked branch moved outside Knit and the
 ledger has not caught up; `knit sync` records those commits.
 

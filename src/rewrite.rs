@@ -9,7 +9,7 @@ use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RewriteKind {
@@ -369,8 +369,7 @@ fn patch_id(path: &Path, sha: &str) -> Result<Option<String>> {
             sha,
         ],
     )?;
-    let mut child = Command::new("git")
-        .current_dir(path)
+    let mut child = crate::git::git_command(path)
         .args(["patch-id", "--stable"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -424,14 +423,9 @@ mod tests {
     fn git(path: &Path, args: &[&str]) -> String {
         let home = path.join(".test-home");
         std::fs::create_dir_all(&home).unwrap();
-        let output = Command::new("git")
-            .current_dir(path)
+        let output = crate::git::hermetic_test_env(&mut crate::git::git_command(path))
             .args(args)
             .env("HOME", home)
-            .env_remove("GIT_AUTHOR_NAME")
-            .env_remove("GIT_AUTHOR_EMAIL")
-            .env_remove("GIT_COMMITTER_NAME")
-            .env_remove("GIT_COMMITTER_EMAIL")
             .output()
             .unwrap();
         assert!(

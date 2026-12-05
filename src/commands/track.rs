@@ -106,19 +106,15 @@ pub fn track_project_repos(
     // Resolve and fetch every base before recording any repo. A failure leaves
     // the bundle empty, so start_bundle can roll it back without orphaning
     // branches or partially materialized worktrees.
-    let plans = std::thread::scope(|scope| {
-        let handles: Vec<_> = repos
-            .iter()
-            .cloned()
-            .map(|repo| {
-                scope.spawn(move || resolve_project_repo_plan(&repo, None, in_place, base_mode))
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("base snapshot worker panicked"))
-            .collect::<Result<Vec<_>>>()
-    })?;
+    let plans = crate::parallel::fan_out(
+        repos,
+        crate::parallel::git_jobs()?,
+        |repo| repo.id.clone(),
+        |repo| resolve_project_repo_plan(repo, None, in_place, base_mode),
+        |_, _| {},
+    )
+    .into_iter()
+    .collect::<Result<Vec<_>>>()?;
     ensure_unique_paths(&plans)?;
     apply_repo_plans(active, plans, materialize)
 }

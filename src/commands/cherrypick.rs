@@ -34,7 +34,7 @@ pub fn cherrypick_from_bundle(
         return Ok(());
     }
 
-    let repo_ids = apply_cherrypicks(&active, &selected)?;
+    let repo_ids = apply_cherrypicks(&active, &selected, source_bundle_id)?;
     let changes = sync_observed_changes_for_repo_ids(&mut active, Some(&repo_ids))?;
     if changes.is_empty() {
         println!("{}", out::ok("No new commits were recorded."));
@@ -259,7 +259,14 @@ fn print_plan(selected: &[SourceCommit], dry_run: bool) {
     }
 }
 
-fn apply_cherrypicks(active: &ActiveBundle, selected: &[SourceCommit]) -> Result<Vec<String>> {
+/// Pick every selected commit, repository by repository. On a conflict it
+/// stops and says which repositories were not attempted and which command
+/// picks the commits that are left.
+fn apply_cherrypicks(
+    active: &ActiveBundle,
+    selected: &[SourceCommit],
+    source_bundle_id: &str,
+) -> Result<Vec<String>> {
     let repo_by_id = active
         .bundle
         .repos
@@ -269,7 +276,8 @@ fn apply_cherrypicks(active: &ActiveBundle, selected: &[SourceCommit]) -> Result
     let grouped = group_by_repo(selected);
     let mut changed_repo_ids = Vec::new();
 
-    for (repo_id, commits) in grouped {
+    for (position, (repo_id, commits)) in grouped.iter().enumerate() {
+        let repo_id = repo_id.clone();
         let repo = repo_by_id.get(&repo_id).with_context(|| {
             format!(
                 "{} is not tracked in the destination bundle. Add it first with `knit bundle include`.",
@@ -282,9 +290,41 @@ fn apply_cherrypicks(active: &ActiveBundle, selected: &[SourceCommit]) -> Result
         ensure_clean_checkout(&repo_id, &cwd)?;
 
         let mut repo_changed = false;
-        for commit in commits {
+        for (index, commit) in commits.iter().enumerate() {
             ensure_commit_exists(&repo_id, &cwd, &commit.sha)?;
-            match cherry_pick_one(&repo_id, &cwd, &commit.sha)? {
+            let outcome = cherry_pick_one(&repo_id, &cwd, &commit.sha).map_err(|error| {
+                let untouched: Vec<&str> = grouped[position + 1..]
+                    .iter()
+                    .map(|(id, _)| id.as_str())
+                    .collect();
+                let left: Vec<&str> = commits[index + 1..]
+                    .iter()
+                    .chain(grouped[position + 1..].iter().flat_map(|(_, c)| c))
+                    .map(|commit| commit.sha.as_str())
+                    .collect();
+                let mut message = format!("{error:#}");
+                if !untouched.is_empty() {
+                    message.push_str(&format!(
+                        "\nNot attempted yet: {}.",
+                        untouched.join(", ")
+                    ));
+                }
+                message.push_str(&format!(
+                    "\nResolve the conflict in {} and run `git cherry-pick --continue` (or `git cherry-pick --abort`), then ",
+                    cwd.display()
+                ));
+                if left.is_empty() {
+                    message.push_str("run `knit sync` to record the result.");
+                } else {
+                    message.push_str(&format!(
+                        "run `knit cherrypick --from {source_bundle_id} {}` to pick the {} commit(s) that are left.",
+                        left.join(" "),
+                        left.len()
+                    ));
+                }
+                anyhow::anyhow!(message)
+            })?;
+            match outcome {
                 PickOutcome::Picked => repo_changed = true,
                 PickOutcome::SkippedEmpty => println!(
                     "{}: {} {}",
@@ -321,7 +361,7 @@ fn group_by_repo(selected: &[SourceCommit]) -> Vec<(String, Vec<SourceCommit>)> 
 }
 
 fn ensure_clean_checkout(repo_id: &str, cwd: &Path) -> Result<()> {
-    let status = git_output(cwd, ["status", "--porcelain"])?;
+    let status = git_output(cwd, ["--no-optional-locks", "status", "--porcelain"])?;
     if !status.trim().is_empty() {
         bail!(
             "{}: destination checkout has uncommitted changes in {}.",
@@ -353,7 +393,7 @@ fn cherry_pick_one(repo_id: &str, cwd: &Path, sha: &str) -> Result<PickOutcome> 
             Ok(PickOutcome::SkippedEmpty)
         }
         Err(error) => bail!(
-            "{}: cherry-pick {} failed in {}.\n{}\nResolve the cherry-pick there, then run `knit sync` to record the result.",
+            "{}: cherry-pick {} failed in {}.\n{}",
             repo_id,
             short_sha(sha),
             cwd.display(),
@@ -366,7 +406,9 @@ fn is_empty_cherry_pick(cwd: &Path) -> Result<bool> {
     if git_output_optional(cwd, ["rev-parse", "--verify", "CHERRY_PICK_HEAD"])?.is_none() {
         return Ok(false);
     }
-    Ok(git_output(cwd, ["status", "--porcelain"])?
-        .trim()
-        .is_empty())
+    Ok(
+        git_output(cwd, ["--no-optional-locks", "status", "--porcelain"])?
+            .trim()
+            .is_empty(),
+    )
 }

@@ -22,23 +22,12 @@ pub fn fetch_repos(
     if fetch_git {
         let targets = resolve_fetch_targets(selectors)?;
 
-        let results: Vec<(String, Result<FetchOutcome>)> = std::thread::scope(|scope| {
-            let handles: Vec<_> = targets
-                .iter()
-                .map(|target| {
-                    let repo_id = target.repo_id.clone();
-                    scope.spawn(move || (repo_id, fetch_repo(target)))
-                })
-                .collect();
-
-            handles
-                .into_iter()
-                .map(|handle| handle.join().expect("fetch worker thread panicked"))
-                .collect()
-        });
-
-        for (repo_id, result) in results {
-            match result {
+        crate::parallel::fan_out(
+            &targets,
+            crate::parallel::git_jobs()?,
+            |target| target.repo_id.clone(),
+            fetch_repo,
+            |target, result| match result {
                 Ok(outcome) => {
                     print_fetch_summary(
                         &outcome.repo_id,
@@ -48,11 +37,15 @@ pub fn fetch_repos(
                     );
                 }
                 Err(error) => {
-                    println!("{}: {}", out::repo(&repo_id), out::danger("fetch failed"));
-                    git_failures.push(format!("{repo_id}: {error:#}"));
+                    println!(
+                        "{}: {}",
+                        out::repo(&target.repo_id),
+                        out::danger("fetch failed")
+                    );
+                    git_failures.push(format!("{}: {error:#}", target.repo_id));
                 }
-            }
-        }
+            },
+        );
     }
 
     if fetch_knit {

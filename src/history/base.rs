@@ -304,7 +304,6 @@ fn anchor_depth(checkout: &Path, head: &str, anchors: &BTreeSet<String>) -> Resu
 mod tests {
     use super::*;
     use crate::model::{AllBaseCommits, BaseCommitDepth, BundleState, KnitProject, ProjectHistory};
-    use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -359,18 +358,17 @@ mod tests {
         }
 
         fn git(&self, args: &[&str]) -> String {
-            let output = Command::new("git")
-                .arg("-C")
-                .arg(self.root.join("repo"))
-                .args(args)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_AUTHOR_NAME", "Test")
-                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-                .env("GIT_COMMITTER_NAME", "Test")
-                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-                .output()
-                .unwrap();
+            let output = crate::git::hermetic_test_env(&mut crate::git::git_command(
+                &self.root.join("repo"),
+            ))
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .output()
+            .unwrap();
             assert!(
                 output.status.success(),
                 "{}",

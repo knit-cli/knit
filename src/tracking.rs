@@ -4,7 +4,10 @@ use crate::git::{
     rev_list, rev_list_first_parent, rev_parse, ReflogEntry,
 };
 use crate::ids::{node_id, short_sha};
-use crate::model::{BundleNode, ChangeGroup, Movement, NodeRewrite, RepoChange, RepoEntry};
+use crate::model::{
+    BundleNode, ChangeGroup, CommitAuthor, CommitGroup, CommitRef, Movement, NodeRewrite,
+    RepoChange, RepoEntry,
+};
 use crate::rewrite::{record_rewrite, RepoRewrite, RewriteKind};
 use crate::store::ActiveBundle;
 use crate::time::now_iso;
@@ -78,17 +81,48 @@ pub fn ensure_checkouts_not_behind(
 }
 
 pub fn detect_ledger_drift(active: &ActiveBundle) -> Result<LedgerDrift> {
+    let checkouts: Vec<(&RepoEntry, Option<PathBuf>)> = active
+        .bundle
+        .repos
+        .iter()
+        .map(|repo| (repo, repo_worktree_dir(active, repo)))
+        .collect();
+    let heads = crate::parallel::fan_out(
+        &checkouts,
+        crate::parallel::local_jobs()?,
+        |(repo, _)| repo.id.clone(),
+        |(repo, dir)| {
+            let Some(dir) = dir else {
+                return Ok(None);
+            };
+            if rebase_in_progress(dir)? {
+                return Ok(None);
+            }
+            rev_parse(dir, "HEAD")
+                .map(Some)
+                .with_context(|| format!("{}: failed to read worktree HEAD", repo.id))
+        },
+        |_, _| {},
+    )
+    .into_iter()
+    .collect::<Result<Vec<_>>>()?;
+    ledger_drift_for_heads(active, &heads)
+}
+
+/// Drift of each checkout whose HEAD is already known. `heads` follows the
+/// bundle's repo order; `None` skips a repo (no checkout, a rebase stopped
+/// there, or a checkout that could not be read).
+pub fn ledger_drift_for_heads(
+    active: &ActiveBundle,
+    heads: &[Option<String>],
+) -> Result<LedgerDrift> {
     let mut drift = LedgerDrift::default();
 
-    for repo in &active.bundle.repos {
-        let Some(worktree_dir) = repo_worktree_dir(active, repo) else {
+    for (repo, head) in active.bundle.repos.iter().zip(heads) {
+        let (Some(after_sha), Some(worktree_dir)) = (head, repo_worktree_dir(active, repo)) else {
             continue;
         };
-        if rebase_in_progress(&worktree_dir)? {
-            continue;
-        }
-        let after_sha = rev_parse(&worktree_dir, "HEAD")
-            .with_context(|| format!("{}: failed to read worktree HEAD", repo.id))?;
+        let after_sha = after_sha.clone();
         let before_sha = latest_recorded_head_sha(&active.bundle, repo);
 
         if before_sha.as_deref() == Some(after_sha.as_str()) {
@@ -364,6 +398,16 @@ pub fn sync_observed_changes_for_repo_ids(
     active: &mut ActiveBundle,
     repo_ids: Option<&[String]>,
 ) -> Result<Vec<RepoChange>> {
+    Ok(sync_observed_changes_and_behind(active, repo_ids)?.0)
+}
+
+/// Record unrecorded work like [`sync_observed_changes_for_repo_ids`], and
+/// return the checkouts that are behind their recorded head from the same
+/// reading, so a caller does not read every checkout twice.
+pub fn sync_observed_changes_and_behind(
+    active: &mut ActiveBundle,
+    repo_ids: Option<&[String]>,
+) -> Result<(Vec<RepoChange>, Vec<BehindCheckout>)> {
     // A multi-repository command can have completed some Git rebases while
     // others are still pending. Its recovery record owns the entire ledger.
     if active
@@ -381,7 +425,10 @@ pub fn sync_observed_changes_for_repo_ids(
             }
         }
     }
-    let changes = detect_unrecorded_changes(active)?;
+    let LedgerDrift {
+        unrecorded: changes,
+        behind,
+    } = detect_ledger_drift(active)?;
     let changes = match repo_ids {
         Some(repo_ids) => changes
             .into_iter()
@@ -390,7 +437,7 @@ pub fn sync_observed_changes_for_repo_ids(
         None => changes,
     };
     if changes.is_empty() {
-        return Ok(changes);
+        return Ok((changes, behind));
     }
 
     let mut rewrites = Vec::new();
@@ -543,14 +590,17 @@ pub fn sync_observed_changes_for_repo_ids(
             .bundle
             .commit_groups
             .retain(|g| !g.commits.is_empty());
-        let mut node = BundleNode::git_observed(node_id("git"), now_iso(), ordinary);
-        if !superseded_groups.is_empty() {
-            node.rewrite = Some(NodeRewrite {
-                kind: "observed".into(),
-                superseded_groups,
-            });
+        let ordinary = record_interrupted_commit_groups(active, ordinary);
+        if !ordinary.is_empty() || !superseded_groups.is_empty() {
+            let mut node = BundleNode::git_observed(node_id("git"), now_iso(), ordinary);
+            if !superseded_groups.is_empty() {
+                node.rewrite = Some(NodeRewrite {
+                    kind: "observed".into(),
+                    superseded_groups,
+                });
+            }
+            active.bundle.nodes.push(node);
         }
-        active.bundle.nodes.push(node);
         active.bundle.head_node_id = active.bundle.nodes.last().map(|node| node.id.clone());
         active.bundle.updated_at = now_iso();
     }
@@ -565,7 +615,148 @@ pub fn sync_observed_changes_for_repo_ids(
         })
         .collect();
 
-    Ok(changes)
+    Ok((changes, behind))
+}
+
+/// A `knit commit` that stopped partway left commits that carry its
+/// `Knit-Group` trailer but were never recorded. Record each such group as the
+/// commit group it was meant to be, across every repository that has its
+/// commits, and hand back the changes that belong to no such group.
+///
+/// A repository's change joins a group only when every new commit in it
+/// carries that group's trailer and names this bundle, and the group is not
+/// in the ledger yet.
+fn record_interrupted_commit_groups(
+    active: &mut ActiveBundle,
+    changes: Vec<RepoChange>,
+) -> Vec<RepoChange> {
+    let mut groups: BTreeMap<String, (String, Option<CommitAuthor>, Vec<RepoChange>)> =
+        BTreeMap::new();
+    let mut rest = Vec::new();
+    for change in changes {
+        match interrupted_group_of(active, &change) {
+            Some((group_id, message, author)) => {
+                let entry = groups
+                    .entry(group_id)
+                    .or_insert_with(|| (message, author, Vec::new()));
+                entry.2.push(change);
+            }
+            None => rest.push(change),
+        }
+    }
+    for (group_id, (message, author, repo_changes)) in groups {
+        let created_at = now_iso();
+        let commits: Vec<CommitRef> = repo_changes
+            .iter()
+            .flat_map(|change| {
+                change.commits.iter().map(|sha| CommitRef {
+                    repo_id: change.repo_id.clone(),
+                    sha: sha.clone(),
+                })
+            })
+            .collect();
+        active.bundle.commit_groups.push(CommitGroup {
+            id: group_id.clone(),
+            message: message.clone(),
+            created_at: created_at.clone(),
+            commits: commits.clone(),
+            author,
+        });
+        active.bundle.nodes.push(BundleNode::commit_group(
+            group_id,
+            created_at,
+            message,
+            commits,
+            repo_changes,
+        ));
+    }
+    rest
+}
+
+/// The unrecorded commit group a repository's new commits all belong to:
+/// its id, the message it was made with, and its author.
+fn interrupted_group_of(
+    active: &ActiveBundle,
+    change: &RepoChange,
+) -> Option<(String, String, Option<CommitAuthor>)> {
+    if change.movement != Movement::Advanced || change.commits.is_empty() {
+        return None;
+    }
+    let repo = active
+        .bundle
+        .repos
+        .iter()
+        .find(|r| r.id == change.repo_id)?;
+    let path = repo_worktree_dir(active, repo)?;
+    let mut args = vec![
+        "log".to_string(),
+        "--no-walk=unsorted".to_string(),
+        "--format=%an%x00%ae%x00%B%x00%x01".to_string(),
+    ];
+    args.extend(change.commits.iter().cloned());
+    let output = git_output(&path, args).ok()?;
+    let mut found: Option<(String, String, Option<CommitAuthor>)> = None;
+    let mut seen = 0;
+    for entry in output
+        .split("\0\u{1}")
+        .map(|entry| entry.trim_start_matches('\n'))
+    {
+        let mut fields = entry.splitn(3, '\0');
+        let (Some(name), Some(email), Some(body)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        seen += 1;
+        let (message, trailers) = split_knit_trailers(body);
+        let group_id = trailers.get("Knit-Group")?;
+        if trailers.get("Knit-Bundle") != Some(&active.bundle.id.as_str()) {
+            return None;
+        }
+        match &found {
+            Some((id, _, _)) if id != group_id => return None,
+            Some(_) => {}
+            None => {
+                found = Some((
+                    group_id.to_string(),
+                    message,
+                    Some(CommitAuthor {
+                        name: name.to_string(),
+                        email: email.to_string(),
+                    }),
+                ))
+            }
+        }
+    }
+    let (group_id, _, _) = found.as_ref()?;
+    let recorded = active
+        .bundle
+        .commit_groups
+        .iter()
+        .any(|g| &g.id == group_id)
+        || active
+            .bundle
+            .nodes
+            .iter()
+            .any(|node| node.commit_group_id.as_ref() == Some(group_id));
+    (seen == change.commits.len() && !recorded).then_some(found?)
+}
+
+/// The message a `knit commit` was given, and the Knit trailers it appended.
+fn split_knit_trailers(body: &str) -> (String, BTreeMap<&str, &str>) {
+    let body = body.trim_end();
+    let mut trailers = BTreeMap::new();
+    let mut lines: Vec<&str> = body.lines().collect();
+    while let Some(line) = lines.last() {
+        let Some((key, value)) = line.split_once(": ") else {
+            break;
+        };
+        if !matches!(key, "Knit-Group" | "Knit-Bundle") {
+            break;
+        }
+        trailers.insert(key, value.trim());
+        lines.pop();
+    }
+    (lines.join("\n").trim_end().to_string(), trailers)
 }
 
 pub fn repo_worktree_dir(active: &ActiveBundle, repo: &RepoEntry) -> Option<PathBuf> {
@@ -729,20 +920,7 @@ fn described(worktree_dir: &Path, mut change: RepoChange) -> RepoChange {
 
 /// A detached, intermediate rebase HEAD must never become durable ledger state.
 fn rebase_in_progress(path: &Path) -> Result<bool> {
-    for name in ["rebase-merge", "rebase-apply"] {
-        let state = git_output(path, ["rev-parse", "--git-path", name])?;
-        let state = PathBuf::from(state.trim());
-        if (if state.is_absolute() {
-            state
-        } else {
-            path.join(state)
-        })
-        .exists()
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    crate::status::rebase_in_progress(path)
 }
 
 fn observed_base(path: &Path, repo: &RepoEntry, recorded: &str, head: &str) -> Result<String> {

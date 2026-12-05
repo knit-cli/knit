@@ -978,11 +978,10 @@ fn show_repo_commit(active: &ActiveBundle, repo_id: &str, sha: &str) -> Result<(
         OsString::from("--oneline"),
         OsString::from(sha),
     ]);
-    let output = std::process::Command::new("git")
+    let output = crate::git::git_command(&repo_dir)
         .args(show_args)
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .current_dir(&repo_dir)
         .output()
         .context("failed to run local git show")
         .and_then(|output| {

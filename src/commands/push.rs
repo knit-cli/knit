@@ -1,7 +1,6 @@
 use crate::checkout::checkout_dir;
 use crate::git::{
-    current_branch, git_output, git_output_optional, git_output_with_timeout, ref_commit_sha,
-    remote_ref_sha, rev_parse,
+    current_branch, git_output, git_output_optional, ref_commit_sha, remote_ref_sha, rev_parse,
 };
 use crate::ids::short_sha;
 use crate::model::{BundleState, ChangeGroup, RepoEntry};
@@ -16,17 +15,6 @@ use std::path::{Path, PathBuf};
 struct PushSuccess {
     upstream: String,
     sha: String,
-}
-
-/// What a push worker reports. `Note` carries mid-push lines (a retry, say)
-/// so they are printed in the main thread's stream rather than raced onto
-/// stdout from a worker.
-enum PushEvent {
-    Note(String),
-    Done {
-        repo_id: String,
-        result: Result<PushSuccess>,
-    },
 }
 
 /// How `git push` may move the remote branch. Mirrors git's own flags:
@@ -149,63 +137,39 @@ pub fn push_repos(
 
     // Report each repo the moment its push finishes rather than after the
     // slowest one: with many repos and a slow origin, a report batched after
-    // the last join reads as a hang. The pool is bounded so a hundred-repo
-    // bundle does not open a hundred connections at once.
-    let (tx, rx) = std::sync::mpsc::channel();
-    let failures: Vec<String> = std::thread::scope(|scope| {
-        let active_ref = &active;
-        let sender = tx.clone();
-        crate::parallel::spawn_bounded(scope, &indexes, limit, move |&index| {
-            let repo = &active_ref.bundle.repos[index];
-            let repo_id = repo.id.clone();
-            // Retry notes travel the same channel as the result, so the main
-            // thread stays the only writer and lines never interleave.
-            let notes = sender.clone();
-            let note_repo = repo_id.clone();
-            let _notes = crate::retry::stream_notes_to(move |line| {
-                let _ = notes.send(PushEvent::Note(format!(
-                    "{}: {line}",
-                    out::repo(&note_repo)
-                )));
-            });
-            let result = push_repo(active_ref, repo, set_upstream, force);
-            // The receiver outlives every worker; a send cannot fail.
-            let _ = sender.send(PushEvent::Done { repo_id, result });
-        });
-        drop(tx);
-
-        let mut failures = Vec::new();
-        let mut done = 0;
-        for event in rx {
-            match event {
-                PushEvent::Note(line) => println!("{line}"),
-                PushEvent::Done { repo_id, result } => {
-                    done += 1;
-                    let progress = out::progress(done, total);
-                    match result {
-                        Ok(success) => {
-                            println!(
-                                "{}: {} {} {}{progress}",
-                                out::repo(&repo_id),
-                                out::movement("pushed"),
-                                out::branch(success.upstream),
-                                out::sha(short_sha(&success.sha))
-                            );
-                        }
-                        Err(error) => {
-                            println!(
-                                "{}: {}{progress}",
-                                out::repo(&repo_id),
-                                out::danger("push failed")
-                            );
-                            failures.push(format!("{repo_id}: {error:#}"));
-                        }
-                    }
+    // the last join reads as a hang.
+    let mut failures = Vec::new();
+    let mut done = 0;
+    crate::parallel::fan_out(
+        &indexes,
+        limit,
+        |&index| active.bundle.repos[index].id.clone(),
+        |&index| push_repo(&active, &active.bundle.repos[index], set_upstream, force),
+        |&index, result| {
+            let repo_id = &active.bundle.repos[index].id;
+            done += 1;
+            let progress = out::progress(done, total);
+            match result {
+                Ok(success) => {
+                    println!(
+                        "{}: {} {} {}{progress}",
+                        out::repo(repo_id),
+                        out::movement("pushed"),
+                        out::branch(&success.upstream),
+                        out::sha(short_sha(&success.sha))
+                    );
+                }
+                Err(error) => {
+                    println!(
+                        "{}: {}{progress}",
+                        out::repo(repo_id),
+                        out::danger("push failed")
+                    );
+                    failures.push(format!("{repo_id}: {error:#}"));
                 }
             }
-        }
-        failures
-    });
+        },
+    );
 
     if !failures.is_empty() {
         let advice = if force.wants_lease() {
@@ -326,7 +290,7 @@ fn ensure_origin(repo: &RepoEntry, cwd: &Path) -> Result<()> {
 /// The one `git push` door for Knit's fan-out commands (`knit push`,
 /// `knit publish create`, the branch/artifact coupling below).
 ///
-/// Every push is bounded by `KNIT_GIT_PUSH_TIMEOUT` (default 300s) so a
+/// Every push is bounded by `KNIT_GIT_NETWORK_TIMEOUT` (default 300s) so a
 /// stalled connection cannot hold the command open, and a push that failed on
 /// the way to the remote — a reset connection, a hung-up remote, a timeout —
 /// is retried up to [`crate::retry::GIT_PUSH_ATTEMPTS`] times. A push the
@@ -357,7 +321,6 @@ fn run_push_to_source(
     recorded_source: Option<&str>,
     context: Option<(&ChangeGroup, &RepoEntry)>,
 ) -> Result<()> {
-    let timeout = crate::retry::git_push_timeout()?;
     let tracking = crate::contribution::push_tracking(cwd, remote, branch, recorded_source)?;
     // Resolve and validate once: a retry must never acquire a newer lease.
     let lease = if force.wants_lease() {
@@ -394,7 +357,7 @@ fn run_push_to_source(
             args.push(OsString::from(remote));
             args.push(OsString::from(branch));
 
-            git_output_with_timeout(cwd, args, timeout)?;
+            git_output(cwd, args)?;
             Ok(())
         },
     );

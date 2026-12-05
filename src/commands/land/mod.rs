@@ -20,7 +20,7 @@ pub(crate) mod git_progress;
 pub(crate) mod lanes;
 mod ownership;
 mod plan;
-mod process;
+pub(crate) mod process;
 mod revert_order;
 mod rollback;
 mod types;
@@ -31,7 +31,7 @@ mod wait;
 
 pub use artifact::apply_land_from_artifact;
 pub use check::check_landing;
-pub(crate) use check::{assess_landing_readiness, print_open_gates, print_readiness_row};
+pub(crate) use check::{assess_all, print_open_gates, print_readiness_row};
 pub(crate) use lanes::{normalize_lane_name, normalize_target_branch};
 pub(crate) use process::DEFAULT_COMMAND_TIMEOUT_SECONDS;
 pub use rollback::rollback_land_run;
@@ -1247,7 +1247,7 @@ fn resolve_land_run_path(active: &ActiveBundle, path: Option<&Path>) -> Result<O
     latest_run_path(active)
 }
 
-fn latest_run_path(active: &ActiveBundle) -> Result<Option<PathBuf>> {
+pub(crate) fn latest_run_path(active: &ActiveBundle) -> Result<Option<PathBuf>> {
     let dir = active.root.join(".knit/land-runs");
     if !dir.exists() {
         return Ok(None);

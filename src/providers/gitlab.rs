@@ -8,7 +8,6 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::json;
 use std::ffi::OsString;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const CLI: &str = "glab";
 /// One native API exchange finishes or fails within this. ureq applies it to
@@ -432,6 +431,7 @@ impl Forge for GitLab {
         &self,
         target: &PrTarget,
         selector: &str,
+        branch: &str,
         title: &str,
         body: &str,
     ) -> Result<String> {
@@ -448,11 +448,6 @@ impl Forge for GitLab {
             .as_deref()
             .filter(|branch| !branch.is_empty())
             .context("GitLab MR has no target branch")?;
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let branch = format!("knit/revert-{}-{timestamp}", mr.iid);
         let payload = serde_json::to_string(&json!({
             "branch": branch,
             "ref": target_branch,
@@ -521,17 +516,14 @@ impl Forge for GitLab {
                 .context("failed to parse GitLab MR pipelines JSON")?;
             if let Some(pipeline) = pipelines.into_iter().next() {
                 if let Some(id) = pipeline.id {
-                    let output = api_output(
+                    let jobs = read_pages(
                         target,
-                        "GET",
                         &format!(
-                            "projects/{}/pipelines/{id}/jobs?per_page=100",
+                            "projects/{}/pipelines/{id}/jobs",
                             encode_path_component(&repo)
                         ),
-                        None,
+                        "GitLab pipeline jobs",
                     )?;
-                    let jobs: Vec<GitLabJob> = serde_json::from_str(&output)
-                        .context("failed to parse GitLab pipeline jobs JSON")?;
                     if jobs.is_empty() {
                         // Trigger-only (parent/child) pipelines list no regular
                         // jobs; report the pipeline itself so an existing
@@ -646,19 +638,35 @@ fn edit_merge_request(
 }
 
 pub(crate) fn commit_check_runs(target: &PrTarget, repo: &str, sha: &str) -> Result<Vec<CheckRun>> {
-    let output = api_output(
+    let statuses = read_pages(
         target,
-        "GET",
         &format!(
-            "projects/{}/repository/commits/{}/statuses?per_page=100",
+            "projects/{}/repository/commits/{}/statuses",
             encode_path_component(repo),
             encode_path_component(sha)
         ),
-        None,
+        "GitLab commit statuses",
     )?;
-    let statuses: Vec<GitLabJob> =
-        serde_json::from_str(&output).context("failed to parse GitLab commit statuses JSON")?;
     Ok(statuses.into_iter().map(Into::into).collect())
+}
+
+const PAGE_SIZE: usize = 100;
+
+/// Every page of a GitLab job or status list; GitLab always honours a page
+/// size of 100, so a shorter page is the last one.
+fn read_pages(target: &PrTarget, endpoint: &str, label: &str) -> Result<Vec<GitLabJob>> {
+    super::read_check_pages(|page| {
+        let output = api_output(
+            target,
+            "GET",
+            &format!("{endpoint}?per_page={PAGE_SIZE}&page={page}"),
+            None,
+        )?;
+        let items: Vec<GitLabJob> = serde_json::from_str(&output)
+            .with_context(|| format!("failed to parse {label} JSON"))?;
+        let more = items.len() == PAGE_SIZE;
+        Ok((items, more))
+    })
 }
 
 impl From<GitLabJob> for CheckRun {
@@ -778,8 +786,12 @@ fn native_api_output(
                 .unwrap_or(detail);
             if status == 401 || status == 403 {
                 bail!(
-                    "GitLab API request failed during {operation}: HTTP {status}: {}\nHint: set KNIT_GITLAB_TOKEN or GITLAB_TOKEN to a token with API access.",
-                    detail.trim()
+                    "GitLab API request failed during {operation}: HTTP {status}: {}\n{}",
+                    detail.trim(),
+                    super::rejected_token_hint(
+                        credential.as_ref(),
+                        "KNIT_GITLAB_TOKEN or GITLAB_TOKEN"
+                    )
                 );
             }
             bail!(
