@@ -262,27 +262,14 @@ pub(super) fn sync_publications_for_indexes(
         .collect();
 
     let active_read = &*active;
-    let fetched: Vec<(String, Result<SyncFetchResult>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = jobs
-            .iter()
-            .map(|(repo_index, repo)| {
-                let repo_index = *repo_index;
-                let repo = repo.clone();
-                let repo_id = repo.id.clone();
-                scope.spawn(move || {
-                    (
-                        repo_id,
-                        fetch_pr_summary_for_sync(active_read, repo_index, &repo),
-                    )
-                })
-            })
-            .collect();
-
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("publish sync fetch thread panicked"))
-            .collect()
-    });
+    let fetched = crate::parallel::fan_out(
+        &jobs,
+        crate::parallel::forge_jobs()?,
+        |(_, repo)| repo.id.clone(),
+        |(repo_index, repo)| fetch_pr_summary_for_sync(active_read, *repo_index, repo),
+        |_, _| {},
+    );
+    let fetched = jobs.iter().map(|(_, repo)| repo.id.clone()).zip(fetched);
 
     let mut failures = Vec::new();
     let mut synced_repo_indexes = Vec::new();
@@ -325,22 +312,21 @@ pub(super) fn sync_publications_for_indexes(
     }
 
     let active_read = &*active;
-    let body_results: Vec<(String, Result<SyncedText>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = synced_repo_indexes
-            .iter()
-            .map(|&repo_index| {
-                let repo = active_read.bundle.repos[repo_index].clone();
-                let repo_id = repo.id.clone();
-                let text = texts.get(&repo_id);
-                scope.spawn(move || (repo_id, sync_pr_body_remote(active_read, &repo, text)))
-            })
-            .collect();
-
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("publish sync body thread panicked"))
-            .collect()
-    });
+    let body_results = crate::parallel::fan_out(
+        &synced_repo_indexes,
+        crate::parallel::forge_jobs()?,
+        |&repo_index| active_read.bundle.repos[repo_index].id.clone(),
+        |&repo_index| {
+            let repo = &active_read.bundle.repos[repo_index];
+            sync_pr_body_remote(active_read, repo, texts.get(&repo.id))
+        },
+        |_, _| {},
+    );
+    let body_results: Vec<(String, Result<SyncedText>)> = synced_repo_indexes
+        .iter()
+        .map(|&repo_index| active_read.bundle.repos[repo_index].id.clone())
+        .zip(body_results)
+        .collect();
 
     let mut recorded = false;
     for (repo_id, result) in body_results {
@@ -404,32 +390,16 @@ pub(super) fn sync_publications_for_indexes_from_artifact(
         .collect();
     let bundle_snapshot = bundle.clone();
 
-    let fetched: Vec<(String, Result<SyncFetchResult>)> = std::thread::scope(|scope| {
-        let bundle = &bundle_snapshot;
-        let handles: Vec<_> = jobs
-            .iter()
-            .map(|(repo_index, repo)| {
-                let repo_index = *repo_index;
-                let repo = repo.clone();
-                let repo_id = repo.id.clone();
-                scope.spawn(move || {
-                    (
-                        repo_id,
-                        fetch_pr_summary_for_sync_from_artifact(cwd, bundle, repo_index, &repo),
-                    )
-                })
-            })
-            .collect();
-
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .expect("artifact publish sync fetch thread panicked")
-            })
-            .collect()
-    });
+    let fetched = crate::parallel::fan_out(
+        &jobs,
+        crate::parallel::forge_jobs()?,
+        |(_, repo)| repo.id.clone(),
+        |(repo_index, repo)| {
+            fetch_pr_summary_for_sync_from_artifact(cwd, &bundle_snapshot, *repo_index, repo)
+        },
+        |_, _| {},
+    );
+    let fetched = jobs.iter().map(|(_, repo)| repo.id.clone()).zip(fetched);
 
     let mut failures = Vec::new();
     let mut synced_repo_indexes = Vec::new();
@@ -467,31 +437,26 @@ pub(super) fn sync_publications_for_indexes_from_artifact(
         }
     }
 
-    let body_results: Vec<(String, Result<SyncBodyResult>)> = std::thread::scope(|scope| {
-        let bundle_read = &*bundle;
-        let handles: Vec<_> = synced_repo_indexes
-            .iter()
-            .map(|&repo_index| {
-                let repo = bundle_read.repos[repo_index].clone();
-                let repo_id = repo.id.clone();
-                scope.spawn(move || {
-                    (
-                        repo_id,
-                        sync_pr_body_remote_from_artifact(cwd, bundle_read, repo_index, &repo),
-                    )
-                })
-            })
-            .collect();
-
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .expect("artifact publish sync body thread panicked")
-            })
-            .collect()
-    });
+    let bundle_read = &*bundle;
+    let body_results = crate::parallel::fan_out(
+        &synced_repo_indexes,
+        crate::parallel::forge_jobs()?,
+        |&repo_index| bundle_read.repos[repo_index].id.clone(),
+        |&repo_index| {
+            sync_pr_body_remote_from_artifact(
+                cwd,
+                bundle_read,
+                repo_index,
+                &bundle_read.repos[repo_index],
+            )
+        },
+        |_, _| {},
+    );
+    let body_results: Vec<(String, Result<SyncBodyResult>)> = synced_repo_indexes
+        .iter()
+        .map(|&repo_index| bundle_read.repos[repo_index].id.clone())
+        .zip(body_results)
+        .collect();
 
     for (repo_id, result) in body_results {
         match result {

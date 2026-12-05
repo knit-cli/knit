@@ -1855,22 +1855,16 @@ fn status_project_with(
         });
     }
     // Use the project root and explicit remote, including when checkout does not yet exist.
-    let probed: std::sync::Mutex<Vec<(usize, bool)>> = std::sync::Mutex::new(Vec::new());
-    std::thread::scope(|scope| {
-        crate::parallel::spawn_bounded(
-            scope,
-            &probes,
-            crate::parallel::git_jobs().unwrap_or(crate::parallel::DEFAULT_GIT_JOBS),
-            |(index, remote)| {
-                let ok = probe(root, remote).is_ok();
-                if let Ok(mut probed) = probed.lock() {
-                    probed.push((*index, ok));
-                }
-            },
-        );
-    });
-    for (index, ok) in probed.into_inner().unwrap_or_default() {
-        rows[index].state = if ok {
+    let probed = crate::parallel::fan_out(
+        &probes,
+        crate::parallel::git_jobs().unwrap_or(crate::parallel::DEFAULT_GIT_JOBS),
+        |(index, _)| rows[*index].repo.clone(),
+        |(_, remote)| Ok(probe(root, remote).is_ok()),
+        |_, _| {},
+    );
+    for ((index, _), ok) in probes.iter().zip(probed) {
+        let ok = ok.unwrap_or(false);
+        rows[*index].state = if ok {
             "Git read access confirmed; API/write permissions unchecked".to_string()
         } else {
             failed = true;
