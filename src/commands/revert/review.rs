@@ -6,6 +6,7 @@ use crate::{
     providers::{self, Forge, PrTarget, PullRequest},
 };
 use anyhow::{bail, Context, Result};
+use std::path::Path;
 
 /// Return the new review and its own identity; the original contribution's
 /// branch/SHA must never be reused to verify a compensation review. A re-run
@@ -114,11 +115,20 @@ pub(crate) fn create_review(
     } else if parents.len() != 2 || parents[1] != identity.sha {
         bail!("merged commit parents do not identify the reviewed contribution");
     }
-    let branch = format!(
-        "knit/revert-{}-{}",
-        original.number,
-        crate::ids::revert_group_id()
-    );
+    let branch = format!("knit/revert-{}-{key}", original.number);
+    // An earlier run may have pushed this branch, and opened its review,
+    // before its reply was lost; the branch name is this revert's own.
+    if let Some(sha) = remote_branch_sha(cwd, source, &branch)? {
+        let (new_target, head) = compensation_target(cwd, repo, forge, identity, &branch, &sha)?;
+        if let Some(existing) = forge
+            .find_existing(&new_target, &head, &identity.base)?
+            .filter(|review| !is_closed(review))
+        {
+            return Ok((existing.url, new_target));
+        }
+        let url = open_compensation(forge, &new_target, identity, &head, title, body)?;
+        return Ok((url, new_target));
+    }
     let worktree = std::env::temp_dir().join(format!("knit-{}", crate::ids::revert_group_id()));
     git_output(
         cwd,
@@ -142,11 +152,7 @@ pub(crate) fn create_review(
             .context("compensation conflicts with the target base; no branch was pushed")?;
         git_output(&worktree, ["commit", "-m", title])?;
         let sha = rev_parse(&worktree, "HEAD")?;
-        let mut compensation = repo.clone();
-        compensation.feature_branch = Some(branch.clone());
-        compensation.head_sha = Some(sha.clone());
-        compensation.base_branch = identity.base.clone();
-        let new_target = contribution::target(cwd, &compensation, forge, &identity.base, true)?;
+        let (new_target, head) = compensation_target(cwd, repo, forge, identity, &branch, &sha)?;
         // Require absence atomically: never overwrite a same-named remote ref.
         git_output(
             cwd,
@@ -157,9 +163,7 @@ pub(crate) fn create_review(
                 &format!("{sha}:refs/heads/{branch}"),
             ],
         )?;
-        let head = contribution::head(&compensation, &branch)?;
-        let url = forge.create(&new_target, &identity.base, &head, title, body, false)?;
-        forge.view(&new_target, &url)?;
+        let url = open_compensation(forge, &new_target, identity, &head, title, body)?;
         Ok((url, new_target))
     })();
     // This checkout was created solely for this attempt; the user's feature
@@ -175,6 +179,60 @@ pub(crate) fn create_review(
             "compensation review was created but its temporary checkout could not be removed",
         )),
     }
+}
+
+/// The tip of `branch` on `remote`, if the branch exists there.
+fn remote_branch_sha(cwd: &Path, remote: &str, branch: &str) -> Result<Option<String>> {
+    let listing = git_output(
+        cwd,
+        [
+            "ls-remote",
+            "--heads",
+            remote,
+            &format!("refs/heads/{branch}"),
+        ],
+    )?;
+    Ok(listing
+        .split_whitespace()
+        .next()
+        .filter(|sha| !sha.is_empty())
+        .map(str::to_owned))
+}
+
+/// The review target and head for the compensation branch at `sha`, so the
+/// review found or opened is verified against exactly that commit.
+fn compensation_target(
+    cwd: &Path,
+    repo: &RepoEntry,
+    forge: &dyn Forge,
+    identity: &contribution::Identity,
+    branch: &str,
+    sha: &str,
+) -> Result<(PrTarget, String)> {
+    let mut compensation = repo.clone();
+    compensation.feature_branch = Some(branch.to_owned());
+    compensation.head_sha = Some(sha.to_owned());
+    compensation.base_branch = identity.base.clone();
+    let target = contribution::target(cwd, &compensation, forge, &identity.base, true)?;
+    Ok((target, contribution::head(&compensation, branch)?))
+}
+
+fn open_compensation(
+    forge: &dyn Forge,
+    target: &PrTarget,
+    identity: &contribution::Identity,
+    head: &str,
+    title: &str,
+    body: &str,
+) -> Result<String> {
+    let url = match forge.create(target, &identity.base, head, title, body, false) {
+        Ok(url) => url,
+        Err(error) => {
+            providers::adopt_after_failed_create(forge, target, head, &identity.base, error)?.url
+        }
+    };
+    forge.view(target, &url)?;
+    Ok(url)
 }
 
 /// The branch a host that reverts reviews itself names its revert after.

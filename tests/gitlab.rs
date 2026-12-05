@@ -55,6 +55,7 @@ fn handle(stream: &mut TcpStream, state: &std::path::Path) -> std::io::Result<()
     let body = String::from_utf8_lossy(&body);
     let path = target.trim_start_matches('/');
     let mr = r#"{"iid":12,"web_url":"https://gitlab.com/acme/backend/-/merge_requests/12","state":"opened","title":"feature","target_branch":"main","source_branch":"knit/forge","description":"body","sha":"deadbeef","detailed_merge_status":"mergeable","merge_commit_sha":"merge-sha"}"#;
+    let mut status = "200 OK";
     let response = if method == "GET" && path.ends_with("/merge_requests/12") {
         mr.to_string()
     } else if method == "GET" && path.ends_with("/merge_requests/12/approvals") {
@@ -67,8 +68,17 @@ fn handle(stream: &mut TcpStream, state: &std::path::Path) -> std::io::Result<()
         fs::write(state.join("merge.json"), body.as_bytes()).unwrap();
         "{}".to_string()
     } else if method == "POST" && path.ends_with("/repository/branches") {
-        fs::write(state.join("branch.json"), body.as_bytes()).unwrap();
-        "{}".to_string()
+        if state.join("branch-exists").exists() {
+            status = "400 Bad Request";
+            r#"{"message":"Branch already exists"}"#.to_string()
+        } else {
+            fs::write(state.join("branch.json"), body.as_bytes()).unwrap();
+            "{}".to_string()
+        }
+    } else if method == "GET" && path.ends_with("/repository/branches/knit%2Frevert-12-run") {
+        let message = fs::read_to_string(state.join("branch-exists")).unwrap();
+        serde_json::json!({"name": "knit/revert-12-run", "commit": {"message": message}})
+            .to_string()
     } else if method == "POST" && path.ends_with("/repository/commits/merge-sha/revert") {
         fs::write(state.join("revert.json"), body.as_bytes()).unwrap();
         "{}".to_string()
@@ -79,10 +89,51 @@ fn handle(stream: &mut TcpStream, state: &std::path::Path) -> std::io::Result<()
     };
     write!(
         stream,
-        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}",
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}",
         response.len()
     )?;
     stream.flush()
+}
+
+#[test]
+fn gitlab_revert_continues_from_the_branch_an_earlier_run_created() {
+    if provider_fixture::reexec_in_isolated_knit_home() {
+        return;
+    }
+
+    let root = unique_temp_dir();
+    let state = root.join("gitlab-state");
+    let base = spawn_gitlab_api(&state);
+    std::env::set_var("KNIT_GITLAB_API_BASE", &base);
+    std::env::set_var("KNIT_GITLAB_TOKEN", "test-token");
+    let forge = GitLab;
+    let target = PrTarget::explicit(&root, "acme/backend");
+
+    // Stopped after the branch was created: the revert is applied, then the MR opened.
+    fs::write(state.join("branch-exists"), "Initial commit").unwrap();
+    let url = forge
+        .revert_pull_request(&target, "12", "knit/revert-12-run", "Revert feature", "why")
+        .unwrap();
+    assert_eq!(url, "https://gitlab.com/acme/backend/-/merge_requests/99");
+    assert!(state.join("revert.json").exists());
+
+    // Stopped after the revert commit: only the MR is opened.
+    fs::remove_file(state.join("revert.json")).unwrap();
+    fs::write(
+        state.join("branch-exists"),
+        "Revert \"feature\"\n\nThis reverts commit merge-sha",
+    )
+    .unwrap();
+    let url = forge
+        .revert_pull_request(&target, "12", "knit/revert-12-run", "Revert feature", "why")
+        .unwrap();
+    assert_eq!(url, "https://gitlab.com/acme/backend/-/merge_requests/99");
+    assert!(!state.join("revert.json").exists());
+    assert!(!state.join("branch.json").exists());
+
+    std::env::remove_var("KNIT_GITLAB_API_BASE");
+    std::env::remove_var("KNIT_GITLAB_TOKEN");
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
