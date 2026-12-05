@@ -306,6 +306,8 @@ struct Journal {
     workspace: PathBuf,
     pins: Mutex<()>,
     no_cache: bool,
+    /// The merge and gate receipts the bundle file was last written from.
+    sources: Mutex<Value>,
 }
 impl Journal {
     fn edit(&self, f: impl FnOnce(&mut Value)) -> Result<()> {
@@ -313,7 +315,13 @@ impl Journal {
         f(&mut r);
         r["updatedAt"] = json!(now_iso());
         durable(&self.path, &r)?;
-        self.persist_sources(&r)
+        let receipts = source_receipts(&r);
+        let mut written = self.sources.lock().unwrap();
+        if *written != receipts {
+            self.persist_sources(&r)?;
+            *written = receipts;
+        }
+        Ok(())
     }
     fn persist_sources(&self, run: &Value) -> Result<()> {
         let mut bundle = self.bundle.lock().unwrap();
@@ -414,6 +422,30 @@ impl Journal {
             f(s)
         })
     }
+}
+
+/// The parts of a run that `Journal::persist_sources` writes into the bundle.
+fn source_receipts(run: &Value) -> Value {
+    run["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| {
+            matches!(
+                s["type"].as_str(),
+                Some("await_update" | "merge_pr" | "merge_branch")
+            )
+        })
+        .map(|s| {
+            json!([
+                s["id"],
+                s["status"],
+                s["attribution"],
+                s["output"],
+                s["reviewBefore"]["targetBranch"]
+            ])
+        })
+        .collect()
 }
 
 fn absolute(p: &Path) -> Result<PathBuf> {
@@ -1151,12 +1183,15 @@ fn run_command_inner(
     // Identify arbitrary recipes without echoing inline scripts, secret argv,
     // or the environment. The full authored command remains in the plan.
     eprintln!("[{id}/{phase}] $ {}", cmd.get_program().to_string_lossy());
+    let logs = ["stdout", "stderr"].map(|stream| dir.join(format!("{attempt}.{stream}.log")));
+    let mut logged = false;
     let result = if phase == "forward" && step["interactive"] == true {
         super::super::process::run_attached(&mut cmd, timeout)
     } else if phase == "capture" {
         super::super::process::run_captured(&mut cmd, timeout)
     } else {
-        super::super::process::run_streamed(&mut cmd, timeout)
+        logged = true;
+        super::super::process::run_streamed_logged(&mut cmd, timeout, [&logs[0], &logs[1]])
     };
     let receipt = match result {
         Ok(o) => {
@@ -1168,10 +1203,30 @@ fn run_command_inner(
     };
     let mut receipt = receipt;
     receipt["stepId"] = json!(id);
+    // The forward output is kept once, on the step; the run file holds only
+    // a tail of any output, and the log files hold all of it.
+    let mut recorded = receipt.clone();
+    for stream in ["stdout", "stderr"] {
+        if phase == "forward" {
+            recorded.as_object_mut().map(|r| r.remove(stream));
+        } else if let Some(text) = receipt[stream].as_str() {
+            recorded[stream] = json!(super::super::process::tail(
+                text,
+                super::super::process::RECORDED_OUTPUT_BYTES
+            ));
+        }
+    }
+    if logged && receipt.get("exitCode").is_some() {
+        let outputs = dir.file_name().unwrap_or_default().to_string_lossy();
+        recorded["logs"] = json!({
+            "stdout": format!("{outputs}/{attempt}.stdout.log"),
+            "stderr": format!("{outputs}/{attempt}.stderr.log"),
+        });
+    }
     journal.edit_step(id, |s| {
         let a = s["attempts"].as_array_mut().unwrap();
         let prev = a.iter_mut().find(|a| a["id"] == attempt).unwrap();
-        *prev = receipt.clone();
+        *prev = recorded;
     })?;
     Ok(receipt)
 }
@@ -1185,7 +1240,7 @@ fn require_success(receipt: &Value) -> Result<()> {
             receipt["timedOut"],
             receipt["cancelled"],
             receipt["error"].as_str().unwrap_or(""),
-            receipt["stderr"].as_str().unwrap_or("")
+            super::super::process::tail(receipt["stderr"].as_str().unwrap_or(""), 4096)
         );
     }
     Ok(())
@@ -3080,8 +3135,14 @@ fn forward_step_inner(
         );
         journal.edit_step(id, |s| {
             if let Ok(receipt) = &receipt {
-                s["stdout"] = receipt["stdout"].clone();
-                s["stderr"] = receipt["stderr"].clone();
+                for stream in ["stdout", "stderr"] {
+                    s[stream] = receipt[stream].as_str().map_or(Value::Null, |text| {
+                        json!(super::super::process::tail(
+                            text,
+                            super::super::process::RECORDED_OUTPUT_BYTES
+                        ))
+                    });
+                }
                 s["exitCode"] = receipt["exitCode"].clone();
             }
             s["quiesced"] = json!(true);
@@ -4376,6 +4437,7 @@ fn execute_run(
         workspace: workspace.clone(),
         pins: Mutex::new(()),
         no_cache,
+        sources: Mutex::new(Value::Null),
     };
     journal.edit(|r| {
         r["finalization"]["synchronization"] = json!("pending");
@@ -4911,6 +4973,7 @@ mod landing_record_tests {
             workspace: root.clone(),
             pins: Mutex::new(()),
             no_cache: false,
+            sources: Mutex::new(Value::Null),
         };
         (plan, bundle, journal, root)
     }

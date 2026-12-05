@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{self, Read, Write};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -16,6 +17,8 @@ use std::time::{Duration, Instant};
 
 pub(crate) const DEFAULT_COMMAND_TIMEOUT_SECONDS: u64 = 30 * 60;
 const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
+/// How much of a command's output a run file keeps; the rest is in its log.
+pub(super) const RECORDED_OUTPUT_BYTES: usize = 64 * 1024;
 const WAIT_INTERVAL: Duration = Duration::from_millis(50);
 const TERMINATION_GRACE: Duration = Duration::from_secs(2);
 const TRUNCATION_NOTICE: &[u8] = b"[... earlier output truncated by Knit ...]\n";
@@ -59,7 +62,40 @@ pub(super) fn run_streamed(
     command: &mut Command,
     timeout_seconds: Option<u64>,
 ) -> Result<StreamedCommandOutput> {
-    run_with_output(command, timeout_seconds, false, false, &[], true)
+    run_with_output(command, timeout_seconds, false, false, &[], true, None)
+}
+
+/// [`run_streamed`] that also writes the complete stdout and stderr to `logs`.
+pub(super) fn run_streamed_logged(
+    command: &mut Command,
+    timeout_seconds: Option<u64>,
+    logs: [&Path; 2],
+) -> Result<StreamedCommandOutput> {
+    run_with_output(
+        command,
+        timeout_seconds,
+        false,
+        false,
+        &[],
+        true,
+        Some(logs),
+    )
+}
+
+/// The last `limit` bytes of `text`, marked as truncated when shortened.
+pub(super) fn tail(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let mut start = text.len() - limit;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(TRUNCATION_NOTICE),
+        &text[start..]
+    )
 }
 
 pub(super) fn run_streamed_redacted(
@@ -68,21 +104,29 @@ pub(super) fn run_streamed_redacted(
     secrets: &[String],
     cleanup: bool,
 ) -> Result<StreamedCommandOutput> {
-    run_with_output(command, timeout_seconds, false, false, secrets, !cleanup)
+    run_with_output(
+        command,
+        timeout_seconds,
+        false,
+        false,
+        secrets,
+        !cleanup,
+        None,
+    )
 }
 
 pub(super) fn run_captured(
     command: &mut Command,
     timeout_seconds: Option<u64>,
 ) -> Result<StreamedCommandOutput> {
-    run_with_output(command, timeout_seconds, true, false, &[], true)
+    run_with_output(command, timeout_seconds, true, false, &[], true, None)
 }
 
 pub(super) fn run_attached(
     command: &mut Command,
     timeout_seconds: Option<u64>,
 ) -> Result<StreamedCommandOutput> {
-    run_with_output(command, timeout_seconds, false, true, &[], true)
+    run_with_output(command, timeout_seconds, false, true, &[], true, None)
 }
 
 fn run_with_output(
@@ -92,8 +136,13 @@ fn run_with_output(
     attached: bool,
     secrets: &[String],
     respect_cancellation: bool,
+    logs: Option<[&Path; 2]>,
 ) -> Result<StreamedCommandOutput> {
     ensure_cancellation_handler()?;
+    let [stdout_log, stderr_log] = match logs {
+        Some([stdout, stderr]) => [Some(private_file(stdout)?), Some(private_file(stderr)?)],
+        None => [None, None],
+    };
     if respect_cancellation && cancellation_requested() {
         anyhow::bail!("landing cancelled before spawning command");
     }
@@ -149,11 +198,11 @@ fn run_with_output(
     let stdout_reader = stdout.map(|stdout| {
         thread::spawn(move || {
             if quiet {
-                tee_redacted(stdout, io::sink(), &stdout_secrets)
+                tee_redacted(stdout, io::sink(), stdout_log, &stdout_secrets)
             } else if stdout_to_stderr {
-                tee_redacted(stdout, io::stderr(), &stdout_secrets)
+                tee_redacted(stdout, io::stderr(), stdout_log, &stdout_secrets)
             } else {
-                tee_redacted(stdout, io::stdout(), &stdout_secrets)
+                tee_redacted(stdout, io::stdout(), stdout_log, &stdout_secrets)
             }
         })
     });
@@ -161,7 +210,7 @@ fn run_with_output(
         thread::spawn(move || {
             // Capture adapters return private JSON on stdout; their diagnostic
             // stderr is still live so a long capture operation is observable.
-            tee_redacted(stderr, io::stderr(), &stderr_secrets)
+            tee_redacted(stderr, io::stderr(), stderr_log, &stderr_secrets)
         })
     });
 
@@ -314,7 +363,24 @@ fn join_reader(
         .with_context(|| format!("failed to read command {stream_name}"))
 }
 
-fn tee_and_capture<R: Read, W: Write>(mut reader: R, mut live: W) -> io::Result<String> {
+fn private_file(path: &Path) -> Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(path)
+        .with_context(|| format!("failed to create command log {}", path.display()))
+}
+
+fn tee_and_capture<R: Read, W: Write>(
+    mut reader: R,
+    mut live: W,
+    mut log: Option<std::fs::File>,
+) -> io::Result<String> {
     let mut capture = BoundedCapture::new(MAX_CAPTURE_BYTES);
     let mut buffer = [0_u8; 8192];
     let mut live_open = true;
@@ -325,6 +391,13 @@ fn tee_and_capture<R: Read, W: Write>(mut reader: R, mut live: W) -> io::Result<
         }
         let chunk = &buffer[..read];
         capture.push(chunk);
+        // A full disk loses the rest of the log, never the command's output.
+        if log
+            .as_mut()
+            .is_some_and(|file| file.write_all(chunk).is_err())
+        {
+            log = None;
+        }
         if live_open && live.write_all(chunk).and_then(|_| live.flush()).is_err() {
             // A closed UI/terminal stream must not stop us draining the child
             // pipe; doing so could deadlock a verbose deployment.
@@ -336,9 +409,14 @@ fn tee_and_capture<R: Read, W: Write>(mut reader: R, mut live: W) -> io::Result<
 
 // Hold only suffixes that could be the start of a secret. This handles tokens
 // split across pipe reads without delaying ordinary output until a newline.
-fn tee_redacted<R: Read, W: Write>(reader: R, live: W, secrets: &[String]) -> io::Result<String> {
+fn tee_redacted<R: Read, W: Write>(
+    reader: R,
+    live: W,
+    log: Option<std::fs::File>,
+    secrets: &[String],
+) -> io::Result<String> {
     if secrets.is_empty() {
-        return tee_and_capture(reader, live);
+        return tee_and_capture(reader, live, log);
     }
     let reader = RedactedReader {
         reader,
@@ -347,7 +425,7 @@ fn tee_redacted<R: Read, W: Write>(reader: R, live: W, secrets: &[String]) -> io
         ready: VecDeque::new(),
         eof: false,
     };
-    tee_and_capture(reader, live)
+    tee_and_capture(reader, live, log)
 }
 
 struct RedactedReader<'a, R> {
@@ -584,7 +662,8 @@ mod tests {
         }
         let mut live = Vec::new();
         let input = Chunks([b"before tok".to_vec(), b"en-value after\n".to_vec()].into());
-        let captured = super::tee_redacted(input, &mut live, &["token-value".into()]).unwrap();
+        let captured =
+            super::tee_redacted(input, &mut live, None, &["token-value".into()]).unwrap();
         assert_eq!(captured, "before [REDACTED] after\n");
         assert_eq!(live, captured.as_bytes());
     }
@@ -660,7 +739,7 @@ mod tests {
             }
         }
 
-        let output = tee_and_capture(&b"complete output"[..], ClosedWriter).unwrap();
+        let output = tee_and_capture(&b"complete output"[..], ClosedWriter, None).unwrap();
         assert_eq!(output, "complete output");
     }
 }

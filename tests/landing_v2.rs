@@ -2373,6 +2373,46 @@ fn land_apply_wait_stops_after_three_failed_readings_in_a_row() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+#[cfg(unix)]
+fn a_verbose_step_keeps_the_run_file_small_and_logs_all_its_output() {
+    let f = Fixture::new();
+    let mut project = read(&f.project);
+    project["landing"]["merge"] = json!({"enabled": false});
+    project["landing"]["steps"][0]["command"] = json!([
+        python_executable(),
+        "-c",
+        "import sys\nsys.stdout.write('x' * 2000000 + 'END')"
+    ]);
+    write(&f.project, &project);
+    let generated = f.cmd(&["land", "plan"]);
+    assert!(generated.status.success());
+    let applied = f.cmd(&["land", "apply", "--keep-worktrees", "--no-remote"]);
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    let run = single_run(&f);
+    let size = fs::metadata(&run).unwrap().len();
+    assert!(size < 100_000, "run file is {size} bytes");
+    let step = &read(&run)["steps"][0];
+    assert!(step["stdout"].as_str().unwrap().ends_with("xxxEND"));
+    let attempt = step["attempts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["phase"] == "forward")
+        .unwrap()
+        .clone();
+    assert!(attempt.get("stdout").is_none(), "{attempt}");
+    let log = run
+        .parent()
+        .unwrap()
+        .join(attempt["logs"]["stdout"].as_str().unwrap());
+    assert_eq!(fs::metadata(&log).unwrap().len(), 2_000_003);
+}
+
 /// A deployment that kills Knit while it runs: the run is left exactly as
 /// the crashed process wrote it, with the step uncertain and unquiesced.
 #[cfg(unix)]
