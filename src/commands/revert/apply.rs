@@ -362,24 +362,22 @@ fn open_provider_reverts(
         .enumerate()
         .map(|(position, item)| (position, item, opened.get(&item.0).cloned()))
         .collect();
-    let (tx, rx) = std::sync::mpsc::channel();
     let mut record_failure = None;
-    let mut outcomes: Vec<(usize, Result<OpenedRevert>)> = std::thread::scope(|scope| {
-        let shared: &ActiveBundle = active;
-        crate::parallel::spawn_bounded(scope, &jobs, limit, move |(position, item, recorded)| {
-            let (repo_id, selector) = item;
-            let result = open_revert_review(shared, batch, repo_id, selector, recorded.as_deref());
-            // The receiver outlives every worker; a send cannot fail.
-            let _ = tx.send((*position, result));
-        });
-        let mut outcomes = Vec::new();
-        for (position, result) in rx.iter() {
+    let shared: &ActiveBundle = active;
+    let results = crate::parallel::fan_out(
+        &jobs,
+        limit,
+        |(_, (repo_id, _), _)| repo_id.clone(),
+        |(_, (repo_id, selector), recorded)| {
+            open_revert_review(shared, batch, repo_id, selector, recorded.as_deref())
+        },
+        |(position, _, _), result| {
             if let Ok(OpenedRevert {
                 summary: Ok(summary),
                 ..
-            }) = &result
+            }) = result
             {
-                let repo_id = &batch.items[position].0;
+                let repo_id = &batch.items[*position].0;
                 if opened.get(repo_id) != Some(&summary.url) {
                     opened.insert(repo_id.clone(), summary.url.clone());
                     if let Err(error) = record(opened) {
@@ -387,11 +385,13 @@ fn open_provider_reverts(
                     }
                 }
             }
-            outcomes.push((position, result));
-        }
-        outcomes
-    });
-    outcomes.sort_by_key(|(position, _)| *position);
+        },
+    );
+    let outcomes: Vec<(usize, Result<OpenedRevert>)> = jobs
+        .iter()
+        .map(|(position, _, _)| *position)
+        .zip(results)
+        .collect();
 
     let mut summaries = Vec::new();
     let mut failures = Vec::new();

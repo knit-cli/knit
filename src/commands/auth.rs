@@ -534,7 +534,7 @@ pub fn run(command: AuthCommand) -> Result<()> {
 pub(crate) struct RefreshReport {
     pub(crate) active: usize,
     pub(crate) cleared: usize,
-    pub(crate) leftovers: Vec<(String, std::path::PathBuf)>,
+    pub(crate) leftovers: Vec<(String, std::path::PathBuf, bool)>,
     pub(crate) failed: Vec<(String, String)>,
 }
 
@@ -572,9 +572,14 @@ pub(crate) fn refresh_plain_git_helper(root: &Path, project: &KnitProject) -> Re
             .failed
             .push(("saved credentials".into(), format!("{error:#}"))),
     }
-    for (name, path) in &report.leftovers {
+    for (name, path, open) in &report.leftovers {
+        let advice = if *open {
+            "Delete it once nothing in it is needed."
+        } else {
+            "Once nothing in it is needed, `knit clean --archived --worktrees --leftovers` removes it."
+        };
         eprintln!(
-            "{} {} ({name}) is a leftover directory, not a Git checkout; Knit skipped it. Delete it once nothing in it is needed.",
+            "{} {} ({name}) is a leftover directory, not a Git checkout; Knit skipped it. {advice}",
             crate::output::warn("Warning:"),
             path.strip_prefix(root).unwrap_or(path).display()
         );
@@ -1855,22 +1860,16 @@ fn status_project_with(
         });
     }
     // Use the project root and explicit remote, including when checkout does not yet exist.
-    let probed: std::sync::Mutex<Vec<(usize, bool)>> = std::sync::Mutex::new(Vec::new());
-    std::thread::scope(|scope| {
-        crate::parallel::spawn_bounded(
-            scope,
-            &probes,
-            crate::parallel::git_jobs().unwrap_or(crate::parallel::DEFAULT_GIT_JOBS),
-            |(index, remote)| {
-                let ok = probe(root, remote).is_ok();
-                if let Ok(mut probed) = probed.lock() {
-                    probed.push((*index, ok));
-                }
-            },
-        );
-    });
-    for (index, ok) in probed.into_inner().unwrap_or_default() {
-        rows[index].state = if ok {
+    let probed = crate::parallel::fan_out(
+        &probes,
+        crate::parallel::git_jobs().unwrap_or(crate::parallel::DEFAULT_GIT_JOBS),
+        |(index, _)| rows[*index].repo.clone(),
+        |(_, remote)| Ok(probe(root, remote).is_ok()),
+        |_, _| {},
+    );
+    for ((index, _), ok) in probes.iter().zip(probed) {
+        let ok = ok.unwrap_or(false);
+        rows[*index].state = if ok {
             "Git read access confirmed; API/write permissions unchecked".to_string()
         } else {
             failed = true;

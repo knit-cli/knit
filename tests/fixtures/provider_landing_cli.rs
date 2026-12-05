@@ -72,13 +72,6 @@ fn run() -> Result<()> {
         {
             println!("{{\"statuses\":[{{\"context\":\"ci\",\"state\":\"success\"}}],\"total_count\":1}}");
         }
-        (
-            "tea",
-            ["pr", "list", "--state", "all", "--fields", "index,state,title,head,base,url", "--output", "json"],
-        ) => {
-            let status = if applied { "merged" } else { "open" };
-            println!("[{{\"Index\":4,\"State\":\"{status}\",\"Title\":\"feature\",\"Head\":\"knit/forge-workspace\",\"Base\":\"main\",\"URL\":\"https://codeberg.org/acme/backend/pulls/4\"}}]");
-        }
         ("tea", ["pr", "merge", "4", "--style", "merge"]) => merge(bin, &state, cli)?,
         _ => return Err(format!("unexpected {cli} arguments: {args:?}").into()),
     }

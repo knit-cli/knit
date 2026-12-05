@@ -1888,3 +1888,82 @@ fn live_status_reads_every_repo_at_once() {
 
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn artifact_publish_writes_the_reviews_it_opened_before_failing() {
+    let root = unique_temp_dir();
+    let (_backend_remote, backend, _) = init_remote_repo(&root, "backend");
+    let (_frontend_remote, frontend, _) = init_remote_repo(&root, "frontend");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["bundle", "artifact partial"]);
+    knit(
+        &workspace,
+        [
+            "bundle",
+            "add",
+            backend.to_str().unwrap(),
+            frontend.to_str().unwrap(),
+        ],
+    );
+    for repo in ["backend", "frontend"] {
+        append_line(
+            &workspace.join(format!(".knit/worktrees/artifact-partial/{repo}/app.txt")),
+            "artifact change",
+        );
+    }
+    knit(&workspace, ["commit", "--all", "-m", "Artifact change"]);
+    let artifact = workspace.join(".knit/bundles/artifact-partial.bundle.json");
+    let mut payload: Value = serde_json::from_str(&fs::read_to_string(&artifact).unwrap()).unwrap();
+    for repo in payload["repos"].as_array_mut().unwrap() {
+        let id = repo["id"].as_str().unwrap().to_string();
+        repo["remote"] = json!(format!("https://github.com/acme/{id}.git"));
+    }
+    fs::write(&artifact, serde_json::to_string_pretty(&payload).unwrap()).unwrap();
+    let fake_gh_dir = root.join("fake-gh");
+    let fake_bin = root.join("fake-bin");
+    write_fake_gh(&fake_bin, &fake_gh_dir);
+    fake_gh_fail_create(
+        &fake_gh_dir,
+        "frontend",
+        "gh: Bad credentials (HTTP 401)",
+        false,
+    );
+
+    let out = root.join("artifact-partial.out.bundle.json");
+    let create = knit_fails_with_fake_gh_env(
+        &root,
+        vec![
+            "publish".to_string(),
+            "create".to_string(),
+            "--github".to_string(),
+            "--from-artifact".to_string(),
+            artifact.to_string_lossy().to_string(),
+            "--out".to_string(),
+            out.to_string_lossy().to_string(),
+            "--no-push".to_string(),
+            "--no-sync".to_string(),
+        ],
+        &fake_bin,
+        &fake_gh_dir,
+        &[("KNIT_RETRY_BASE_MS", "0")],
+    );
+    assert!(create.contains("PR create failed"), "{create}");
+    assert!(
+        create.contains(&format!(
+            "re-run the same command with `--from-artifact {}`",
+            out.display()
+        )),
+        "{create}"
+    );
+
+    let published: Value = serde_json::from_str(
+        &fs::read_to_string(&out).unwrap_or_else(|_| panic!("no --out written:\n{create}")),
+    )
+    .unwrap();
+    let publications = published["publications"].as_array().unwrap();
+    assert_eq!(publications.len(), 1, "{published:#}");
+    assert_eq!(publications[0]["repoId"], "backend");
+
+    fs::remove_dir_all(root).unwrap();
+}

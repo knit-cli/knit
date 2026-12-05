@@ -102,11 +102,17 @@ impl ReviewBase {
     /// so `origin` cannot be the review's base. `None` when it is inside or
     /// cannot be told apart.
     pub fn review_outside_origin(&self, cwd: &Path) -> Option<String> {
+        self.review_outside(|| origin_url(cwd))
+    }
+
+    /// [`Self::review_outside_origin`] with `origin`'s URL supplied by the caller,
+    /// asked for only when it is needed.
+    pub fn review_outside(&self, origin: impl FnOnce() -> Option<String>) -> Option<String> {
         if !self.is_origin() {
             return None;
         }
         let review = url::Url::parse(self.review_url.as_deref()?).ok()?;
-        let origin = contribution::git_remote_url(cwd, "origin", false).ok()?;
+        let origin = origin()?;
         let (host, path) = crate::auth::remote_target(&origin).ok()?;
         if !review.host_str()?.eq_ignore_ascii_case(&host) {
             return None;
@@ -139,16 +145,20 @@ impl ReviewBase {
         )
     }
 
-    /// Whether this base is `origin/<branch>` as seen from `cwd`.
-    pub fn is_origin_branch(&self, cwd: &Path, branch: &str) -> bool {
+    /// Whether this base is `origin/<branch>`, given `origin`'s URL when it is needed.
+    pub fn is_origin_branch(&self, origin: impl FnOnce() -> Option<String>, branch: &str) -> bool {
         if self.branch != branch {
             return false;
         }
         if self.is_origin() {
             return true;
         }
-        contribution::git_remote_url(cwd, "origin", false)
-            .ok()
+        origin()
             .is_some_and(|url| contribution::same_repository(&url, &self.remote).unwrap_or(false))
     }
+}
+
+/// The URL of the checkout's `origin` remote, if it has one.
+pub fn origin_url(cwd: &Path) -> Option<String> {
+    contribution::git_remote_url(cwd, "origin", false).ok()
 }

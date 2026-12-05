@@ -164,12 +164,14 @@ fn fetch_repo(repo: &FetchTarget) -> Result<FetchOutcome> {
         });
     }
     let remote = "origin";
-    git_output_optional(&cwd, ["remote", "get-url", remote])?
-        .with_context(|| format!("no `{remote}` remote configured in {}", cwd.display()))?;
-
     let remote_ref = format!("{remote}/{}", repo.base_branch);
     let before = ref_commit_sha(&cwd, &remote_ref)?;
-    git_output(&cwd, ["fetch", remote])?;
+    if let Err(error) = git_output(&cwd, ["fetch", remote]) {
+        if git_output_optional(&cwd, ["remote", "get-url", remote])?.is_none() {
+            bail!("no `{remote}` remote configured in {}", cwd.display());
+        }
+        return Err(error);
+    }
     let after = ref_commit_sha(&cwd, &remote_ref)?;
 
     Ok(FetchOutcome {

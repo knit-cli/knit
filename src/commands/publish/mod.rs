@@ -25,7 +25,7 @@ use anyhow::{bail, Context, Result};
 use remote::{
     apply_artifact_publish_result, apply_publish_remote_result, publish_repo_remote,
     publish_repo_remote_from_artifact, push_publish_branch, report_publish_remote_result,
-    report_pushed, PublishEvent, PublishJob, PublishRemoteResult, PushedInfo,
+    report_pushed, PublishJob, PublishRemoteResult, PushedInfo,
 };
 pub(crate) use scope::publish_scope_repo_ids;
 use scope::{
@@ -210,48 +210,29 @@ pub fn create_publications_with_options(
     // each push is printed the moment it exists. The pool is bounded by the
     // forge limit: a hundred-repo bundle must not open a hundred simultaneous
     // writes against a host that rate-limits them.
-    let (tx, rx) = std::sync::mpsc::channel();
-    let pushed: Vec<(String, Result<PushedInfo>)> = std::thread::scope(|scope| {
+    let pushed: Vec<(String, Result<PushedInfo>)> = {
         let active = &active;
-        let sender = tx.clone();
-        crate::parallel::spawn_bounded(scope, &jobs, limit, move |job| {
-            let repo_id = job.repo.id.clone();
-            let notes = sender.clone();
-            let note_repo = repo_id.clone();
-            let _notes = crate::retry::stream_notes_to(move |line| {
-                let _ = notes.send(PublishEvent::Note(format!(
-                    "{}: {line}",
-                    out::repo(&note_repo)
-                )));
-            });
-            let result = push_publish_branch(active, job, set_upstream);
-            // The receiver outlives every worker; a send cannot fail.
-            let _ = sender.send(PublishEvent::PushDone {
-                repo_id,
-                result: Box::new(result),
-            });
-        });
-        drop(tx);
-
-        let mut pushed = Vec::new();
-        for event in rx {
-            match event {
-                PublishEvent::Note(line) => println!("{line}"),
-                PublishEvent::PushDone { repo_id, result } => match *result {
-                    Ok(pushed_info) => {
-                        report_pushed(&repo_id, &pushed_info);
-                        pushed.push((repo_id, Ok(pushed_info)));
-                    }
-                    Err(error) => {
-                        println!("{}: {}", out::repo(&repo_id), out::danger("push failed"));
-                        pushed.push((repo_id, Err(error)));
-                    }
-                },
-                PublishEvent::Done { .. } => unreachable!("review phase event in push phase"),
-            }
-        }
-        pushed
-    });
+        let results = crate::parallel::fan_out(
+            &jobs,
+            limit,
+            |job| job.repo.id.clone(),
+            |job| push_publish_branch(active, job, set_upstream),
+            |job, result| match result {
+                Ok(pushed_info) => report_pushed(&job.repo.id, pushed_info),
+                Err(_) => {
+                    println!(
+                        "{}: {}",
+                        out::repo(&job.repo.id),
+                        out::danger("push failed")
+                    )
+                }
+            },
+        );
+        jobs.iter()
+            .map(|job| job.repo.id.clone())
+            .zip(results)
+            .collect()
+    };
 
     // Phase 2: best-effort hosted bundle sync. Publishing an open bundle
     // means branches + artifact, so the sync's own gate (every open branch on
@@ -299,66 +280,40 @@ pub fn create_publications_with_options(
         let total = wave_jobs.len();
         let wave_snapshot = active.bundle.clone();
 
-        let (tx, rx) = std::sync::mpsc::channel();
-        let outcomes: Vec<PublishRemoteResult> = std::thread::scope(|scope| {
-            let active = &active;
-            let bundle = &wave_snapshot;
-            let resolved = &resolved;
-            let sender = tx.clone();
-            crate::parallel::spawn_bounded(scope, &wave_jobs, limit, move |(job, pushed)| {
-                let repo_id = job.repo.id.clone();
-                let notes = sender.clone();
-                let note_repo = repo_id.clone();
-                let _notes = crate::retry::stream_notes_to(move |line| {
-                    let _ = notes.send(PublishEvent::Note(format!(
-                        "{}: {line}",
-                        out::repo(&note_repo)
-                    )));
-                });
-                let result = publish_repo_remote(
-                    active,
-                    bundle,
+        let mut done = 0;
+        let results = crate::parallel::fan_out(
+            &wave_jobs,
+            limit,
+            |(job, _)| job.repo.id.clone(),
+            |(job, pushed)| {
+                publish_repo_remote(
+                    &active,
+                    &wave_snapshot,
                     job,
                     &resolved[&job.repo.id],
                     renew,
                     &pushed.sha,
-                );
-                let _ = sender.send(PublishEvent::Done {
-                    repo_id,
-                    result: Box::new(result),
-                });
-            });
-            drop(tx);
-
-            let mut outcomes = Vec::new();
-            let mut done = 0;
-            for event in rx {
-                match event {
-                    PublishEvent::Note(line) => println!("{line}"),
-                    PublishEvent::PushDone { .. } => unreachable!("push event in review phase"),
-                    PublishEvent::Done { repo_id, result } => {
-                        done += 1;
-                        let progress = out::progress(done, total);
-                        match *result {
-                            Ok(outcome) => {
-                                report_publish_remote_result(&outcome, &progress);
-                                outcomes.push(outcome);
-                            }
-                            Err(error) => {
-                                println!(
-                                    "{}: {}{progress}",
-                                    out::repo(&repo_id),
-                                    out::danger("PR create failed")
-                                );
-                                failures.push(format!("{repo_id}: {error:#}"));
-                                failed_repos.push(repo_id);
-                            }
-                        }
+                )
+            },
+            |(job, _), result| {
+                done += 1;
+                let progress = out::progress(done, total);
+                match result {
+                    Ok(outcome) => report_publish_remote_result(outcome, &progress),
+                    Err(error) => {
+                        println!(
+                            "{}: {}{progress}",
+                            out::repo(&job.repo.id),
+                            out::danger("PR create failed")
+                        );
+                        failures.push(format!("{}: {error:#}", job.repo.id));
+                        failed_repos.push(job.repo.id.clone());
                     }
                 }
-            }
-            outcomes
-        });
+            },
+        );
+        let outcomes: Vec<PublishRemoteResult> =
+            results.into_iter().filter_map(Result::ok).collect();
 
         let mut wave_changed = false;
         for outcome in &outcomes {
@@ -431,18 +386,26 @@ pub fn create_publications_with_options(
         bail!(
             "PR publishing completed with failures:\n{}\n\n{}",
             failures.join("\n"),
-            retry_advice(sync && !failed_repos.is_empty())
+            retry_advice(
+                "re-run `knit publish create`",
+                sync && !failed_repos.is_empty()
+            )
         );
     }
 
     Ok(())
 }
 
-fn retry_advice(links_missing: bool) -> &'static str {
+fn retry_advice(rerun: &str, links_missing: bool) -> String {
+    let advice = format!(
+        "{rerun} to retry only these repos; repos that already have a review object are left alone"
+    );
     if links_missing {
-        "re-run `knit publish create` to retry only these repos; repos that already have a review object are left alone, and the cross-links to the retried repos are added to every review then."
+        format!(
+            "{advice}, and the cross-links to the retried repos are added to every review then."
+        )
     } else {
-        "re-run `knit publish create` to retry only these repos; repos that already have a review object are left alone."
+        format!("{advice}.")
     }
 }
 
@@ -574,62 +537,38 @@ pub fn create_publications_from_artifact_with_options(
             .cloned()
             .collect();
         let bundle_snapshot = bundle.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::scope(|scope| {
-            let cwd = cwd.as_ref();
-            let snapshot = &bundle_snapshot;
-            let resolved = &resolved;
-            let sender = tx.clone();
-            crate::parallel::spawn_bounded(scope, &wave_jobs, limit, move |job| {
-                let repo_id = job.repo.id.clone();
-                let notes = sender.clone();
-                let note_repo = repo_id.clone();
-                let _notes = crate::retry::stream_notes_to(move |line| {
-                    let _ = notes.send(ArtifactPublishEvent::Note(format!(
-                        "{}: {line}",
-                        out::repo(&note_repo)
-                    )));
-                });
-                let result = publish_repo_remote_from_artifact(
+        let cwd = cwd.as_ref();
+        let mut done = 0;
+        crate::parallel::fan_out(
+            &wave_jobs,
+            limit,
+            |job| job.repo.id.clone(),
+            |job| {
+                publish_repo_remote_from_artifact(
                     cwd,
-                    snapshot,
+                    &bundle_snapshot,
                     job,
                     &resolved[&job.repo.id],
                     renew,
-                );
-                // The receiver outlives every worker; a send cannot fail.
-                let _ = sender.send(ArtifactPublishEvent::Done {
-                    repo_id,
-                    result: Box::new(result),
-                });
-            });
-            drop(tx);
-
-            let mut done = 0;
-            for event in rx {
-                match event {
-                    ArtifactPublishEvent::Note(line) => println!("{line}"),
-                    ArtifactPublishEvent::Done { repo_id, result } => {
-                        done += 1;
-                        let progress = out::progress(done, total);
-                        match *result {
-                            Ok(outcome) => {
-                                apply_artifact_publish_result(&mut bundle, &outcome, &progress)
-                            }
-                            Err(error) => {
-                                println!(
-                                    "{}: {}{progress}",
-                                    out::repo(&repo_id),
-                                    out::danger("PR create failed")
-                                );
-                                failures.push(format!("{repo_id}: {error:#}"));
-                                failed_repos.push(repo_id);
-                            }
-                        }
+                )
+            },
+            |job, result| {
+                done += 1;
+                let progress = out::progress(done, total);
+                match result {
+                    Ok(outcome) => apply_artifact_publish_result(&mut bundle, outcome, &progress),
+                    Err(error) => {
+                        println!(
+                            "{}: {}{progress}",
+                            out::repo(&job.repo.id),
+                            out::danger("PR create failed")
+                        );
+                        failures.push(format!("{}: {error:#}", job.repo.id));
+                        failed_repos.push(job.repo.id.clone());
                     }
                 }
-            }
-        });
+            },
+        );
     }
 
     let synced: Vec<usize> = indexes
@@ -650,15 +589,22 @@ pub fn create_publications_from_artifact_with_options(
         );
     }
 
+    // The reviews that were opened must reach the output even when others failed.
+    write_bundle_artifact_output(&bundle, out_path)?;
     if !failures.is_empty() {
+        let artifact_retry = match out_path {
+            Some(out) => format!(
+                "re-run the same command with `--from-artifact {}`",
+                out.display()
+            ),
+            None => "save the JSON printed above and re-run the same command with `--from-artifact` set to that file".to_string(),
+        };
         bail!(
             "PR publishing completed with failures:\n{}\n\n{}",
             failures.join("\n"),
-            retry_advice(sync && !failed_repos.is_empty())
+            retry_advice(&artifact_retry, sync && !failed_repos.is_empty())
         );
     }
-
-    write_bundle_artifact_output(&bundle, out_path)?;
     Ok(())
 }
 
@@ -801,16 +747,6 @@ fn publishing_header(total: usize, limit: usize) -> String {
     } else {
         format!("publishing {total} repo(s)…")
     }
-}
-
-/// What an artifact-mode publish worker reports. The worktree path has richer
-/// steps (see `remote::PublishEvent`); this one only pushes review objects.
-enum ArtifactPublishEvent {
-    Note(String),
-    Done {
-        repo_id: String,
-        result: Box<Result<remote::ArtifactPublishResult>>,
-    },
 }
 
 fn write_bundle_artifact_output(bundle: &ChangeGroup, out_path: Option<&Path>) -> Result<()> {

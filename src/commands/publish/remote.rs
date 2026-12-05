@@ -31,23 +31,6 @@ pub(super) struct PushedInfo {
     pub(super) branch: String,
 }
 
-/// What a publish worker reports while it runs. `PushDone` fires as soon as
-/// one repo's branch phase finishes (success or failure) and `Done` when its
-/// review object does, so the caller can print progress per step instead of
-/// per joined worker.
-pub(super) enum PublishEvent {
-    /// A mid-publish line (a retry, say) to print in the main thread's stream.
-    Note(String),
-    PushDone {
-        repo_id: String,
-        result: Box<Result<PushedInfo>>,
-    },
-    Done {
-        repo_id: String,
-        result: Box<Result<PublishRemoteResult>>,
-    },
-}
-
 pub(super) enum PublishStatus {
     ExistsRecorded(String),
     FoundExisting(PullRequest),

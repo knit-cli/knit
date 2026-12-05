@@ -109,40 +109,28 @@ pub(super) fn remote_orphan_candidates(
         });
     }
 
-    let results: Vec<(String, Option<RemoteOrphan>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = jobs
-            .iter()
-            .map(|job| {
-                let slug = job.slug.clone();
-                let remote_id = job.remote_id.clone();
-                let payload = job.payload.clone();
-                let cache = cache.clone();
-                scope.spawn(move || {
-                    (
-                        slug.clone(),
-                        remote_payload_dead_reason(root, &payload, refresh, &cache).map(|reason| {
-                            RemoteOrphan {
-                                remote_id,
-                                slug,
-                                reason,
-                            }
-                        }),
-                    )
-                })
-            })
-            .collect();
-
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("remote orphan worker thread panicked"))
-            .collect()
-    });
-
-    for (slug, orphan) in results {
-        if let Some(orphan) = orphan {
-            orphans.push(orphan);
-        } else {
-            let _ = slug;
+    let limit = crate::parallel::forge_jobs().unwrap_or(crate::parallel::DEFAULT_FORGE_JOBS);
+    let results = crate::parallel::fan_out(
+        &jobs,
+        limit,
+        |job| job.slug.clone(),
+        |job| {
+            Ok(remote_payload_dead_reason(
+                root,
+                &job.payload,
+                refresh,
+                &cache,
+            ))
+        },
+        |_, _| {},
+    );
+    for (job, reason) in jobs.into_iter().zip(results) {
+        if let Ok(Some(reason)) = reason {
+            orphans.push(RemoteOrphan {
+                remote_id: job.remote_id,
+                slug: job.slug,
+                reason,
+            });
         }
     }
     orphans
@@ -170,25 +158,18 @@ fn remote_payload_dead_reason(
     }
 
     let states: Vec<String> = if refresh {
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = payload
-                .publications
-                .iter()
-                .map(|publication| {
-                    let publication = publication.clone();
-                    scope.spawn(move || refresh_remote_publication_state(root, &publication, cache))
-                })
-                .collect();
-
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .expect("remote publication worker thread panicked")
-                })
-                .collect()
-        })
+        let limit = crate::parallel::forge_jobs().unwrap_or(crate::parallel::DEFAULT_FORGE_JOBS);
+        crate::parallel::fan_out(
+            &payload.publications,
+            limit,
+            |publication| publication.url.clone(),
+            |publication| Ok(refresh_remote_publication_state(root, publication, cache)),
+            |_, _| {},
+        )
+        .into_iter()
+        .zip(&payload.publications)
+        .map(|(state, publication)| state.unwrap_or_else(|_| publication.state.clone()))
+        .collect()
     } else {
         payload
             .publications

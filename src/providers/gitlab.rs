@@ -18,6 +18,17 @@ const API_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 pub struct GitLab;
 
 #[derive(Debug, Deserialize)]
+struct GitLabBranch {
+    commit: GitLabBranchCommit,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitLabBranchCommit {
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct GlabMr {
     #[serde(default)]
     source_project_id: Option<u64>,
@@ -453,27 +464,44 @@ impl Forge for GitLab {
             "ref": target_branch,
         }))
         .context("failed to encode GitLab revert branch payload")?;
-        api_output(
-            target,
-            "POST",
-            &format!(
-                "projects/{}/repository/branches",
-                encode_path_component(&repo)
-            ),
-            Some(&payload),
-        )?;
-        let payload = serde_json::to_string(&json!({ "branch": branch }))
-            .context("failed to encode GitLab commit revert payload")?;
-        api_output(
-            target,
-            "POST",
-            &format!(
-                "projects/{}/repository/commits/{}/revert",
-                encode_path_component(&repo),
-                encode_path_component(commit)
-            ),
-            Some(&payload),
-        )?;
+        let branches = format!(
+            "projects/{}/repository/branches",
+            encode_path_component(&repo)
+        );
+        // The branch name belongs to this revert: an earlier run that stopped
+        // after creating it, or after reverting onto it, is continued.
+        let reverted = match api_output(target, "POST", &branches, Some(&payload)) {
+            Ok(_) => false,
+            Err(error) if format!("{error:#}").contains("already exists") => {
+                let output = api_output(
+                    target,
+                    "GET",
+                    &format!("{branches}/{}", encode_path_component(branch)),
+                    None,
+                )?;
+                let existing: GitLabBranch =
+                    serde_json::from_str(&output).context("failed to parse GitLab branch JSON")?;
+                existing
+                    .commit
+                    .message
+                    .contains(&format!("This reverts commit {commit}"))
+            }
+            Err(error) => return Err(error),
+        };
+        if !reverted {
+            let payload = serde_json::to_string(&json!({ "branch": branch }))
+                .context("failed to encode GitLab commit revert payload")?;
+            api_output(
+                target,
+                "POST",
+                &format!(
+                    "projects/{}/repository/commits/{}/revert",
+                    encode_path_component(&repo),
+                    encode_path_component(commit)
+                ),
+                Some(&payload),
+            )?;
+        }
         let payload = serde_json::to_string(&json!({
             "source_branch": branch,
             "target_branch": target_branch,

@@ -583,7 +583,10 @@ fn start_selected(
                 ),
                 None => bail!("{}: fetched base is missing", repo.id),
             };
-            if base.review_url.is_some() && !base.is_origin_branch(&state.path, &repo.base_branch) {
+            if base.review_url.is_some()
+                && !base
+                    .is_origin_branch(|| review_base::origin_url(&state.path), &repo.base_branch)
+            {
                 state.base_label = Some(format!("review base {}", base.label()));
             }
         }

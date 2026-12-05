@@ -487,11 +487,11 @@ pub struct Checkout {
 }
 
 /// The project's live checkouts, plus bundle worktree directories that are no
-/// longer Git checkouts (name, path).
+/// longer Git checkouts (name, path, whether their bundle is still open).
 #[derive(Debug, Default)]
 pub struct CheckoutInventory {
     pub checkouts: Vec<Checkout>,
-    pub leftovers: Vec<(String, PathBuf)>,
+    pub leftovers: Vec<(String, PathBuf, bool)>,
 }
 
 /// The project's source checkouts plus the worktrees of its open bundles.
@@ -555,7 +555,7 @@ pub fn live_checkouts(root: &Path, project: &KnitProject) -> CheckoutInventory {
                     kind: CheckoutKind::Worktree,
                 }),
                 Some(_) => {}
-                None => inventory.leftovers.push((name, path)),
+                None => inventory.leftovers.push((name, path, open)),
             }
         }
     }
@@ -684,29 +684,45 @@ pub(crate) fn refresh_checkouts(
             .push(index);
     }
     let groups: Vec<Vec<usize>> = groups.into_values().collect();
-    let results: std::sync::Mutex<Vec<Option<Result<InstallOutcome>>>> =
-        std::sync::Mutex::new(checkouts.iter().map(|_| None).collect());
     let limit = crate::parallel::git_jobs().unwrap_or(crate::parallel::DEFAULT_GIT_JOBS);
-    std::thread::scope(|scope| {
-        crate::parallel::spawn_bounded(scope, &groups, limit, |group| {
-            for &index in group {
-                let checkout = &checkouts[index];
-                let outcome = install_at(
-                    &checkout.path,
-                    &checkout.git_dir,
-                    registry,
-                    Some(context),
-                    checkout.kind == CheckoutKind::Source,
-                );
-                if let Ok(mut results) = results.lock() {
+    let mut results: Vec<Option<Result<InstallOutcome>>> = checkouts.iter().map(|_| None).collect();
+    let grouped = crate::parallel::fan_out(
+        &groups,
+        limit,
+        |group| checkouts[group[0]].path.display().to_string(),
+        |group| {
+            Ok(group
+                .iter()
+                .map(|&index| {
+                    let checkout = &checkouts[index];
+                    let outcome = install_at(
+                        &checkout.path,
+                        &checkout.git_dir,
+                        registry,
+                        Some(context),
+                        checkout.kind == CheckoutKind::Source,
+                    );
+                    (index, outcome)
+                })
+                .collect::<Vec<_>>())
+        },
+        |_, _| {},
+    );
+    for (group, outcome) in groups.iter().zip(grouped) {
+        match outcome {
+            Ok(outcomes) => {
+                for (index, outcome) in outcomes {
                     results[index] = Some(outcome);
                 }
             }
-        });
-    });
+            Err(error) => {
+                for &index in group {
+                    results[index] = Some(Err(anyhow::anyhow!("{error:#}")));
+                }
+            }
+        }
+    }
     results
-        .into_inner()
-        .unwrap_or_default()
         .into_iter()
         .map(|outcome| outcome.unwrap_or_else(|| Err(anyhow::anyhow!("refresh did not run"))))
         .collect()

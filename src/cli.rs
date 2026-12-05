@@ -371,6 +371,10 @@ pub enum Commands {
         /// Pass --force to git worktree remove.
         #[arg(long)]
         force: bool,
+        /// With --archived --worktrees, also remove directories under
+        /// finished or deleted bundles that are not git checkouts.
+        #[arg(long)]
+        leftovers: bool,
     },
     /// Show status for all repos in the resolved bundle.
     Status {

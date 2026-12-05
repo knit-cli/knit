@@ -27,11 +27,24 @@ pub(crate) fn identity(cwd: &Path) -> Result<(String, String)> {
 }
 
 fn read_identity(cwd: &Path) -> Result<(Option<String>, Option<String>)> {
-    let read = |key| -> Result<Option<String>> {
-        Ok(git_output_optional(cwd, ["config", "--get", key])?
-            .filter(|value| !value.trim().is_empty()))
-    };
-    Ok((read("user.name")?, read("user.email")?))
+    let listing = git_output_optional(
+        cwd,
+        ["config", "-z", "--get-regexp", r"^user\.(name|email)$"],
+    )?
+    .unwrap_or_default();
+    let (mut name, mut email) = (None, None);
+    for entry in listing.split('\0') {
+        let Some((key, value)) = entry.split_once('\n') else {
+            continue;
+        };
+        let value = (!value.trim().is_empty()).then(|| value.to_string());
+        match key {
+            "user.name" => name = value,
+            "user.email" => email = value,
+            _ => {}
+        }
+    }
+    Ok((name, email))
 }
 
 fn missing_keys(name: &Option<String>, email: &Option<String>) -> &'static str {
