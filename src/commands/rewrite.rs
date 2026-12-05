@@ -952,21 +952,18 @@ mod tests {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
         fs::create_dir_all(&home).unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &full_name, "--test-threads=1", "--nocapture"])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .env("KNIT_REWRITE_TEST_CHILD", &full_name)
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env_remove("GIT_AUTHOR_NAME")
-            .env_remove("GIT_AUTHOR_EMAIL")
-            .env_remove("GIT_COMMITTER_NAME")
-            .env_remove("GIT_COMMITTER_EMAIL")
-            .output()
-            .unwrap();
+        let output = crate::git::hermetic_test_env(&mut std::process::Command::new(
+            std::env::current_exe().unwrap(),
+        ))
+        .args(["--exact", &full_name, "--test-threads=1", "--nocapture"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("KNIT_REWRITE_TEST_CHILD", &full_name)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
+        .output()
+        .unwrap();
         let _ = fs::remove_dir_all(home);
         assert!(
             output.status.success(),

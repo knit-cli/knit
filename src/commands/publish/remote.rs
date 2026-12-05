@@ -403,7 +403,7 @@ fn create_or_adopt(
     let url = match forge.create(target, base_branch, branch, &title, &initial_body, draft) {
         Ok(url) => url,
         Err(error) => {
-            if providers::is_existing_review_error(&error) {
+            if providers::is_existing_review_error(&error) || providers::is_write_timeout(&error) {
                 if let Ok(Some(existing)) = forge.find_existing(target, branch, base_branch) {
                     return Ok(PublishStatus::FoundExisting(existing));
                 }

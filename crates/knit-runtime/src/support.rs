@@ -126,10 +126,32 @@ pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     }
 }
 
+/// A `git` child that runs in `cwd`, whatever repository the caller's environment
+/// names. Mirrors `git_command` in the knit crate.
+fn git_command(cwd: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.current_dir(cwd);
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+        "GIT_GRAFT_FILE",
+        "GIT_SHALLOW_FILE",
+        "GIT_REPLACE_REF_BASE",
+    ] {
+        command.env_remove(name);
+    }
+    command
+}
+
 pub(crate) fn rev_parse(cwd: &Path, reference: impl Display) -> Result<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(cwd)
+    let output = git_command(cwd)
         .args(["rev-parse", &reference.to_string()])
         .output()
         .context("failed to run git rev-parse")?;

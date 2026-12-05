@@ -392,7 +392,11 @@ impl Forge for GitHub {
                 serde_json::from_str(&output).context("failed to parse `gh pr checks` JSON")
             }
             Err(error) if is_no_checks_error(&error) => Ok(Vec::new()),
-            Err(error) if is_checks_permission_error(&error) => Ok(Vec::new()),
+            Err(error) if is_checks_permission_error(&error) => Err(error.context(
+                crate::providers::ChecksNotRead(
+                    "GitHub would not show this review's checks to the token in use. Give it read access to checks and commit statuses (for a fine-grained token: Checks and Commit statuses, read), then retry.".to_string(),
+                ),
+            )),
             Err(error) => Err(error),
         }
     }
@@ -424,7 +428,13 @@ fn is_no_checks_error(error: &anyhow::Error) -> bool {
 }
 
 fn is_checks_permission_error(error: &anyhow::Error) -> bool {
-    super::is_gh_checks_access_error(error)
+    error.chain().any(|cause| {
+        let message = cause.to_string().to_ascii_lowercase();
+        message.contains("statuscheckrollup")
+            || message.contains("resource not accessible")
+            || message.contains("insufficient_scope")
+            || (message.contains("graphql") && message.contains("not accessible"))
+    })
 }
 
 pub(crate) use api::preflight_contribution;
@@ -446,7 +456,7 @@ mod tests {
     }
 
     #[test]
-    fn treats_checks_permission_errors_as_nonfatal() {
+    fn recognises_checks_permission_errors() {
         let err = anyhow::anyhow!(
             "gh pr checks https://github.com/acme/frontend/pull/45 --json name,state,bucket --required --repo acme/frontend failed in /tmp: GraphQL: Resource not accessible by personal access token (node.statusCheckRollup.nodes.0.commit.statusCheckRollup)"
         );

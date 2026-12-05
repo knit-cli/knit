@@ -38,32 +38,42 @@ pub fn show_publication_status(
             out::header_field("review", 9),
             out::heading("verdict")
         );
+        let publications: Vec<(usize, String)> = indexes
+            .iter()
+            .filter_map(|&index| {
+                publication_for_repo(&active.bundle, &active.bundle.repos[index].id)
+                    .map(|pr| (index, pr.url.clone()))
+            })
+            .collect();
+        let mut readings = crate::commands::land::assess_all(&active, &publications)?.into_iter();
         let mut behind_base = Vec::new();
         let mut blocked = false;
         for index in indexes {
             let repo = &active.bundle.repos[index];
-            match publication_for_repo(&active.bundle, &repo.id) {
-                Some(pr) => {
-                    let readiness =
-                        crate::commands::land::assess_landing_readiness(&active, repo, &pr.url);
-                    crate::commands::land::print_readiness_row(&readiness);
-                    crate::commands::land::print_open_gates(&readiness);
-                    if providers::gates::open(&readiness.gates)
-                        .any(|gate| gate.kind == "conflict" || gate.kind == "behind")
-                    {
-                        behind_base.push(repo.id.clone());
-                    }
-                    blocked |= readiness.gates.iter().any(|gate| {
-                        gate.state == crate::model::GateState::Blocked
-                            && gate.actor == crate::model::GateActor::You
-                    });
-                }
-                None => println!(
+            if !publications.iter().any(|(i, _)| *i == index) {
+                println!(
                     "{}  {}",
                     out::repo_field(&repo.id, 16),
                     out::muted("(no PR)")
-                ),
+                );
+                continue;
             }
+            let Some(readiness) = readings.next() else {
+                continue;
+            };
+            crate::commands::land::print_readiness_row(&readiness);
+            crate::commands::land::print_open_gates(&readiness);
+            if providers::gates::open(&readiness.gates)
+                .any(|gate| gate.kind == "conflict" || gate.kind == "behind")
+            {
+                behind_base.push(repo.id.clone());
+            }
+            blocked |= readiness.gates.iter().any(|gate| {
+                matches!(
+                    gate.state,
+                    crate::model::GateState::Blocked | crate::model::GateState::Unknown
+                ) && gate.actor == crate::model::GateActor::You
+            });
         }
         let advice = if !behind_base.is_empty() {
             Some(format!(

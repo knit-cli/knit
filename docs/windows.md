@@ -1,14 +1,14 @@
 # Windows support
 
-**Status: the full test suite builds and passes on windows-latest in CI** (build + all integration suites, including the sh-script fixtures via .cmd shims and the native GitHub API transport against a local stub). No interactive/manual validation on a real Windows workstation yet. Knit was originally developed and run only on
+**Status: the test suite builds and passes on windows-latest in CI** (build + all integration suites, including the sh-script fixtures via .cmd shims and the native GitHub API transport against a local stub). 110 of the 891 integration tests are Unix-only and do not run there: they rely on POSIX signals (SIGTERM during a landing), `statvfs`/`du` disk checks, Unix file modes and executable sh hooks or fake tools that stall or time out on purpose, so push/landing timeout, retry and cancellation paths are proven on macOS and Linux only. No interactive/manual validation on a real Windows workstation yet. Knit was originally developed and run only on
 macOS and Linux. This document is the first pass at a portability audit. It
 records the hazards found in `src/`, what is expected to work on Windows, what
 the known blockers are, and the open design questions that must be answered
 before Knit can claim Windows support.
 
-The CI `windows` job (`.github/workflows/ci.yml`) runs `cargo build
---all-targets` and `cargo test --no-fail-fast`, the same as the macOS and Linux
-jobs. Passing CI is not the same as daily use on a Windows workstation, so
+The CI `windows` job (`.github/workflows/ci.yml`) runs `cargo nextest run
+--no-fail-fast` split into four partitions, the same tests as the macOS and
+Linux jobs. Passing CI is not the same as daily use on a Windows workstation, so
 treat Windows as less proven than macOS and Linux.
 
 ## How to read this

@@ -57,7 +57,11 @@ fn handle(stream: &mut TcpStream, state: &std::path::Path) -> std::io::Result<()
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
     let body = String::from_utf8_lossy(&body);
-    let path = target.trim_start_matches('/');
+    let path = target
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches('/');
     let response = if method == "GET" && path.ends_with("/pulls/4") {
         pr_json().to_string()
     } else if method == "GET" && path.ends_with("/pulls/4/reviews") {
@@ -389,7 +393,12 @@ fn handle_landing(stream: &mut TcpStream, state: &std::path::Path) -> std::io::R
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
-    let path = target.trim_start_matches('/').to_string();
+    let path = target
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches('/')
+        .to_string();
     let (status, response) = if method == "GET" && path.ends_with("/pulls/4") {
         let mut reads = fs::OpenOptions::new()
             .create(true)
@@ -563,5 +572,54 @@ fn forgejo_api_land_still_fails_on_a_persistent_conflict() {
     assert!(!fake_dir.join("api-merged").exists());
     let reads = fs::read_to_string(fake_dir.join("pull-reads")).unwrap();
     assert!(reads.lines().count() > 2, "{reads}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn tea_only_live_status_says_the_checks_were_not_read() {
+    let root = unique_temp_dir();
+    let (_remote, backend, _collaborator) = init_remote_repo(&root, "backend");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["bundle", "forge workspace"]);
+    knit(&workspace, ["bundle", "add", backend.to_str().unwrap()]);
+    let feature = workspace.join(".knit/worktrees/forge-workspace/backend");
+    append_line(&feature.join("app.txt"), "forgejo");
+    knit(&workspace, ["commit", "--all", "-m", "Forgejo change"]);
+    let bundle_path = workspace.join(".knit/bundles/forge-workspace.bundle.json");
+    let mut bundle: Value =
+        serde_json::from_str(&fs::read_to_string(&bundle_path).unwrap()).unwrap();
+    bundle["repos"][0]["remote"] =
+        Value::String("https://codeberg.org/acme/backend.git".to_string());
+    fs::write(&bundle_path, serde_json::to_string_pretty(&bundle).unwrap()).unwrap();
+    let fake_bin = root.join("fake bin");
+    let fake_dir = root.join("fake forge");
+    write_fake_tea(&fake_bin, &fake_dir);
+    knit_with_fake_forge(
+        &workspace,
+        [
+            "publish",
+            "create",
+            "--provider",
+            "forgejo",
+            "--no-sync",
+            "--no-remote",
+        ],
+        &fake_bin,
+        &fake_dir,
+        &[],
+    );
+
+    // This tea cannot answer `tea api`, so the statuses stay unread.
+    let status = knit_with_fake_forge(
+        &workspace,
+        ["publish", "status", "--live"],
+        &fake_bin,
+        &fake_dir,
+        &[],
+    );
+    assert!(status.contains("not read"), "{status}");
+    assert!(status.contains("KNIT_FORGEJO_TOKEN"), "{status}");
+    assert!(!status.contains("ready"), "{status}");
     fs::remove_dir_all(root).unwrap();
 }

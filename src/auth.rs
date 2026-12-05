@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
@@ -1515,9 +1514,8 @@ pub fn resolve_repository(
 /// The checkout's `origin` remote, when the directory is a Git repository at
 /// all. `None` for a plain workspace root; a spawn failure is an error.
 fn checkout_origin(cwd: &Path) -> Result<Option<String>> {
-    let output = Command::new("git")
+    let output = crate::git::git_command(cwd)
         .args(["remote", "get-url", "origin"])
-        .current_dir(cwd)
         .output()
         .context("Cannot inspect repository origin for forge credentials")?;
     if !output.status.success() {
@@ -3118,9 +3116,8 @@ mod tests {
                 vec!["init", "--quiet"],
                 vec!["remote", "add", "origin", origin],
             ] {
-                assert!(Command::new("git")
+                assert!(crate::git::git_command(&path)
                     .args(&args)
-                    .current_dir(&path)
                     .status()
                     .unwrap()
                     .success());
