@@ -662,13 +662,19 @@ fn execute(
     // In a terminal the child stays in Knit's process group, so ssh can still
     // ask on the terminal and Ctrl-C reaches it.
     #[cfg(unix)]
-    if limit.is_some() && !at_a_terminal() {
+    let detached = limit.is_some() && !at_a_terminal();
+    #[cfg(unix)]
+    if detached {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
+        crate::commands::land::process::ensure_cancellation_handler()?;
     }
     let mut child = command
         .spawn()
         .with_context(|| format!("failed to run git in {}", cwd.display()))?;
+    #[cfg(unix)]
+    let _interruptible =
+        detached.then(|| crate::commands::land::process::ActiveChild::register(child.id()));
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
     let status = match limit {
