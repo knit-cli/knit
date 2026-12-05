@@ -2350,7 +2350,6 @@ fn metadata_bool(metadata: &Value, key: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -2365,11 +2364,7 @@ mod tests {
     fn init_source_repo(path: &Path) {
         fs::create_dir_all(path).unwrap();
         let run = |args: &[&str]| {
-            let status = Command::new("git")
-                .args(args)
-                .current_dir(path)
-                .status()
-                .unwrap();
+            let status = crate::git::git_command(path).args(args).status().unwrap();
             assert!(status.success(), "git {args:?} failed");
         };
         run(&["init", "-q"]);
@@ -2403,7 +2398,7 @@ mod tests {
         let source = root.join("source");
         init_source_repo(&source);
         let checkout = root.join("checkout");
-        assert!(Command::new("git")
+        assert!(crate::git::git_command(Path::new("."))
             .arg("clone")
             .arg(&source)
             .arg(&checkout)
@@ -2574,15 +2569,14 @@ mod tests {
         let root = temp_dir("detected-default");
         let source = root.join("source");
         init_source_repo(&source);
-        let status = Command::new("git")
+        let status = crate::git::git_command(&source)
             .args(["branch", "-m", "master"])
-            .current_dir(&source)
             .status()
             .unwrap();
         assert!(status.success(), "git branch -m master failed");
         let target = root.join("workspace");
         fs::create_dir_all(&target).unwrap();
-        assert!(Command::new("git")
+        assert!(crate::git::git_command(Path::new("."))
             .arg("clone")
             .arg(&source)
             .arg(target.join("app"))

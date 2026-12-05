@@ -859,9 +859,8 @@ where
             } else {
                 // Use origin, as credential resolution does. Forge CLIs may
                 // otherwise choose an upstream remote in a fork checkout.
-                let output = Command::new("git")
+                let output = crate::git::git_command(&target.cwd)
                     .args(["remote", "get-url", "origin"])
-                    .current_dir(&target.cwd)
                     .output()
                     .context("Cannot inspect origin for the assigned forge target")?;
                 if !output.status.success() {

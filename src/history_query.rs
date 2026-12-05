@@ -1212,8 +1212,7 @@ mod tests {
                 r"a{1,2}b",
                 "api\nweb",
             ] {
-                let output = std::process::Command::new("git")
-                    .current_dir(&f.0)
+                let output = crate::git::git_command(&f.0)
                     .env("LC_ALL", "C")
                     .args([
                         "grep",

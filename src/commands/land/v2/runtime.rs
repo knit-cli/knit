@@ -1893,17 +1893,15 @@ fn repo_base(bundle: &Value, repo_id: &str) -> Option<String> {
 }
 
 fn patch_id(root: &Path, upstream: &str, head: &str) -> Option<String> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let base = git(root, &["merge-base", upstream, head]).ok()?;
-    let mut diff = Command::new("git")
+    let mut diff = crate::git::git_command(root)
         .args(["diff", "--binary", &base, head])
-        .current_dir(root)
         .stdout(Stdio::piped())
         .spawn()
         .ok()?;
-    let output = Command::new("git")
+    let output = crate::git::git_command(root)
         .args(["patch-id", "--stable"])
-        .current_dir(root)
         .stdin(diff.stdout.take()?)
         .output()
         .ok()?;
@@ -2089,10 +2087,9 @@ fn gate_outcome(
 /// Security-sensitive local plumbing: preserve path delimiters and refuse
 /// non-UTF-8 names instead of lossily matching them against allowed globs.
 fn update_git(root: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
+    let output = crate::git::git_command(root)
         .arg("--no-replace-objects")
         .args(args)
-        .current_dir(root)
         .output()?;
     if !output.status.success() {
         bail!(

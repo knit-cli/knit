@@ -16,7 +16,7 @@ use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Instant;
 
 /// The `pr.revert` node whose reviews this landing merged, if it landed one.
@@ -333,9 +333,8 @@ fn patch_id(dir: &Path, from: &str, to: &str, file: &str) -> Result<String> {
             file,
         ],
     )?;
-    let mut child = Command::new("git")
+    let mut child = crate::git::git_command(dir)
         .args(["patch-id", "--stable"])
-        .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
