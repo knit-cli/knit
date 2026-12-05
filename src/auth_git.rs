@@ -868,9 +868,8 @@ fn absolute_git_dir(checkout: &Path) -> Result<PathBuf> {
 /// The repository-local config as (key, value) pairs, in file order, without
 /// following includes (the generated include must not be read back).
 fn read_local_config(checkout: &Path) -> Result<Vec<(String, String)>> {
-    let output = Command::new("git")
+    let output = crate::git::git_command(checkout)
         .args(["config", "--local", "--no-includes", "--list", "-z"])
-        .current_dir(checkout)
         .output()
         .context("reading the repository's Git configuration")?;
     if !output.status.success() {
