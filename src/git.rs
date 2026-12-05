@@ -884,6 +884,26 @@ fn display_args(args: &[OsString]) -> String {
         .join(" ")
 }
 
+/// Shields a test's git (or re-executed test) from the developer's or agent
+/// session's environment: injected config, system config, identity, editor.
+#[cfg(test)]
+pub(crate) fn hermetic_test_env(command: &mut Command) -> &mut Command {
+    for (key, _) in std::env::vars_os() {
+        let key = key.to_string_lossy();
+        if key.starts_with("GIT_AUTHOR_") || key.starts_with("GIT_COMMITTER_") {
+            command.env_remove(key.as_ref());
+        }
+    }
+    command
+        .env("GIT_CONFIG_COUNT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_EDITOR")
+        .env_remove("KNIT_BUNDLE")
+        .env_remove("KNIT_SESSION")
+        .env_remove("ELECTRON_RUN_AS_NODE")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

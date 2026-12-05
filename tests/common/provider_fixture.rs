@@ -40,26 +40,34 @@ pub fn install(bin: &Path, forge_cli: Option<&str>) {
         .canonicalize()
         .unwrap();
     fs::write(bin.join("fixture-real-git"), real_git.to_str().unwrap()).unwrap();
-    let source = bin.join("provider_landing_cli.rs");
-    fs::write(&source, include_str!("../fixtures/provider_landing_cli.rs")).unwrap();
-    let executable = bin.join(format!("provider-fixture{}", std::env::consts::EXE_SUFFIX));
-    let output = Command::new("rustc")
-        .args(["--edition=2021", "--crate-name", "provider_fixture"])
-        .arg(&source)
-        .arg("-o")
-        .arg(&executable)
-        .output()
-        .expect("compile native provider fixture with the test toolchain");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
     for name in std::iter::once("git").chain(forge_cli) {
         fs::copy(
-            &executable,
+            compiled_fixture(),
             bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)),
         )
         .unwrap();
     }
+}
+
+fn compiled_fixture() -> &'static Path {
+    static EXECUTABLE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    EXECUTABLE.get_or_init(|| {
+        let dir = crate::common::unique_temp_dir();
+        let source = dir.join("provider_landing_cli.rs");
+        fs::write(&source, include_str!("../fixtures/provider_landing_cli.rs")).unwrap();
+        let executable = dir.join(format!("provider-fixture{}", std::env::consts::EXE_SUFFIX));
+        let output = Command::new("rustc")
+            .args(["--edition=2021", "--crate-name", "provider_fixture"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .expect("compile native provider fixture with the test toolchain");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        executable
+    })
 }

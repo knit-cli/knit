@@ -423,13 +423,9 @@ mod tests {
     fn git(path: &Path, args: &[&str]) -> String {
         let home = path.join(".test-home");
         std::fs::create_dir_all(&home).unwrap();
-        let output = crate::git::git_command(path)
+        let output = crate::git::hermetic_test_env(&mut crate::git::git_command(path))
             .args(args)
             .env("HOME", home)
-            .env_remove("GIT_AUTHOR_NAME")
-            .env_remove("GIT_AUTHOR_EMAIL")
-            .env_remove("GIT_COMMITTER_NAME")
-            .env_remove("GIT_COMMITTER_EMAIL")
             .output()
             .unwrap();
         assert!(

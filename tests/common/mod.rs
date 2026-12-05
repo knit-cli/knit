@@ -124,24 +124,57 @@ fn dunce_canonicalize_or(path: PathBuf) -> PathBuf {
 }
 
 pub fn init_repo(path: &Path, label: &str) {
+    let key = format!("repo:{label}");
+    if let Some((template, _)) = fixture_template(&key) {
+        copy_tree(&template.join("repo"), path);
+        git(path, ["update-index", "-q", "--refresh"]);
+        return;
+    }
     fs::create_dir_all(path).unwrap();
-    git(path, ["init"]);
-    git(path, ["checkout", "-b", "main"]);
-    git(path, ["config", "user.email", "knit@example.test"]);
-    git(path, ["config", "user.name", "Knit Smoke"]);
+    git(path, ["init", "-b", "main"]);
+    let config = path.join(".git/config");
+    let mut text = fs::read_to_string(&config).unwrap();
     // Tests write and assert LF content; Git for Windows defaults to
     // autocrlf=true, which would rewrite checkouts to CRLF.
-    git(path, ["config", "core.autocrlf", "false"]);
+    text.push_str(
+        "[user]\n\temail = knit@example.test\n\tname = Knit Smoke\n[core]\n\tautocrlf = false\n",
+    );
+    fs::write(&config, text).unwrap();
     fs::write(path.join("app.txt"), format!("{label}\n")).unwrap();
     git(path, ["add", "app.txt"]);
     git(path, ["commit", "-m", &format!("Initial {label}")]);
+    save_fixture_template(&key, &[("repo", path)], path);
 }
 
 pub fn init_remote_repo(root: &Path, label: &str) -> (PathBuf, PathBuf, PathBuf) {
     let seed = root.join(format!("{label}-seed"));
-    init_repo(&seed, label);
-
     let remote = root.join(format!("{label}.git"));
+    let local = root.join(label);
+    let collaborator = root.join(format!("{label}-collaborator"));
+    let key = format!("remote:{label}");
+    if let Some((template, built_in)) = fixture_template(&key) {
+        for (name, repo) in [
+            ("seed", &seed),
+            ("bare", &remote),
+            ("local", &local),
+            ("collaborator", &collaborator),
+        ] {
+            copy_tree(&template.join(name), repo);
+        }
+        for config in [
+            remote.join("config"),
+            local.join(".git/config"),
+            collaborator.join(".git/config"),
+        ] {
+            retarget_config_paths(&config, &built_in, root);
+        }
+        for checkout in [&seed, &local, &collaborator] {
+            git(checkout, ["update-index", "-q", "--refresh"]);
+        }
+        return (remote, local, collaborator);
+    }
+
+    init_repo(&seed, label);
     git(
         root,
         [
@@ -151,36 +184,100 @@ pub fn init_remote_repo(root: &Path, label: &str) -> (PathBuf, PathBuf, PathBuf)
             remote.to_str().unwrap(),
         ],
     );
-
-    let local = root.join(label);
     // autocrlf must be set at clone time: setting it after checkout leaves a
     // CRLF-smudged working tree that git then reports as modified.
-    git(
-        root,
-        [
-            "clone",
-            "--config",
-            "core.autocrlf=false",
-            remote.to_str().unwrap(),
-            local.to_str().unwrap(),
+    for checkout in [&local, &collaborator] {
+        git(
+            root,
+            [
+                "clone",
+                "--config",
+                "core.autocrlf=false",
+                "--config",
+                "user.email=knit@example.test",
+                "--config",
+                "user.name=Knit Smoke",
+                remote.to_str().unwrap(),
+                checkout.to_str().unwrap(),
+            ],
+        );
+    }
+    save_fixture_template(
+        &key,
+        &[
+            ("seed", &seed),
+            ("bare", &remote),
+            ("local", &local),
+            ("collaborator", &collaborator),
         ],
-    );
-    configure_git_user(&local);
-
-    let collaborator = root.join(format!("{label}-collaborator"));
-    git(
         root,
-        [
-            "clone",
-            "--config",
-            "core.autocrlf=false",
-            remote.to_str().unwrap(),
-            collaborator.to_str().unwrap(),
-        ],
     );
-    configure_git_user(&collaborator);
-
     (remote, local, collaborator)
+}
+
+type FixtureTemplates = std::collections::BTreeMap<String, (PathBuf, PathBuf)>;
+
+/// Fixture repositories already built by this test process, by kind and
+/// label: a private copy plus the directory they were first built in. Copying
+/// one costs a fraction of the git processes building it does.
+static FIXTURE_TEMPLATES: std::sync::Mutex<FixtureTemplates> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn fixture_template(key: &str) -> Option<(PathBuf, PathBuf)> {
+    FIXTURE_TEMPLATES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(key)
+        .cloned()
+}
+
+fn save_fixture_template(key: &str, repos: &[(&str, &Path)], built_in: &Path) {
+    let template = unique_temp_dir();
+    for (name, repo) in repos {
+        copy_tree(repo, &template.join(name));
+    }
+    FIXTURE_TEMPLATES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(key.to_string())
+        .or_insert((template, built_in.to_path_buf()));
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+/// Point paths a copied fixture's git config records under `old_root` (clone
+/// origins) at the same names under `new_root`, in whichever spelling git used.
+fn retarget_config_paths(config: &Path, old_root: &Path, new_root: &Path) {
+    let text = fs::read_to_string(config).unwrap();
+    let (old_root, new_root) = (old_root.to_str().unwrap(), new_root.to_str().unwrap());
+    let spellings: [fn(&str) -> String; 3] = [
+        |path| path.to_string(),
+        |path| path.replace('\\', "\\\\"),
+        |path| path.replace('\\', "/"),
+    ];
+    let Some(spell) = spellings
+        .iter()
+        .find(|spell| text.contains(&spell(old_root)))
+    else {
+        assert!(
+            !text.contains("url ="),
+            "{}: unrecognised remote path in\n{text}",
+            config.display()
+        );
+        return;
+    };
+    fs::write(config, text.replace(&spell(old_root), &spell(new_root))).unwrap();
 }
 
 pub fn configure_git_user(path: &Path) {
@@ -265,9 +362,13 @@ sleep {seconds}
 }
 
 /// A pre-push hook that records how many pushes were in flight at once, so a
-/// test can assert the pool never exceeded its limit.
+/// test can assert the pool never exceeded its limit. Each push waits until a
+/// second one is in flight (or every probed push has started), so a pool of two
+/// is seen running two at once without relying on timing.
 pub fn install_concurrency_probe_hook(repo: &Path, state: &Path) {
     fs::create_dir_all(state).unwrap();
+    let total = read_counter(state, "total") + 1;
+    fs::write(state.join("total"), format!("{total}\n")).unwrap();
     write_hook(
         repo,
         "pre-push",
@@ -276,19 +377,41 @@ pub fn install_concurrency_probe_hook(repo: &Path, state: &Path) {
 set -eu
 state={state}
 lock="$state/lock"
-enter() {{
+lock() {{
   # The shell's noclobber create is atomic. uutils `mkdir` (Ubuntu 26.04)
   # can report success to two processes creating the same directory.
   while ! (set -C; : > "$lock") 2>/dev/null; do sleep 0.01; done
+}}
+enter() {{
+  lock
   live=$(cat "$state/live" 2>/dev/null || echo 0)
   live=$((live + $1))
   printf '%s\n' "$live" > "$state/live"
   peak=$(cat "$state/peak" 2>/dev/null || echo 0)
   if [ "$live" -gt "$peak" ]; then printf '%s\n' "$live" > "$state/peak"; fi
+  if [ "$1" -gt 0 ]; then
+    entered=$(cat "$state/entered" 2>/dev/null || echo 0)
+    printf '%s\n' "$((entered + 1))" > "$state/entered"
+  fi
   rm -f "$lock"
 }}
+waiting() {{
+  lock
+  live=$(cat "$state/live")
+  entered=$(cat "$state/entered")
+  rm -f "$lock"
+  [ "$live" -lt 2 ] && [ "$entered" -lt "$(cat "$state/total")" ]
+}}
 enter 1
-sleep 0.3
+i=0
+while waiting; do
+  i=$((i + 1))
+  if [ "$i" -ge 1000 ]; then
+    echo "timed out waiting for a concurrent push" >&2
+    exit 42
+  fi
+  sleep 0.01
+done
 enter -1
 "#,
             state = shell_quote(&state.to_string_lossy())
@@ -447,35 +570,102 @@ pub fn isolated_git_config_global() -> String {
 /// assertions. Test-provided env is applied after, so a test can still set any
 /// of these deliberately.
 fn scrub_ambient_git_identity(command: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        let key = key.to_string_lossy();
+        if key.starts_with("GIT_AUTHOR_") || key.starts_with("GIT_COMMITTER_") {
+            command.env_remove(key.as_ref());
+        }
+    }
     command
-        .env_remove("GIT_AUTHOR_NAME")
-        .env_remove("GIT_AUTHOR_EMAIL")
-        .env_remove("GIT_COMMITTER_NAME")
-        .env_remove("GIT_COMMITTER_EMAIL")
         .env_remove("T3_ACTOR_SESSION")
         .env_remove("T3_ACTOR_LABEL")
         .env_remove("T3_ACTOR_EMAIL");
 }
 
-// KNIT_BUNDLE and KNIT_SESSION are removed everywhere: the test process may
-// itself run inside a knit bundle / agent session (dogfooding), and inherited
-// bundle targeting or ledger attribution would break hermetic assertions.
-// Test-provided env is applied after, so a test can still set either.
+/// A command for `program` (git, knit or a fixture) that sees none of the
+/// developer's or agent session's environment: config injected through
+/// `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS` (read before global config, so
+/// an isolated `GIT_CONFIG_GLOBAL` alone does not shield against it), system
+/// config, identity, editor, and the bundle/session a dogfooding run sits in.
+/// Forge retries do not sleep unless a test sets `KNIT_RETRY_BASE_MS` itself.
+pub fn hermetic(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env("KNIT_HOME", isolated_knit_home())
+        .env("GIT_CONFIG_GLOBAL", isolated_git_config_global())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_COUNT", "0")
+        .env("KNIT_RETRY_BASE_MS", "0")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_EDITOR")
+        .env_remove("KNIT_BUNDLE")
+        .env_remove("KNIT_SESSION")
+        .env_remove("ELECTRON_RUN_AS_NODE");
+    scrub_ambient_git_identity(&mut command);
+    command
+}
+
+/// The knit binary under test in `cwd`, hermetic, with `env` applied last so a
+/// test can still override any default (for example its own `KNIT_HOME`).
+pub fn knit_command<I, S>(cwd: &Path, args: I, env: &[(&str, &str)]) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut command = hermetic(env!("CARGO_BIN_EXE_knit"));
+    command.args(args).current_dir(cwd);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command
+}
+
+/// `knit_command` with `fake_bin` first on PATH and `var` naming the fake's state directory.
+fn knit_with_fake_bin_command<I, S>(
+    cwd: &Path,
+    args: I,
+    fake_bin: &Path,
+    var: &str,
+    fake_dir: &Path,
+    env: &[(&str, &str)],
+) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let old_path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(fake_bin.to_path_buf()).chain(std::env::split_paths(&old_path)),
+    )
+    .unwrap();
+    let mut command = knit_command(cwd, args, &[]);
+    command.env("PATH", path).env(var, fake_dir);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command
+}
+
+/// Run an expected failure: knit must exit with its user-facing error codes
+/// (1 for errors, 2 for usage errors), never a panic or a signal.
+pub fn expect_failure(mut command: Command) -> String {
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        matches!(output.status.code(), Some(1 | 2)) && !stderr.contains("panicked at"),
+        "expected a clean failure (exit 1 or 2), got {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+    format!("{stdout}{stderr}")
+}
+
 pub fn knit<I, S>(cwd: &Path, args: I) -> String
 where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_knit"));
-    command
-        .args(args)
-        .current_dir(cwd)
-        .env("KNIT_HOME", isolated_knit_home())
-        .env("GIT_CONFIG_GLOBAL", isolated_git_config_global())
-        .env_remove("KNIT_BUNDLE")
-        .env_remove("KNIT_SESSION");
-    scrub_ambient_git_identity(&mut command);
-    run(command)
+    run(knit_command(cwd, args, &[]))
 }
 
 pub fn knit_with_env<I, S>(cwd: &Path, args: I, env: &[(&str, &str)]) -> String
@@ -483,20 +673,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_knit"));
-    command
-        .args(args)
-        .current_dir(cwd)
-        .env("KNIT_HOME", isolated_knit_home())
-        .env("GIT_CONFIG_GLOBAL", isolated_git_config_global())
-        .env_remove("KNIT_BUNDLE")
-        .env_remove("KNIT_SESSION");
-    scrub_ambient_git_identity(&mut command);
-    // Test-provided env wins, so a test can still point KNIT_HOME at its own dir.
-    for (key, value) in env {
-        command.env(key, value);
-    }
-    run(command)
+    run(knit_command(cwd, args, env))
 }
 
 pub fn knit_fails<I, S>(cwd: &Path, args: I) -> String
@@ -504,22 +681,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_knit"));
-    command
-        .args(args)
-        .current_dir(cwd)
-        .env("KNIT_HOME", isolated_knit_home())
-        .env("GIT_CONFIG_GLOBAL", isolated_git_config_global())
-        .env_remove("KNIT_BUNDLE")
-        .env_remove("KNIT_SESSION");
-    scrub_ambient_git_identity(&mut command);
-    let output = command.output().unwrap();
-    assert!(!output.status.success());
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
+    expect_failure(knit_command(cwd, args, &[]))
 }
 
 pub fn knit_fails_with_env<I, S>(cwd: &Path, args: I, env: &[(&str, &str)]) -> String
@@ -527,25 +689,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_knit"));
-    command
-        .args(args)
-        .current_dir(cwd)
-        .env("KNIT_HOME", isolated_knit_home())
-        .env("GIT_CONFIG_GLOBAL", isolated_git_config_global())
-        .env_remove("KNIT_BUNDLE")
-        .env_remove("KNIT_SESSION");
-    scrub_ambient_git_identity(&mut command);
-    for (key, value) in env {
-        command.env(key, value);
-    }
-    let output = command.output().unwrap();
-    assert!(!output.status.success());
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
+    expect_failure(knit_command(cwd, args, env))
 }
 
 pub fn knit_with_fake_gh<I, S>(cwd: &Path, args: I, fake_bin: &Path, fake_gh_dir: &Path) -> String
@@ -567,26 +711,14 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let old_path = std::env::var_os("PATH").unwrap_or_default();
-    let path = std::env::join_paths(
-        std::iter::once(fake_bin.to_path_buf()).chain(std::env::split_paths(&old_path)),
-    )
-    .unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_knit"));
-    command
-        .args(args)
-        .current_dir(cwd)
-        .env("KNIT_HOME", isolated_knit_home())
-        .env("GIT_CONFIG_GLOBAL", isolated_git_config_global())
-        .env_remove("KNIT_BUNDLE")
-        .env_remove("KNIT_SESSION")
-        .env("PATH", path)
-        .env("GH_FAKE_DIR", fake_gh_dir);
-    scrub_ambient_git_identity(&mut command);
-    for (key, value) in env {
-        command.env(key, value);
-    }
-    run(command)
+    run(knit_with_fake_bin_command(
+        cwd,
+        args,
+        fake_bin,
+        "GH_FAKE_DIR",
+        fake_gh_dir,
+        env,
+    ))
 }
 
 /// The command `knit_with_fake_gh_env` runs, for tests that drive the
@@ -661,32 +793,14 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let old_path = std::env::var_os("PATH").unwrap_or_default();
-    let path = std::env::join_paths(
-        std::iter::once(fake_bin.to_path_buf()).chain(std::env::split_paths(&old_path)),
-    )
-    .unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_knit"));
-    command
-        .args(args)
-        .current_dir(cwd)
-        .env("KNIT_HOME", isolated_knit_home())
-        .env("GIT_CONFIG_GLOBAL", isolated_git_config_global())
-        .env_remove("KNIT_BUNDLE")
-        .env_remove("KNIT_SESSION")
-        .env("PATH", path)
-        .env("GH_FAKE_DIR", fake_gh_dir);
-    scrub_ambient_git_identity(&mut command);
-    for (key, value) in env {
-        command.env(key, value);
-    }
-    let output = command.output().unwrap();
-    assert!(!output.status.success());
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
+    expect_failure(knit_with_fake_bin_command(
+        cwd,
+        args,
+        fake_bin,
+        "GH_FAKE_DIR",
+        fake_gh_dir,
+        env,
+    ))
 }
 
 pub fn knit_with_fake_forge<I, S>(
@@ -700,23 +814,9 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let old_path = std::env::var_os("PATH").unwrap_or_default();
-    let path = std::env::join_paths(
-        std::iter::once(fake_bin.to_path_buf()).chain(std::env::split_paths(&old_path)),
-    )
-    .unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_knit"));
-    command
-        .args(args)
-        .current_dir(cwd)
-        .env("KNIT_HOME", isolated_knit_home())
-        .env("GIT_CONFIG_GLOBAL", isolated_git_config_global())
-        .env_remove("KNIT_BUNDLE")
-        .env_remove("KNIT_SESSION")
-        .env("PATH", path)
-        .env("FORGE_FAKE_DIR", fake_dir);
+    let mut command =
+        knit_with_fake_bin_command(cwd, args, fake_bin, "FORGE_FAKE_DIR", fake_dir, &[]);
     scrub_ambient_forge_env(&mut command);
-    scrub_ambient_git_identity(&mut command);
     for (key, value) in env {
         command.env(key, value);
     }
@@ -749,9 +849,8 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let mut command = Command::new("git");
+    let mut command = hermetic("git");
     command.args(args).current_dir(cwd);
-    scrub_ambient_git_identity(&mut command);
     run(command)
 }
 
@@ -760,9 +859,8 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let mut command = Command::new("git");
+    let mut command = hermetic("git");
     command.args(args).current_dir(cwd);
-    scrub_ambient_git_identity(&mut command);
     command.stdout(Stdio::null()).stderr(Stdio::null());
     command.status().unwrap().success()
 }
@@ -2389,18 +2487,11 @@ pub fn knit_split_output(
     args: &[&str],
     env: &[(&str, &str)],
 ) -> (String, String, bool) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_knit"));
+    let mut command = knit_command(cwd, args, &[]);
     command
-        .args(args)
-        .current_dir(cwd)
-        .env("KNIT_HOME", isolated_knit_home())
-        .env("GIT_CONFIG_GLOBAL", isolated_git_config_global())
-        .env_remove("KNIT_BUNDLE")
-        .env_remove("KNIT_SESSION")
         .env_remove("KNIT_REMOTE_URL")
         .env_remove("KNIT_REMOTE_TOKEN")
         .env_remove("KNIT_REMOTE_HOSTED_TOKEN");
-    scrub_ambient_git_identity(&mut command);
     for (key, value) in env {
         command.env(key, value);
     }
