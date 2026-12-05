@@ -180,7 +180,7 @@ pub(crate) fn is_valid_branch(value: &str) -> bool {
         return false;
     }
     let refname = format!("refs/heads/{value}");
-    std::process::Command::new("git")
+    crate::git::git_command(std::path::Path::new("."))
         .args(["check-ref-format", "--allow-onelevel", &refname])
         .output()
         .map(|out| out.status.success())
@@ -583,7 +583,7 @@ fn transfer_info_attributes(root: &Path, tmp: &Path) -> Result<()> {
 impl SimulationTemp {
     fn new(root: &Path) -> Result<Self> {
         let dir = std::env::temp_dir().join(super::runtime::unique_id("knit-merge-sim"));
-        let output = std::process::Command::new("git")
+        let output = crate::git::git_command(Path::new("."))
             .args([
                 "clone",
                 "--quiet",

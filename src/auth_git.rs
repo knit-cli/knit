@@ -820,11 +820,7 @@ fn exact_target(remote: &str) -> Result<(&'static str, String, String)> {
 }
 
 fn raw_git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .ok()?;
+    let output = crate::git::git_command(cwd).args(args).output().ok()?;
     output
         .status
         .success()
@@ -1053,9 +1049,8 @@ mod tests {
             ("emptyAuth", "false"),
             ("proactiveAuth", "basic"),
         ] {
-            let mut command = Command::new("git");
+            let mut command = crate::git::git_command(&std::env::temp_dir());
             command
-                .current_dir(std::env::temp_dir())
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env(
                     "GIT_CONFIG_GLOBAL",
@@ -1159,14 +1154,11 @@ mod tests {
             "url.https://github.com/org/repo.git.insteadOf=https://github.com/org/repo.git";
         let inherited = "url.ssh://git@github.com/.insteadOf=https://github.com/";
         let resolved_url = |config: &[&str]| {
-            let mut command = Command::new("git");
-            command
-                .current_dir(std::env::temp_dir())
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env(
-                    "GIT_CONFIG_GLOBAL",
-                    std::env::temp_dir().join("knit-nonexistent-global-config"),
-                );
+            let mut command = crate::git::git_command(&std::env::temp_dir());
+            command.env("GIT_CONFIG_NOSYSTEM", "1").env(
+                "GIT_CONFIG_GLOBAL",
+                std::env::temp_dir().join("knit-nonexistent-global-config"),
+            );
             for entry in config {
                 command.arg("-c").arg(entry);
             }
@@ -1265,8 +1257,7 @@ mod tests {
         let file = directory.join("rendered.inc");
         fs::write(&file, &content).unwrap();
         let read = |args: &[&str]| {
-            let output = Command::new("git")
-                .current_dir(&directory)
+            let output = crate::git::git_command(&directory)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", directory.join("nonexistent"))
                 .arg("config")
@@ -1332,8 +1323,7 @@ mod tests {
         );
         // A repository URL without a Knit selection gets no section at all:
         // its inherited (for example ambient) credentials stay in charge.
-        let unrelated = Command::new("git")
-            .current_dir(&directory)
+        let unrelated = crate::git::git_command(&directory)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", directory.join("nonexistent"))
             .arg("config")
