@@ -3,7 +3,7 @@
 //! the same remote/token resolution as `knit clone`, so a driver (like ivaldi)
 //! can discover what it may clone before cloning it.
 
-use super::client::request_json;
+use super::client::SyncClient;
 use super::clone::resolve_remote_for_clone_classified;
 use super::{print_json_error_envelope, RemoteErrorKind, RemoteOwnerSummary};
 use crate::output as out;
@@ -89,9 +89,9 @@ fn fetch_remote_projects(
             "No remote token configured. Set KNIT_REMOTE_<NAME>_TOKEN or KNIT_REMOTE_TOKEN, or run `knit remote token <name> <token>`.",
         )
         .map_err(|error| (RemoteErrorKind::NoToken, error))?;
-    let projects: Vec<RemoteProjectListItem> =
-        request_json(&remote, &token, "GET", "/projects", None)
-            .map_err(|error| (RemoteErrorKind::Http, error))?;
+    let projects: Vec<RemoteProjectListItem> = SyncClient::new(&remote_name, &remote, Some(token))
+        .request_json("GET", "/projects", None)
+        .map_err(|error| (RemoteErrorKind::Http, error))?;
     Ok(RemoteProjectsDocument {
         remote: remote_name,
         url: remote.url,

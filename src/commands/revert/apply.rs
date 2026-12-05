@@ -11,7 +11,7 @@ use crate::model::{
 };
 use crate::output as out;
 use crate::providers::{self, pr_number_from_url, PrTarget, PullRequest};
-use crate::store::{load_effective_config, save_active_bundle, ActiveBundle};
+use crate::store::{load_effective_config, save_active_bundle, write_json, ActiveBundle};
 use crate::time::now_iso;
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -138,7 +138,7 @@ pub(super) fn apply_local_revert(
 
 pub(super) fn apply_provider_revert(
     active: &mut ActiveBundle,
-    plan: &RevertPlan,
+    mut plan: RevertPlan,
     path: PathBuf,
     landing_next: bool,
 ) -> Result<()> {
@@ -149,15 +149,39 @@ pub(super) fn apply_provider_revert(
             items.push((repo_plan.repo_id.clone(), selector.to_string()));
         }
     }
-
-    create_provider_revert_prs(
-        active,
-        plan.provider.as_deref(),
-        &plan.target_node_id,
-        &plan.target_message,
-        &items,
-    )?;
-    let _ = fs::remove_file(path);
+    let group_id = match &plan.group_id {
+        Some(group_id) => group_id.clone(),
+        None => {
+            let group_id = revert_group_id();
+            plan.group_id = Some(group_id.clone());
+            write_json(&path, &plan)?;
+            group_id
+        }
+    };
+    let bundle_flag = if plan.target_node_type == "feature.landed" {
+        format!("--bundle {} ", plan.bundle_id)
+    } else {
+        String::new()
+    };
+    let batch = RevertBatch {
+        provider: plan.provider.clone(),
+        target_node_id: plan.target_node_id.clone(),
+        target_message: plan.target_message.clone(),
+        items,
+        group_id,
+        continue_with: format!(
+            "knit {bundle_flag}revert {} --apply{}",
+            plan.target_ref,
+            if landing_next { " --land" } else { "" }
+        ),
+        progress_file: Some(path.clone()),
+    };
+    let mut opened = std::mem::take(&mut plan.opened_reviews);
+    open_provider_reverts(active, &batch, &mut opened, &mut |opened| {
+        plan.opened_reviews = opened.clone();
+        write_json(&path, &plan)
+    })?;
+    let _ = fs::remove_file(&path);
     if plan.target_node_type == "feature.landed" {
         reopen_for_revert_landing(active, landing_next)?;
     }
@@ -208,24 +232,56 @@ struct OpenedRevert {
     summary: std::result::Result<PullRequest, String>,
 }
 
+/// One provider revert: every repository's review into its base, recorded
+/// as a single `pr.revert` node once all of them are open.
+struct RevertBatch {
+    provider: Option<String>,
+    target_node_id: String,
+    target_message: String,
+    /// Each repo id with the merged review's selector (URL).
+    items: Vec<(String, String)>,
+    group_id: String,
+    /// The command that opens the reviews still missing after a failure.
+    continue_with: String,
+    /// Where the reviews opened so far are kept between runs.
+    progress_file: Option<PathBuf>,
+}
+
 fn open_revert_review(
     active: &ActiveBundle,
-    provider: Option<&str>,
-    target_node_id: &str,
-    group_id: &str,
+    batch: &RevertBatch,
     repo_id: &str,
     selector: &str,
+    recorded: Option<&str>,
 ) -> Result<OpenedRevert> {
     let (repo_index, target, forge) =
-        provider_revert_context(active, provider, repo_id, Some(selector))?;
+        provider_revert_context(active, batch.provider.as_deref(), repo_id, Some(selector))?;
     let repo = &active.bundle.repos[repo_index];
     let title = format!("Revert {} ({})", active.bundle.title, repo_id);
-    let body = format!(
-        "Reverts {selector}\n\nKnit-Reverts: {target_node_id}\nKnit-Group: {group_id}\nKnit-Bundle: {}",
-        active.bundle.id
-    );
-    let (url, review_target) =
-        super::create_review(forge.as_ref(), &target, repo, selector, &title, &body)?;
+    // A recorded review someone closed since is not a revert any more.
+    let recorded = recorded.filter(|url| {
+        forge
+            .view(&target, url)
+            .map_or(true, |review| !super::review::is_closed(&review))
+    });
+    let (url, review_target) = match recorded {
+        Some(url) => (url.to_string(), target.clone()),
+        None => {
+            let body = format!(
+                "Reverts {selector}\n\nKnit-Reverts: {}\nKnit-Group: {}\nKnit-Bundle: {}",
+                batch.target_node_id, batch.group_id, active.bundle.id
+            );
+            super::create_review(
+                forge.as_ref(),
+                &target,
+                repo,
+                selector,
+                &title,
+                &body,
+                &batch.target_node_id,
+            )?
+        }
+    };
     let summary = match forge.view(&review_target, &url) {
         Ok(summary) => Ok(summary),
         Err(error) if review_target.contribution.is_some() => Err(format!(
@@ -262,8 +318,8 @@ pub(super) fn elapsed(started: Instant) -> String {
 
 /// Create provider-side revert PRs for a group of merged PRs and record the
 /// `pr.revert` ledger node. `items` pairs each repo id with the merged PR's
-/// selector (URL). Shared by `knit revert --apply` (landed nodes) and
-/// `knit land rollback` (half-failed land runs). Returns the revert group id.
+/// selector (URL). Used by `knit land rollback`, which keeps no revert plan;
+/// a re-run adopts the reviews an earlier run opened. Returns the revert group id.
 pub(crate) fn create_provider_revert_prs(
     active: &mut ActiveBundle,
     provider: Option<&str>,
@@ -271,109 +327,176 @@ pub(crate) fn create_provider_revert_prs(
     target_message: &str,
     items: &[(String, String)],
 ) -> Result<String> {
-    let group_id = revert_group_id();
-    let created_at = now_iso();
-    let logical_message = format!("Revert {target_message}");
-    let mut repo_ids = BTreeSet::new();
-    let mut publication_urls = BTreeSet::new();
-    let mut reverted_reviews = BTreeMap::new();
-    let mut failures = Vec::new();
+    let batch = RevertBatch {
+        provider: provider.map(str::to_owned),
+        target_node_id: target_node_id.to_owned(),
+        target_message: target_message.to_owned(),
+        items: items.to_vec(),
+        group_id: revert_group_id(),
+        continue_with: format!("knit --bundle {} land rollback --apply", active.bundle.id),
+        progress_file: None,
+    };
+    open_provider_reverts(active, &batch, &mut BTreeMap::new(), &mut |_| Ok(()))?;
+    Ok(batch.group_id)
+}
 
+/// Open the reviews missing from `opened`, `record` each, then write the ledger once all are open.
+fn open_provider_reverts(
+    active: &mut ActiveBundle,
+    batch: &RevertBatch,
+    opened: &mut BTreeMap<String, String>,
+    record: &mut dyn FnMut(&BTreeMap<String, String>) -> Result<()>,
+) -> Result<()> {
+    let provider = batch.provider.as_deref();
     // Resolve every repository before any review exists, so a repository
     // Knit cannot reach stops the whole revert instead of leaving it partial.
-    for (repo_id, selector) in items {
+    for (repo_id, selector) in &batch.items {
         provider_revert_context(active, provider, repo_id, Some(selector))?;
     }
 
     let started = Instant::now();
     let limit = crate::parallel::forge_jobs()?.min(crate::parallel::git_jobs()?);
-    let jobs: Vec<(usize, &(String, String))> = items.iter().enumerate().collect();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let mut outcomes: Vec<(usize, Result<OpenedRevert>)> = std::thread::scope(|scope| {
-        let shared: &ActiveBundle = active;
-        let group_id = group_id.as_str();
-        crate::parallel::spawn_bounded(scope, &jobs, limit, move |&(position, item)| {
-            let (repo_id, selector) = item;
-            let result = open_revert_review(
-                shared,
-                provider,
-                target_node_id,
-                group_id,
-                repo_id,
-                selector,
-            );
-            // The receiver outlives every worker; a send cannot fail.
-            let _ = tx.send((position, result));
-        });
-        rx.iter().collect()
-    });
-    outcomes.sort_by_key(|(position, _)| *position);
+    let jobs: Vec<(usize, &(String, String), Option<String>)> = batch
+        .items
+        .iter()
+        .enumerate()
+        .map(|(position, item)| (position, item, opened.get(&item.0).cloned()))
+        .collect();
+    let mut record_failure = None;
+    let shared: &ActiveBundle = active;
+    let results = crate::parallel::fan_out(
+        &jobs,
+        limit,
+        |(_, (repo_id, _), _)| repo_id.clone(),
+        |(_, (repo_id, selector), recorded)| {
+            open_revert_review(shared, batch, repo_id, selector, recorded.as_deref())
+        },
+        |(position, _, _), result| {
+            if let Ok(OpenedRevert {
+                summary: Ok(summary),
+                ..
+            }) = result
+            {
+                let repo_id = &batch.items[*position].0;
+                if opened.get(repo_id) != Some(&summary.url) {
+                    opened.insert(repo_id.clone(), summary.url.clone());
+                    if let Err(error) = record(opened) {
+                        record_failure.get_or_insert(error);
+                    }
+                }
+            }
+        },
+    );
+    let outcomes: Vec<(usize, Result<OpenedRevert>)> = jobs
+        .iter()
+        .map(|(position, _, _)| *position)
+        .zip(results)
+        .collect();
 
-    let mut opened = 0;
+    let mut summaries = Vec::new();
+    let mut failures = Vec::new();
     for (position, outcome) in outcomes {
-        let (repo_id, selector) = &items[position];
-        let opened_revert = match outcome {
-            Ok(opened_revert) => opened_revert,
-            Err(error) => {
-                failures.push(format!("{repo_id}: {error:#}"));
-                continue;
+        let (repo_id, selector) = &batch.items[position];
+        match outcome {
+            Ok(OpenedRevert {
+                repo_index,
+                forge_id,
+                contribution,
+                summary: Ok(summary),
+            }) => {
+                println!(
+                    "{}: {} {}",
+                    out::repo(repo_id),
+                    out::movement("revert PR"),
+                    summary.url
+                );
+                summaries.push((
+                    repo_id,
+                    selector,
+                    repo_index,
+                    forge_id,
+                    contribution,
+                    summary,
+                ));
             }
-        };
-        let summary = match opened_revert.summary {
-            Ok(summary) => summary,
-            Err(message) => {
-                failures.push(message);
-                continue;
+            Ok(OpenedRevert {
+                summary: Err(message),
+                ..
+            }) => failures.push(message),
+            Err(error) => failures.push(format!("{repo_id}: {error:#}")),
+        }
+    }
+    println!(
+        "Opened {} revert review{} in {}",
+        summaries.len(),
+        if summaries.len() == 1 { "" } else { "s" },
+        elapsed(started)
+    );
+    if let Some(error) = record_failure {
+        failures.push(format!("could not record the opened reviews: {error:#}"));
+    }
+
+    if !failures.is_empty() {
+        let mut message = format!(
+            "PR revert completed with failures: {} of {} repositories have a revert review.",
+            summaries.len(),
+            batch.items.len()
+        );
+        if !summaries.is_empty() {
+            message.push_str("\nOpened:");
+            for (repo_id, _, _, _, _, summary) in &summaries {
+                message.push_str(&format!("\n  {repo_id}: {}", summary.url));
             }
-        };
+        }
+        message.push_str("\nFailed:");
+        for failure in &failures {
+            message.push_str(&format!("\n  {failure}"));
+        }
+        match &batch.progress_file {
+            Some(path) => message.push_str(&format!(
+                "\nThe opened reviews are kept in {}. Run `{}` to open the rest; it reuses the reviews already open.",
+                path.display(),
+                batch.continue_with
+            )),
+            None => message.push_str(&format!(
+                "\nRun `{}` to open the rest; it reuses the reviews already open.",
+                batch.continue_with
+            )),
+        }
+        bail!(message);
+    }
+    if summaries.is_empty() {
+        bail!("PR revert produced no review objects.");
+    }
+
+    let mut repo_ids = BTreeSet::new();
+    let mut publication_urls = BTreeSet::new();
+    let mut reverted_reviews = BTreeMap::new();
+    for (repo_id, selector, repo_index, forge_id, contribution, summary) in summaries {
         // Compensation is a new contribution, not the original bundle
         // feature. Preserve its original identity and publication pins.
-        if !opened_revert.contribution {
-            let repo = active.bundle.repos[opened_revert.repo_index].clone();
-            let forge = providers::by_id(opened_revert.forge_id)
+        if !contribution {
+            let repo = active.bundle.repos[repo_index].clone();
+            let forge = providers::by_id(forge_id)
                 .with_context(|| format!("{repo_id}: unknown provider"))?;
             providers::upsert_publication(&mut active.bundle, &repo, forge.as_ref(), &summary);
             // Landing pins each review merge to the repo's recorded
             // head, so the revert review's own head becomes that pin.
             if let Some(head) = &summary.head_ref_oid {
-                active.bundle.repos[opened_revert.repo_index].head_sha = Some(head.clone());
+                active.bundle.repos[repo_index].head_sha = Some(head.clone());
             }
         }
         repo_ids.insert(repo_id.clone());
         publication_urls.insert(summary.url.clone());
         reverted_reviews.insert(repo_id.clone(), selector.clone());
-        opened += 1;
-        println!(
-            "{}: {} {}",
-            out::repo(repo_id),
-            out::movement("revert PR"),
-            summary.url
-        );
-    }
-    println!(
-        "Opened {opened} revert review{} in {}",
-        if opened == 1 { "" } else { "s" },
-        elapsed(started)
-    );
-
-    if !failures.is_empty() {
-        save_active_bundle(active)?;
-        bail!(
-            "PR revert completed with failures:\n{}",
-            failures.join("\n")
-        );
-    }
-    if publication_urls.is_empty() {
-        bail!("PR revert produced no review objects.");
     }
 
-    let provider = provider.unwrap_or("provider").to_string();
     active.bundle.nodes.push(BundleNode::pr_revert(
-        group_id.clone(),
-        created_at,
-        target_node_id.to_string(),
-        logical_message,
-        provider,
+        batch.group_id.clone(),
+        now_iso(),
+        batch.target_node_id.clone(),
+        format!("Revert {}", batch.target_message),
+        provider.unwrap_or("provider").to_string(),
         repo_ids.into_iter().collect(),
         publication_urls.into_iter().collect(),
         reverted_reviews,
@@ -385,9 +508,9 @@ pub(crate) fn create_provider_revert_prs(
     println!(
         "{} {}",
         out::heading("Recorded PR revert group"),
-        out::node(&group_id)
+        out::node(&batch.group_id)
     );
-    Ok(group_id)
+    Ok(())
 }
 
 /// Revert commits are authored with the git-config identity; refuse before
@@ -669,7 +792,7 @@ fn provider_target(
     );
 }
 
-fn repo_full_name_from_pr_url(selector: &str) -> Option<String> {
+pub(super) fn repo_full_name_from_pr_url(selector: &str) -> Option<String> {
     let path = selector
         .split_once("://")
         .and_then(|(_, rest)| rest.split_once('/').map(|(_, path)| path))?;

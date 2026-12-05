@@ -1466,7 +1466,7 @@ fn hosted_url_is_learned_before_pr_create_and_final_artifact_records_publication
     );
     assert_eq!(bundle["publications"].as_array().unwrap().len(), 1);
 
-    // The final artifact sync carried both the publication and the URL.
+    // The final artifact sync carried the publication.
     let bodies = artifact_bodies(&fake_dir, "venue-capacity");
     let last = bodies.last().unwrap();
     assert_eq!(
@@ -1474,10 +1474,7 @@ fn hosted_url_is_learned_before_pr_create_and_final_artifact_records_publication
         1,
         "{last}"
     );
-    assert_eq!(
-        last["payload"]["syncTargets"][0]["webUrl"],
-        json!(hosted_url)
-    );
+    assert!(last["payload"].get("syncTargets").is_none(), "{last}");
 
     // The body-sync edit keeps the link on top of the user's prose.
     let edited = fs::read_to_string(fake_dir.join("edit-backend.md")).unwrap();
@@ -1682,6 +1679,288 @@ fn artifact_publish_uses_the_persisted_web_url_without_remote_calls() {
             .any(|entry| entry == "bundle-upsert"),
         "{create}"
     );
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hung_forge_cli_is_stopped_and_the_rerun_adopts_its_review() {
+    let root = unique_temp_dir();
+    let (workspace, _feature) = one_repo_ready_to_publish(&root);
+    let fake_gh_dir = root.join("fake-gh");
+    let fake_bin = root.join("fake-bin");
+    write_fake_gh(&fake_bin, &fake_gh_dir);
+    fs::write(fake_gh_dir.join("create-hang-backend"), "").unwrap();
+
+    let started = std::time::Instant::now();
+    let output = knit_command_with_fake_gh(
+        &workspace,
+        ["publish", "create", "--github", "--no-sync", "--no-remote"],
+        &fake_bin,
+        &fake_gh_dir,
+        &[("KNIT_FORGE_CLI_TIMEOUT", "2"), ("KNIT_RETRY_BASE_MS", "0")],
+    )
+    .output()
+    .unwrap();
+    let elapsed = started.elapsed();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{text}");
+    // The fake would have answered after 30 seconds.
+    assert!(elapsed < std::time::Duration::from_secs(25), "{elapsed:?}");
+    assert!(text.contains("`gh pr create` for"), "{text}");
+    assert!(text.contains("timed out after 2s"), "{text}");
+    assert!(text.contains("may still have applied it"), "{text}");
+    // A write that timed out is not repeated.
+    assert_eq!(fake_gh_create_attempts(&fake_gh_dir, "backend"), 1);
+    for file in ["create-hang-backend.pid", "create-hang-backend.sleep"] {
+        let pid = fs::read_to_string(fake_gh_dir.join(file)).unwrap();
+        assert!(!process_alive(&pid), "{file} {pid} survived");
+    }
+
+    // The host stored the review before it stopped answering: the lock is
+    // free and the rerun adopts the review instead of creating another.
+    fs::remove_file(fake_gh_dir.join("create-hang-backend")).unwrap();
+    fake_gh_existing_after_create(&fake_gh_dir, "backend");
+    let rerun = knit_with_fake_gh_env(
+        &workspace,
+        ["publish", "create", "--github", "--no-sync", "--no-remote"],
+        &fake_bin,
+        &fake_gh_dir,
+        &[("KNIT_FORGE_CLI_TIMEOUT", "2")],
+    );
+    assert_eq!(
+        fake_gh_create_attempts(&fake_gh_dir, "backend"),
+        1,
+        "{rerun}"
+    );
+    let bundle = read_bundle(&workspace);
+    assert_eq!(
+        bundle["publications"][0]["url"].as_str(),
+        Some("https://github.com/acme/backend/pull/101")
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_takes_the_forge_cli_down_with_knit() {
+    let root = unique_temp_dir();
+    let (workspace, _feature) = one_repo_ready_to_publish(&root);
+    let fake_gh_dir = root.join("fake-gh");
+    let fake_bin = root.join("fake-bin");
+    write_fake_gh(&fake_bin, &fake_gh_dir);
+    fs::write(fake_gh_dir.join("create-hang-backend"), "").unwrap();
+
+    let mut child = knit_command_with_fake_gh(
+        &workspace,
+        ["publish", "create", "--github", "--no-sync", "--no-remote"],
+        &fake_bin,
+        &fake_gh_dir,
+        &[],
+    )
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .spawn()
+    .unwrap();
+    let sleep_file = fake_gh_dir.join("create-hang-backend.sleep");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while fs::read_to_string(&sleep_file).map_or(true, |pid| pid.trim().is_empty()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "gh pr create never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let sleeper = fs::read_to_string(&sleep_file).unwrap();
+    assert!(std::process::Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let status = child.wait().unwrap();
+    assert!(!status.success());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while process_alive(&sleeper) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(!process_alive(&sleeper), "the forge CLI outlived knit");
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_partial_publish_still_links_the_reviews_it_created() {
+    let root = unique_temp_dir();
+    let (_backend_remote, backend, _b) = init_remote_repo(&root, "backend");
+    let (_frontend_remote, frontend, _f) = init_remote_repo(&root, "frontend");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["bundle", "venue capacity"]);
+    knit(
+        &workspace,
+        [
+            "bundle",
+            "add",
+            backend.to_str().unwrap(),
+            frontend.to_str().unwrap(),
+        ],
+    );
+    for repo in ["backend", "frontend"] {
+        append_line(
+            &workspace.join(format!(".knit/worktrees/venue-capacity/{repo}/app.txt")),
+            "partial publish",
+        );
+    }
+    knit(&workspace, ["commit", "--all", "-m", "Partial publish"]);
+    let fake_gh_dir = root.join("fake-gh");
+    let fake_bin = root.join("fake-bin");
+    write_fake_gh(&fake_bin, &fake_gh_dir);
+    fake_gh_fail_create(
+        &fake_gh_dir,
+        "frontend",
+        "gh: Resource not accessible by integration (HTTP 403)",
+        false,
+    );
+
+    let create = knit_fails_with_fake_gh_env(
+        &workspace,
+        ["publish", "create", "--github", "--no-remote"],
+        &fake_bin,
+        &fake_gh_dir,
+        &[("KNIT_RETRY_BASE_MS", "0")],
+    );
+    assert!(create.contains("frontend: PR create failed"), "{create}");
+    assert!(
+        fake_gh_dir.join("edit-backend.md").exists(),
+        "the created review's body was not synced:\n{create}"
+    );
+    assert!(!fake_gh_dir.join("edit-frontend.md").exists());
+    assert!(
+        create.contains("the cross-links to the retried repos are added"),
+        "{create}"
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn live_status_reads_every_repo_at_once() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) = publish_two_repo_bundle(&root);
+    // Each `pr view` waits until both are in flight; a serial loop never meets.
+    fs::write(fake_gh_dir.join("view-rendezvous"), "2").unwrap();
+    let status = knit_with_fake_gh(
+        &workspace,
+        ["publish", "status", "--live"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    for repo in ["backend", "frontend"] {
+        assert!(
+            fake_gh_dir.join(format!("view-met-{repo}")).exists(),
+            "{repo} was read alone:\n{status}"
+        );
+    }
+    let backend = status.find("backend").unwrap();
+    let frontend = status.find("frontend").unwrap();
+    assert!(backend < frontend, "{status}");
+
+    for repo in ["backend", "frontend"] {
+        fs::remove_file(fake_gh_dir.join(format!("view-arrived-{repo}"))).unwrap();
+        fs::remove_file(fake_gh_dir.join(format!("view-met-{repo}"))).unwrap();
+    }
+    let check = knit_with_fake_gh(&workspace, ["land", "check"], &fake_bin, &fake_gh_dir);
+    for repo in ["backend", "frontend"] {
+        assert!(
+            fake_gh_dir.join(format!("view-met-{repo}")).exists(),
+            "{repo} was read alone:\n{check}"
+        );
+    }
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn artifact_publish_writes_the_reviews_it_opened_before_failing() {
+    let root = unique_temp_dir();
+    let (_backend_remote, backend, _) = init_remote_repo(&root, "backend");
+    let (_frontend_remote, frontend, _) = init_remote_repo(&root, "frontend");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["bundle", "artifact partial"]);
+    knit(
+        &workspace,
+        [
+            "bundle",
+            "add",
+            backend.to_str().unwrap(),
+            frontend.to_str().unwrap(),
+        ],
+    );
+    for repo in ["backend", "frontend"] {
+        append_line(
+            &workspace.join(format!(".knit/worktrees/artifact-partial/{repo}/app.txt")),
+            "artifact change",
+        );
+    }
+    knit(&workspace, ["commit", "--all", "-m", "Artifact change"]);
+    let artifact = workspace.join(".knit/bundles/artifact-partial.bundle.json");
+    let mut payload: Value = serde_json::from_str(&fs::read_to_string(&artifact).unwrap()).unwrap();
+    for repo in payload["repos"].as_array_mut().unwrap() {
+        let id = repo["id"].as_str().unwrap().to_string();
+        repo["remote"] = json!(format!("https://github.com/acme/{id}.git"));
+    }
+    fs::write(&artifact, serde_json::to_string_pretty(&payload).unwrap()).unwrap();
+    let fake_gh_dir = root.join("fake-gh");
+    let fake_bin = root.join("fake-bin");
+    write_fake_gh(&fake_bin, &fake_gh_dir);
+    fake_gh_fail_create(
+        &fake_gh_dir,
+        "frontend",
+        "gh: Bad credentials (HTTP 401)",
+        false,
+    );
+
+    let out = root.join("artifact-partial.out.bundle.json");
+    let create = knit_fails_with_fake_gh_env(
+        &root,
+        vec![
+            "publish".to_string(),
+            "create".to_string(),
+            "--github".to_string(),
+            "--from-artifact".to_string(),
+            artifact.to_string_lossy().to_string(),
+            "--out".to_string(),
+            out.to_string_lossy().to_string(),
+            "--no-push".to_string(),
+            "--no-sync".to_string(),
+        ],
+        &fake_bin,
+        &fake_gh_dir,
+        &[("KNIT_RETRY_BASE_MS", "0")],
+    );
+    assert!(create.contains("PR create failed"), "{create}");
+    assert!(
+        create.contains(&format!(
+            "re-run the same command with `--from-artifact {}`",
+            out.display()
+        )),
+        "{create}"
+    );
+
+    let published: Value = serde_json::from_str(
+        &fs::read_to_string(&out).unwrap_or_else(|_| panic!("no --out written:\n{create}")),
+    )
+    .unwrap();
+    let publications = published["publications"].as_array().unwrap();
+    assert_eq!(publications.len(), 1, "{published:#}");
+    assert_eq!(publications[0]["repoId"], "backend");
 
     fs::remove_dir_all(root).unwrap();
 }

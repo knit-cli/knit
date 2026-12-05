@@ -371,6 +371,10 @@ pub enum Commands {
         /// Pass --force to git worktree remove.
         #[arg(long)]
         force: bool,
+        /// With --archived --worktrees, also remove directories under
+        /// finished or deleted bundles that are not git checkouts.
+        #[arg(long)]
+        leftovers: bool,
     },
     /// Show status for all repos in the resolved bundle.
     Status {
@@ -1876,6 +1880,10 @@ pub enum LandCommand {
         /// Record a note with the acknowledgements.
         #[arg(long, requires = "acknowledge")]
         note: Option<String>,
+        /// Record what you found for a step Knit cannot decide, as
+        /// STEP=applied or STEP=absent, then continue. Repeat for more steps.
+        #[arg(long, value_name = "STEP=applied|absent")]
+        mark: Vec<String>,
         /// Emit the run receipt as JSON, including paused state.
         #[arg(long)]
         json: bool,
@@ -2031,7 +2039,7 @@ pub enum AuthCommand {
         /// An existing credential name.
         name: String,
     },
-    /// Show per-repository assignments. --check probes Git read access without modifying repositories.
+    /// Show per-repository assignments and refresh the plain-Git credential include in the project's checkouts. --check also probes Git read access and sets the exit code.
     Status {
         #[arg(long)]
         project: Option<String>,

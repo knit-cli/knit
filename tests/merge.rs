@@ -248,14 +248,14 @@ fn merge_fetch_push_status_and_target_locks_work() {
     .unwrap();
     knit(&workspace, ["commit", "--all", "-m", "Feature merge push"]);
 
-    fs::create_dir_all(workspace.join(".knit/locks")).unwrap();
-    fs::write(workspace.join(".knit/locks/merge-staging-backend.lock"), "").unwrap();
-    let locked = knit_fails(
+    let held = hold_knit_lock(&workspace.join(".knit/locks/merge-staging-backend.lock"));
+    let locked = knit_fails_with_env(
         &workspace,
         ["merge", "merge-push", "--into", "staging", "--fetch"],
+        &[("KNIT_LOCK_WAIT_SECONDS", "1")],
     );
-    assert!(locked.contains("Another Knit process"));
-    fs::remove_file(workspace.join(".knit/locks/merge-staging-backend.lock")).unwrap();
+    assert!(locked.contains("Gave up after 1s"), "{locked}");
+    drop(held);
 
     let merged = knit(
         &workspace,

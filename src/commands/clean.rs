@@ -9,10 +9,13 @@ use crate::store::{
 };
 use crate::time::now_iso;
 use anyhow::{bail, Context, Result};
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+// Command entry point: these arguments are the subcommand's flags.
+#[allow(clippy::too_many_arguments)]
 pub fn clean_generated(
     plans: bool,
     worktrees: bool,
@@ -21,9 +24,13 @@ pub fn clean_generated(
     land_runs: bool,
     all: bool,
     force: bool,
+    leftovers: bool,
 ) -> Result<()> {
     if all && (plans || worktrees || archived || merge_worktrees || land_runs) {
         bail!("Use either --all or specific clean targets, not both.");
+    }
+    if leftovers && !(archived && worktrees) {
+        bail!("--leftovers only applies to `knit clean --archived --worktrees --leftovers`.");
     }
     let clean_plans = all || plans;
     let clean_worktrees = all || worktrees;
@@ -41,7 +48,7 @@ pub fn clean_generated(
     }
     if clean_worktrees {
         if archived {
-            clean_archived_bundle_worktrees(force)?;
+            clean_archived_bundle_worktrees(force, leftovers)?;
         } else {
             let mut active = load_active_bundle_for_update()?;
             clean_worktrees_for_bundle(&mut active, force)?;
@@ -74,11 +81,18 @@ fn clean_revert_plans(active: &ActiveBundle) -> Result<()> {
 }
 
 pub(crate) fn clean_worktrees_for_bundle(active: &mut ActiveBundle, force: bool) -> Result<usize> {
+    clean_bundle_worktrees(active, force, true)
+}
+
+/// `strays` decides whether directories that are not git checkouts are
+/// handled here; `knit clean --archived` leaves them to its leftover sweep.
+fn clean_bundle_worktrees(active: &mut ActiveBundle, force: bool, strays: bool) -> Result<usize> {
     if active.bundle.repos.is_empty() {
         crate::human!("{}", out::muted("No repos are tracked in this bundle."));
         // Still sweep the container: a checkout for a repo that was since
         // removed from the bundle is exactly the leftover this catches.
-        let removed = clean_bundle_container_leftovers(&active.root, &active.bundle.id, force)?;
+        let removed =
+            clean_bundle_container_leftovers(&active.root, &active.bundle.id, force, strays)?;
         remove_bundle_worktree_container(&active.root, &active.bundle.id);
         return Ok(removed);
     }
@@ -135,6 +149,14 @@ pub(crate) fn clean_worktrees_for_bundle(active: &mut ActiveBundle, force: bool)
         }
 
         let repo_root = PathBuf::from(&repo.path);
+        if !is_checkout(&path) {
+            // Its checkout is gone; what is left is swept with the container.
+            repo.worktree_path = None;
+            if repo_root.exists() {
+                prune_git_worktrees(&repo_root);
+            }
+            continue;
+        }
         if !repo_root.exists() {
             failures.push(format!(
                 "{}: original repo path is missing, cannot run git worktree remove",
@@ -162,7 +184,7 @@ pub(crate) fn clean_worktrees_for_bundle(active: &mut ActiveBundle, force: bool)
         bail!("failed to clean worktrees:\n{}", failures.join("\n"));
     }
 
-    removed += clean_bundle_container_leftovers(&active.root, &active.bundle.id, force)?;
+    removed += clean_bundle_container_leftovers(&active.root, &active.bundle.id, force, strays)?;
     remove_bundle_worktree_container(&active.root, &active.bundle.id);
     remove_runtime_run_dir(&active.root, &active.bundle.id);
     Ok(removed)
@@ -176,7 +198,12 @@ pub(crate) fn clean_worktrees_for_bundle(active: &mut ActiveBundle, force: bool)
 /// worktrees are removed like any generated checkout (dirty ones need
 /// `force`); stray files are only discarded with `force`, since nothing
 /// else records them.
-fn clean_bundle_container_leftovers(root: &Path, bundle_id: &str, force: bool) -> Result<usize> {
+fn clean_bundle_container_leftovers(
+    root: &Path,
+    bundle_id: &str,
+    force: bool,
+    strays: bool,
+) -> Result<usize> {
     let dir = root.join(".knit/worktrees").join(bundle_id);
     if !dir.is_dir() {
         return Ok(0);
@@ -191,9 +218,7 @@ fn clean_bundle_container_leftovers(root: &Path, bundle_id: &str, force: bool) -
         .collect();
     entries.sort();
     for path in entries {
-        // A `.git` entry distinguishes a real checkout from stray files that
-        // merely sit inside a workspace that is itself a git repo.
-        if path.join(".git").exists() && crate::git::is_git_worktree(&path) {
+        if is_checkout(&path) {
             match remove_git_worktree_from_self(&path, force) {
                 Ok(()) => {
                     crate::human!(
@@ -208,6 +233,9 @@ fn clean_bundle_container_leftovers(root: &Path, bundle_id: &str, force: bool) -
                     path.display()
                 )),
             }
+            continue;
+        }
+        if !strays {
             continue;
         }
         if !force {
@@ -232,6 +260,12 @@ fn clean_bundle_container_leftovers(root: &Path, bundle_id: &str, force: bool) -
         bail!("failed to clean worktrees:\n{}", failures.join("\n"));
     }
     Ok(removed)
+}
+
+/// A `.git` entry distinguishes a real checkout from stray files that merely
+/// sit inside a workspace that is itself a git repo.
+fn is_checkout(path: &Path) -> bool {
+    path.join(".git").exists() && crate::git::is_git_worktree(path)
 }
 
 /// Clean one finished bundle's generated worktrees by artifact path,
@@ -357,6 +391,7 @@ fn remove_git_worktree(repo_root: &Path, worktree: &Path, force: bool) -> Result
         args.push(OsString::from("--force"));
     }
     args.push(worktree.as_os_str().to_os_string());
+    crate::auth_git::uninstall(worktree);
     if let Err(error) = git_output(repo_root, args) {
         finish_interrupted_removal(repo_root, worktree).map_err(|finish| match finish {
             Some(finish) => finish,
@@ -403,7 +438,7 @@ fn finish_interrupted_removal(
         }
     }
     Err(Some(anyhow::anyhow!(
-        "git removed the worktree but could not delete {}: a process is still writing into it (for example a dev server or file watcher). Stop it, then run `knit clean --archived --worktrees`. Last error: {}",
+        "git removed the worktree but could not delete {}: a process is still writing into it (for example a dev server or file watcher). Stop it, then run `knit clean --archived --worktrees --leftovers` (`knit clean --worktrees --force` while the bundle is open). Last error: {}",
         worktree.display(),
         last.map(|error| error.to_string()).unwrap_or_default()
     )))
@@ -488,21 +523,32 @@ fn remove_bundle_worktree_container(root: &Path, bundle_id: &str) {
     remove_empty_dirs(dir);
 }
 
-fn clean_archived_bundle_worktrees(force: bool) -> Result<()> {
+fn clean_archived_bundle_worktrees(force: bool, leftovers: bool) -> Result<()> {
     let cwd = std::env::current_dir().context("failed to read current directory")?;
     let root = find_knit_root(&cwd).context("No Knit workspace found.")?;
     let dir = root.join(".knit/bundles");
-    if !dir.exists() {
-        crate::human!("{}", out::muted("No bundles."));
-        return Ok(());
-    }
     let mut cleaned = 0usize;
-    for entry in fs::read_dir(&dir).with_context(|| format!("failed to read {}", dir.display()))? {
+    let mut failures = Vec::new();
+    let mut open = BTreeSet::new();
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries.collect::<Vec<_>>(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", dir.display()))
+        }
+    };
+    for entry in entries {
         let path = entry?.path();
         if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
             continue;
         }
-        let bundle: ChangeGroup = read_json(&path)?;
+        let bundle: ChangeGroup = match read_json(&path) {
+            Ok(bundle) => bundle,
+            Err(error) => {
+                eprintln!("skipped {}: {error:#}", path.display());
+                continue;
+            }
+        };
         let state = crate::commands::bundle::bundle_state(&bundle);
         // `Landed` is derived from the ledger and never written to the
         // artifact, so a landed bundle whose worktrees were kept (for example
@@ -512,18 +558,137 @@ fn clean_archived_bundle_worktrees(force: bool) -> Result<()> {
             state,
             BundleStatus::Closed | BundleStatus::Archived | BundleStatus::Landed
         ) {
+            open.insert(bundle.id.clone());
             continue;
         }
+        let id = bundle.id.clone();
         let mut active = ActiveBundle::unlocked(root.clone(), path.clone(), bundle);
-        clean_worktrees_for_bundle(&mut active, force)?;
+        // One bundle's dirty checkout must not stop the others being cleaned.
+        let result = clean_bundle_worktrees(&mut active, force, false);
         active.bundle.updated_at = now_iso();
         write_json(&path, &active.bundle)?;
+        if let Err(error) = result {
+            failures.push(format!("{id}: {error:#}"));
+        }
         cleaned += 1;
     }
-    if cleaned == 0 {
+    let swept = sweep_leftover_directories(&root, &open, leftovers)?;
+    if !failures.is_empty() {
+        bail!("{}", failures.join("\n"));
+    }
+    if cleaned == 0 && swept == 0 {
         crate::human!("{}", out::muted("No archived bundle worktrees to clean."));
     }
     Ok(())
+}
+
+/// Directories under `.knit/worktrees/<bundle>/` of bundles that are no longer
+/// open (finished, or whose artifact was deleted) that are not git checkouts.
+/// Git cannot say whether their files are still needed, so only empty ones
+/// are removed unless `remove` is set. Real checkouts are never touched.
+/// Returns how many directories were looked at.
+fn sweep_leftover_directories(root: &Path, open: &BTreeSet<String>, remove: bool) -> Result<usize> {
+    let worktrees = root.join(".knit/worktrees");
+    let mut containers: Vec<PathBuf> = match fs::read_dir(&worktrees) {
+        Ok(entries) => entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect(),
+        Err(_) => return Ok(0),
+    };
+    containers.sort();
+    let mut seen = 0usize;
+    let mut kept = 0usize;
+    for container in containers {
+        let Some(bundle_id) = container.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if open.contains(bundle_id) {
+            continue;
+        }
+        let mut dirs: Vec<PathBuf> = fs::read_dir(&container)
+            .with_context(|| format!("failed to read {}", container.display()))?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir() && !is_checkout(path))
+            .collect();
+        dirs.sort();
+        for path in dirs {
+            seen += 1;
+            let (files, bytes) = measure(&path);
+            if files == 0 {
+                fs::remove_dir_all(&path)
+                    .with_context(|| format!("failed to remove {}", path.display()))?;
+                crate::human!(
+                    "{} {}",
+                    out::movement("removed empty leftover directory"),
+                    out::path(path.display())
+                );
+            } else if remove {
+                fs::remove_dir_all(&path)
+                    .with_context(|| format!("failed to remove {}", path.display()))?;
+                crate::human!(
+                    "{} {} {}",
+                    out::movement("removed leftover directory"),
+                    out::path(path.display()),
+                    out::muted(contents(files, bytes))
+                );
+            } else {
+                kept += 1;
+                crate::human!(
+                    "{} {} {}",
+                    out::warn("leftover directory kept, not a git checkout:"),
+                    out::path(path.display()),
+                    out::muted(contents(files, bytes))
+                );
+            }
+        }
+        remove_bundle_worktree_container(root, bundle_id);
+    }
+    if kept > 0 {
+        crate::human!(
+            "Nothing records what is in {}. When none of it is needed, remove {} with `knit clean --archived --worktrees --leftovers`.",
+            if kept == 1 { "this directory" } else { "these directories" },
+            if kept == 1 { "it" } else { "them" }
+        );
+    }
+    Ok(seen)
+}
+
+/// Files under `path` and their total size, without following symlinks.
+fn measure(path: &Path) -> (u64, u64) {
+    let mut files = 0;
+    let mut bytes = 0;
+    let Ok(entries) = fs::read_dir(path) else {
+        return (files, bytes);
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            let (inner_files, inner_bytes) = measure(&entry.path());
+            files += inner_files;
+            bytes += inner_bytes;
+        } else {
+            files += 1;
+            bytes += entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+        }
+    }
+    (files, bytes)
+}
+
+fn contents(files: u64, bytes: u64) -> String {
+    let size = match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{:.1} KiB", bytes as f64 / 1024.0),
+        _ => format!("{:.1} MiB", bytes as f64 / 1_048_576.0),
+    };
+    format!(
+        "({files} file{}, {size})",
+        if files == 1 { "" } else { "s" }
+    )
 }
 
 fn clean_merge_worktrees_for_completed_runs(force: bool) -> Result<()> {

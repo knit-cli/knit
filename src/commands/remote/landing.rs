@@ -1,17 +1,14 @@
 //! Versioned landing plan transport. Edits use ancestry, never last-write-wins.
 //! Runtime ownership tokens are local private state, not part of synced plans.
 
-use super::client::{
-    effective_workspace_config, request, request_json, resolve_project_id, resolve_remote,
-    resolve_token,
-};
-use crate::model::{KnitConfig, KnitRemote};
+use super::client::{effective_workspace_config, resolve_project_id, resolve_remote, SyncClient};
+use crate::model::KnitConfig;
 use crate::store::{read_json, write_json};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -128,19 +125,14 @@ fn install_recipes(root: &Path, index: &mut SyncIndex, remote: RecipeRecord) -> 
     Ok(true)
 }
 
-fn push_recipes(
-    root: &Path,
-    index: &mut SyncIndex,
-    remote: &KnitRemote,
-    token: &str,
-) -> Result<()> {
+fn push_recipes(root: &Path, index: &mut SyncIndex, client: &SyncClient) -> Result<()> {
     let (_, landing) = local_recipes(root, &index.project)?;
     let hash = document_hash(&landing);
     if index.recipe_hash.as_ref() == Some(&hash) {
         return Ok(());
     }
     let path = format!("/projects/{}/landing-recipes", index.project);
-    let current: RecipeRecord = request_json(remote, token, "GET", &path, None)?;
+    let current: RecipeRecord = client.request_json("GET", &path, None)?;
     if document_hash(&current.landing) != current.hash {
         bail!("Invalid remote recipe hash");
     }
@@ -149,9 +141,7 @@ fn push_recipes(
         return Ok(());
     }
     let previous = index.recipe_hash.as_ref().context("Landing recipes have no shared sync ancestor. Pull --plans and reconcile the remote recipe candidate before pushing local recipe changes.")?;
-    let saved: RecipeRecord = request_json(
-        remote,
-        token,
+    let saved: RecipeRecord = client.request_json(
         "PUT",
         &path,
         Some(&json!({"landing":landing,"expectedHash":previous})),
@@ -854,28 +844,26 @@ pub(super) fn push_plans_scoped_at(
     {
         return Ok(());
     }
-    let remote = resolve_remote(config, remote_name)?;
-    let token = resolve_token(remote_name, remote)?;
-    push_recipes(root, &mut index, remote, &token)?;
+    let client = &SyncClient::resolve(config, remote_name)?;
+    push_recipes(root, &mut index, client)?;
     save(&index_path(root, &project, remote_name), &index)?;
     if payload.plans.is_empty() && payload.runs.is_empty() {
         return Ok(());
     }
     if !payload.plans.is_empty() {
-        super::push::add_missing_hosted_repos_for_landing(root, remote, &token, &project)?;
+        super::push::add_missing_hosted_repos_for_landing(root, client, &project)?;
     }
     let mut body = serde_json::to_value(&payload)?;
     if let Some(slug) = bundle_slug {
         body["bundleSlug"] = json!(slug);
     }
-    let _: Value = request_json(
-        remote,
-        &token,
-        "POST",
-        &format!("/projects/{project}/landing-artifacts"),
-        Some(&body),
-    )
-    .map_err(|error| hosted_project_hint(error, &project))?;
+    let _: Value = client
+        .request_json(
+            "POST",
+            &format!("/projects/{project}/landing-artifacts"),
+            Some(&body),
+        )
+        .map_err(|error| hosted_project_hint(error, &project))?;
     // The server commits the import atomically. Only record ancestry after it
     // accepts; a lost response is safe to retry by immutable content hash.
     for record in &payload.plans {
@@ -924,17 +912,57 @@ pub(super) fn pull_plans_scoped(
     bundle_slug: Option<&str>,
 ) -> Result<()> {
     let (root, config) = effective_workspace_config()?;
-    let _lock = crate::store::acquire_named_lock(&root, "landing-sync")?;
     let project = resolve_project_id(&root, &config, project)?;
-    let remote = resolve_remote(&config, remote_name)?;
-    let token = resolve_token(remote_name, remote)?;
-    let response = request(
-        remote,
-        &token,
+    let client = &SyncClient::resolve(&config, remote_name)?;
+    let only = bundle_slug.map(|slug| BTreeSet::from([slug.to_string()]));
+    pull_plans_from(
+        &root,
+        &project,
+        client,
+        required,
+        bundle_slug,
+        only.as_ref(),
+        None,
+    )
+}
+
+/// The landing plans and runs of `bundles` with one request, for a pull that
+/// walks many bundles. The project's recipes are only fetched when
+/// `remote_recipe_hash`, read from the project export, says they moved.
+pub(super) fn pull_bundle_plans(
+    root: &Path,
+    project: &str,
+    client: &SyncClient,
+    bundles: &BTreeSet<String>,
+    remote_recipe_hash: Option<&str>,
+) -> Result<()> {
+    pull_plans_from(
+        root,
+        project,
+        client,
+        false,
+        None,
+        Some(bundles),
+        remote_recipe_hash,
+    )
+}
+
+fn pull_plans_from(
+    root: &Path,
+    project: &str,
+    client: &SyncClient,
+    required: bool,
+    query_slug: Option<&str>,
+    only: Option<&BTreeSet<String>>,
+    remote_recipe_hash: Option<&str>,
+) -> Result<()> {
+    let remote_name = client.name.as_str();
+    let _lock = crate::store::acquire_named_lock(root, "landing-sync")?;
+    let response = client.request(
         "GET",
         &format!(
             "/projects/{project}/landing-artifacts{}",
-            bundle_slug
+            query_slug
                 .map(|slug| format!(
                     "?{}",
                     url::form_urlencoded::Serializer::new(String::new())
@@ -955,38 +983,43 @@ pub(super) fn pull_plans_scoped(
         return Ok(());
     }
     let mut artifacts: Artifacts = super::client::decode_response(response)?;
-    if let Some(slug) = bundle_slug {
-        artifacts.plans.retain(|r| r.bundle_slug == slug);
-        artifacts.runs.retain(|r| r.bundle_slug == slug);
+    if let Some(only) = only {
+        artifacts.plans.retain(|r| only.contains(&r.bundle_slug));
+        artifacts.runs.retain(|r| only.contains(&r.bundle_slug));
     }
-    let mut index = load_index(&root, &project, remote_name)?;
+    let mut index = load_index(root, project, remote_name)?;
     let mut errors = Vec::new();
-    let recipes: RecipeRecord = request_json(
-        remote,
-        &token,
-        "GET",
-        &format!("/projects/{project}/landing-recipes"),
-        None,
-    )?;
-    match install_recipes(&root, &mut index, recipes) {
-        Ok(true) => crate::commands::refresh_agents(Some(&project))?,
-        Ok(false) => (),
-        Err(error) => errors.push(error.to_string()),
+    let unchanged = match remote_recipe_hash {
+        Some(hash) if index.recipe_hash.as_deref() == Some(hash) => true,
+        Some(hash) if document_hash(&local_recipes(root, project)?.1) == hash => {
+            index.recipe_hash = Some(hash.to_string());
+            true
+        }
+        _ => false,
+    };
+    if !unchanged {
+        let recipes: RecipeRecord =
+            client.request_json("GET", &format!("/projects/{project}/landing-recipes"), None)?;
+        match install_recipes(root, &mut index, recipes) {
+            Ok(true) => crate::commands::refresh_agents(Some(project))?,
+            Ok(false) => (),
+            Err(error) => errors.push(error.to_string()),
+        }
     }
     // Newest first; older revisions are retained only in server history.
     let mut plans = artifacts.plans;
     plans.sort_by_key(|p| std::cmp::Reverse(p.revision));
     for record in &plans {
-        if let Err(error) = install_plan(&root, &mut index, record) {
+        if let Err(error) = install_plan(root, &mut index, record) {
             errors.push(error.to_string());
         }
     }
     for record in &artifacts.runs {
-        if let Err(error) = install_run(&root, &mut index, record) {
+        if let Err(error) = install_run(root, &mut index, record) {
             errors.push(error.to_string());
         }
     }
-    save(&index_path(&root, &project, remote_name), &index)?;
+    save(&index_path(root, project, remote_name), &index)?;
     if !errors.is_empty() {
         bail!(
             "Landing sync needs conflict resolution:\n{}",
@@ -1017,8 +1050,7 @@ pub(crate) struct LandingOwnership {
     root: PathBuf,
     project: String,
     remote_name: String,
-    remote: KnitRemote,
-    api_token: String,
+    client: SyncClient,
     id: String,
     token: String,
     file: PathBuf,
@@ -1026,23 +1058,12 @@ pub(crate) struct LandingOwnership {
 }
 
 fn private_save(path: &Path, value: &Value) -> Result<()> {
-    use std::io::Write;
     fs::create_dir_all(path.parent().context("ownership directory missing")?)?;
-    let mut options = fs::OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let temporary = path.with_extension(format!("{}.tmp", crate::ids::node_id("private")));
-    let mut file = options.open(&temporary)?;
-    file.write_all(serde_json::to_string(value)?.as_bytes())?;
-    file.sync_all()?;
-    fs::rename(&temporary, path)?;
-    #[cfg(unix)]
-    fs::File::open(path.parent().context("ownership directory missing")?)?.sync_all()?;
-    Ok(())
+    crate::store::atomic_write(
+        path,
+        serde_json::to_string(value)?.as_bytes(),
+        crate::store::WriteMode::Private,
+    )
 }
 
 /// Call only after acquiring the local environment lock. A synced plan must
@@ -1051,6 +1072,7 @@ pub(crate) fn claim_for_run(
     root: &Path,
     plan: &Value,
     prior_run: Option<&Value>,
+    run_path: &Path,
     recovering: bool,
 ) -> Result<Option<LandingOwnership>> {
     let _lock = crate::store::acquire_named_lock(root, "landing-sync")?;
@@ -1079,8 +1101,7 @@ pub(crate) fn claim_for_run(
         bail!("This plan is synchronized with multiple execution authorities. Select a single authority before landing.");
     }
     let index = authorities.into_values().next().expect("one authority");
-    let remote = resolve_remote(&config, &index.remote)?.clone();
-    let api_token = resolve_token(&index.remote, &remote)?;
+    let client = SyncClient::resolve(&config, &index.remote)?;
     let file = root
         .join(".knit/landing-ownership")
         .join(format!("{hash}.json"));
@@ -1106,24 +1127,14 @@ pub(crate) fn claim_for_run(
             // The retained token proves continuity of exclusion. First bind
             // this durable journal to that ownership, then request its new
             // intent. Never attest quiescence based merely on a dead parent.
-            let quiescent = run["steps"].as_array().is_some_and(|steps| {
-                steps.iter().all(|step| {
-                    step["status"] != "running"
-                        && (step["attribution"] != "uncertain" || step["quiesced"] == true)
-                        && !step["attempts"].as_array().is_some_and(|attempts| {
-                            attempts
-                                .iter()
-                                .any(|attempt| attempt["status"] == "running")
-                        })
-                })
-            });
-            if !quiescent {
-                bail!("Interrupted landing ownership remains held: reconcile outstanding processes and record quiescence before changing execution intent");
+            if !crate::commands::land::v2::run_is_quiescent(run) {
+                bail!(
+                    "Interrupted landing ownership remains held: a step of run {} may still be running or needs a decision.\n{}",
+                    run["id"],
+                    crate::commands::land::v2::next_line(run, run_path)
+                );
             }
-            let _: Value = request_json(
-                &remote,
-                &api_token,
-                "POST",
+            let _: Value = client.request_json("POST",
                 &format!("/projects/{}/landing-artifacts", index.project),
                 Some(
                     &json!({"plans":[], "runs":[{"bundleSlug":text(plan,"bundleId")?,"run":run}], "ownership":{"id":previous["id"],"token":previous["token"]}}),
@@ -1132,26 +1143,24 @@ pub(crate) fn claim_for_run(
             payload["quiescent"] = json!(true);
         }
     }
-    let lease: Value = request_json(
-        &remote,
-        &api_token,
-        "POST",
-        &format!("/projects/{}/landing-ownership", index.project),
-        Some(&payload),
-    )
-    .map_err(|error| hosted_project_hint(error, &index.project))?;
+    let lease: Value = client
+        .request_json(
+            "POST",
+            &format!("/projects/{}/landing-ownership", index.project),
+            Some(&payload),
+        )
+        .map_err(|error| hosted_project_hint(error, &index.project))?;
     let id = text(&lease, "id")?.to_string();
     let token = text(&lease, "token")?.to_string();
     private_save(
         &file,
-        &json!({"id": id, "token": token, "action":payload["action"], "runIdentity":payload["runIdentity"]}),
+        &json!({"id": id, "token": token, "action":payload["action"], "runIdentity":payload["runIdentity"], "bundleSlug": payload["bundleSlug"], "environment": payload["environment"], "planHash": crate::commands::land::v2::canonical_hash(plan)}),
     )?;
     Ok(Some(LandingOwnership {
         root: root.into(),
         project: index.project,
         remote_name: index.remote,
-        remote,
-        api_token,
+        client,
         id,
         token,
         file,
@@ -1165,17 +1174,45 @@ pub(crate) fn claim_for_run(
 /// execution authority refuses to record, which strands the lock for every
 /// later landing. The run the lock belongs to continues instead.
 pub(crate) fn held_run_for_plan(root: &Path, plan: &Value) -> Result<Option<PathBuf>> {
-    let file = root
-        .join(".knit/landing-ownership")
-        .join(format!("{}.json", document_hash(plan)));
-    if !file.exists() {
-        return Ok(None);
+    let dir = root.join(".knit/landing-ownership");
+    let exact = dir.join(format!("{}.json", document_hash(plan)));
+    let plan_hash = crate::commands::land::v2::canonical_hash(plan);
+    if exact.exists() {
+        let held: Value = read_json(&exact)?;
+        return match held_run(root, &held, &plan_hash, None)? {
+            Some(path) => Ok(Some(path)),
+            None => bail!(
+                "An earlier landing of this plan still holds the landing lock, but its run journal is not in {}. Continue it where it ran with `knit land resume --run <run.json>`.",
+                root.join(".knit/land-runs").display()
+            ),
+        };
     }
-    let held: Value = read_json(&file)?;
+    // `knit land plan --force` renames the lock with the plan; the run it
+    // belongs to is still this bundle's landing of the same destination.
+    for file in json_files(&dir, ".json")? {
+        let Ok(held) = read_json::<Value>(&file) else {
+            continue;
+        };
+        let hash = held["planHash"].as_str().unwrap_or_default();
+        if let Some(path) = held_run(root, &held, hash, Some(plan))? {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+/// The run a held lock belongs to: the run it is bound to, or else the
+/// earliest unfinished run of `plan_hash`. With `same_landing`, only a run of
+/// that plan's bundle and destination counts.
+fn held_run(
+    root: &Path,
+    held: &Value,
+    plan_hash: &str,
+    same_landing: Option<&Value>,
+) -> Result<Option<PathBuf>> {
     let bound = held["boundRun"]
         .as_str()
         .or_else(|| held["runIdentity"].as_str());
-    let plan_hash = crate::commands::land::v2::canonical_hash(plan);
     let mut candidates = Vec::new();
     for path in json_files(&root.join(".knit/land-runs"), ".run.json")? {
         let Ok(run) = read_json::<Value>(&path) else {
@@ -1183,9 +1220,13 @@ pub(crate) fn held_run_for_plan(root: &Path, plan: &Value) -> Result<Option<Path
         };
         let belongs = match bound {
             Some(id) => run["id"] == id,
-            None => run["planHash"] == plan_hash.as_str(),
+            None => !plan_hash.is_empty() && run["planHash"] == plan_hash,
         };
-        if belongs {
+        let same = same_landing.is_none_or(|plan| {
+            run["bundleId"] == plan["bundleId"]
+                && environment_key(&run["plan"]) == environment_key(plan)
+        });
+        if belongs && same {
             let finished = run["steps"]
                 .as_array()
                 .is_some_and(|steps| steps.iter().all(|step| step["status"] == "succeeded"));
@@ -1196,13 +1237,7 @@ pub(crate) fn held_run_for_plan(root: &Path, plan: &Value) -> Result<Option<Path
     // Without a recorded binding, the earliest unfinished run is the one the
     // lock was taken for; later fresh runs of the same plan never bound it.
     candidates.sort();
-    match candidates.into_iter().next() {
-        Some((_, _, path)) => Ok(Some(path)),
-        None => bail!(
-            "An earlier landing of this plan still holds the landing lock, but its run journal is not in {}. Continue it where it ran with `knit land resume --run <run.json>`.",
-            root.join(".knit/land-runs").display()
-        ),
-    }
+    Ok(candidates.into_iter().next().map(|(_, _, path)| path))
 }
 
 /// Persist receipts even on failure. Release only after the executor confirms
@@ -1215,9 +1250,7 @@ pub(crate) fn finish_for_plan(
     let Some(lease) = ownership else {
         return Ok(());
     };
-    let _: Value = request_json(
-        &lease.remote,
-        &lease.api_token,
+    let _: Value = lease.client.request_json(
         "POST",
         &format!("/projects/{}/landing-artifacts", lease.project),
         Some(
@@ -1247,9 +1280,7 @@ pub(crate) fn finish_for_plan(
         private_save(&lease.file, &held)?;
     }
     if release {
-        let response = request(
-            &lease.remote,
-            &lease.api_token,
+        let response = lease.client.request(
             "DELETE",
             &format!("/projects/{}/landing-ownership/{}", lease.project, lease.id),
             Some(&json!({"token":lease.token,"quiescent":true})),
@@ -1329,6 +1360,37 @@ mod tests {
         let (root, plan) = held_fixture(&[], Some(json!({"id": "lock", "token": "t"})));
         let error = held_run_for_plan(&root, &plan).unwrap_err().to_string();
         assert!(error.contains("knit land resume --run"), "{error}");
+    }
+
+    #[test]
+    fn a_regenerated_plan_still_finds_the_run_that_holds_its_lock() {
+        let (root, plan) = held_fixture(
+            &[("a", "failed", "2026-10-09T07:48:00Z")],
+            Some(json!({
+                "id": "lock",
+                "token": "t",
+                "action": "apply",
+                "bundleSlug": "demo",
+                "planHash": crate::commands::land::v2::canonical_hash(
+                    &json!({"id": "land-plan", "bundleId": "demo", "steps": []})
+                ),
+            })),
+        );
+        let path = root.join(".knit/land-runs/land-demo-a.run.json");
+        let mut run: Value = read_json(&path).unwrap();
+        run["bundleId"] = json!("demo");
+        run["plan"] = plan.clone();
+        fs::write(&path, run.to_string()).unwrap();
+        let regenerated =
+            json!({"id": "land-plan", "bundleId": "demo", "steps": [{"id": "deploy"}]});
+        let held = held_run_for_plan(&root, &regenerated).unwrap().unwrap();
+        assert!(held.ends_with("land-demo-a.run.json"));
+
+        let other_bundle = json!({"id": "land-plan", "bundleId": "other", "steps": []});
+        assert_eq!(held_run_for_plan(&root, &other_bundle).unwrap(), None);
+        let other_lane =
+            json!({"id": "land-plan", "bundleId": "demo", "lane": "staging", "steps": []});
+        assert_eq!(held_run_for_plan(&root, &other_lane).unwrap(), None);
     }
 
     fn temp() -> PathBuf {

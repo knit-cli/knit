@@ -108,7 +108,20 @@ pub(crate) fn project_fingerprint(value: &Value) -> String {
     canonical_hash(&json!({"id":value["id"],"landing":value["landing"],"repos":repos}))
 }
 
-pub(super) fn strings(v: &Value) -> Vec<String> {
+/// A sync remote's project may list repositories the planning workspace never
+/// set up; the plan was made without them, so they do not make it stale.
+fn project_as_planned(project: &Value, plan: &Value) -> Value {
+    let mut planned = project.clone();
+    if let (Some(known), Some(repos)) = (
+        plan["recipeRepos"].as_array(),
+        planned["repos"].as_array_mut(),
+    ) {
+        repos.retain(|repo| known.contains(&repo["id"]));
+    }
+    planned
+}
+
+pub(crate) fn strings(v: &Value) -> Vec<String> {
     v.as_array()
         .map(|a| {
             a.iter()
@@ -745,7 +758,11 @@ pub(crate) fn validation(plan: &Value, bundle: Option<&Value>, project: Option<&
                     bail!("saved repository identities differ from project/bundle");
                 }
             }
-            if v2 && plan["projectFingerprint"] != project_fingerprint(project) {
+            if v2
+                && plan["projectFingerprint"] != project_fingerprint(project)
+                && plan["projectFingerprint"]
+                    != project_fingerprint(&project_as_planned(project, plan))
+            {
                 bail!("stale project fingerprint");
             }
         }

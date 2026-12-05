@@ -16,7 +16,7 @@ use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Instant;
 
 /// The `pr.revert` node whose reviews this landing merged, if it landed one.
@@ -65,22 +65,21 @@ pub(crate) fn verify_landed_revert(
         .collect();
     let started = Instant::now();
     let limit = crate::parallel::git_jobs()?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    let mut proofs: Vec<(String, Result<Proof>)> = std::thread::scope(|scope| {
-        let active = &active;
-        let provider = compensation.provider.as_deref();
-        crate::parallel::spawn_bounded(
-            scope,
-            &jobs,
-            limit,
-            move |&(repo_id, original_url, revert_url)| {
-                let proof = verify_repo(active, provider, repo_id, original_url, revert_url);
-                // The receiver outlives every worker; a send cannot fail.
-                let _ = tx.send((repo_id.clone(), proof));
-            },
-        );
-        rx.iter().collect()
-    });
+    let provider = compensation.provider.as_deref();
+    let results = crate::parallel::fan_out(
+        &jobs,
+        limit,
+        |(repo_id, _, _)| repo_id.to_string(),
+        |&(repo_id, original_url, revert_url)| {
+            verify_repo(&active, provider, repo_id, original_url, revert_url)
+        },
+        |_, _| {},
+    );
+    let mut proofs: Vec<(String, Result<Proof>)> = jobs
+        .iter()
+        .map(|(repo_id, _, _)| repo_id.to_string())
+        .zip(results)
+        .collect();
     proofs.sort_by(|(left, _), (right, _)| left.cmp(right));
 
     let mut mismatched = BTreeMap::new();
@@ -333,9 +332,8 @@ fn patch_id(dir: &Path, from: &str, to: &str, file: &str) -> Result<String> {
             file,
         ],
     )?;
-    let mut child = Command::new("git")
+    let mut child = crate::git::git_command(dir)
         .args(["patch-id", "--stable"])
-        .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

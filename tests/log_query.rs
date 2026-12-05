@@ -93,15 +93,17 @@ fn default_log_handles_project_and_ad_hoc_bundles_newest_first() {
     knit(&ad_hoc_root, ["bundle", "add", repo.to_str().unwrap()]);
     let checkout = ad_hoc_root.join(".knit/worktrees/local-experiment/standalone-repo");
     append_line(&checkout.join("app.txt"), "first");
-    knit(
+    let at = |date| [("GIT_AUTHOR_DATE", date), ("GIT_COMMITTER_DATE", date)];
+    knit_with_env(
         &ad_hoc_root,
         ["commit", "--all", "-m", "First local change"],
+        &at("2026-01-01T10:00:00Z"),
     );
-    std::thread::sleep(std::time::Duration::from_millis(1100));
     append_line(&checkout.join("app.txt"), "second");
-    knit(
+    knit_with_env(
         &ad_hoc_root,
         ["commit", "--all", "-m", "Second local change"],
+        &at("2026-01-01T10:00:01Z"),
     );
     let log = knit(&ad_hoc_root, ["log", "--oneline"]);
     assert!(

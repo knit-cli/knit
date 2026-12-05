@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
@@ -261,6 +260,16 @@ pub enum DefaultSource {
 }
 
 impl AuthStore {
+    /// Whether anything here can make Knit take over a Git remote: without
+    /// credentials, defaults, assignments or Git fallbacks every selection is
+    /// ambient, so no checkout needs a generated include.
+    pub(crate) fn has_git_policy(&self) -> bool {
+        !self.credentials.is_empty()
+            || !self.defaults.is_empty()
+            || self.projects.values().any(|bindings| !bindings.is_empty())
+            || !self.git_fallbacks.is_empty()
+    }
+
     /// The default credential for one exact host: the explicit choice when
     /// there is one, else the single credential on that host (implicit
     /// compatibility). Two or more credentials on a host without an explicit
@@ -877,7 +886,22 @@ impl Drop for PreparedPrivate {
 }
 
 fn write_private<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    prepare_private(path, value)?.commit()
+    let mut bytes = serde_json::to_vec_pretty(value).context("Cannot serialize forge config")?;
+    bytes.push(b'\n');
+    create_private_dir(path)?;
+    crate::store::atomic_write(path, &bytes, crate::store::WriteMode::Private)
+        .context("Cannot save private forge config")
+}
+
+fn create_private_dir(path: &Path) -> Result<()> {
+    let parent = path.parent().context("private config has no parent")?;
+    fs::create_dir_all(parent).context("Cannot create personal forge credential directory")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 fn prepare_private<T: Serialize>(path: &Path, value: &T) -> Result<PreparedPrivate> {
@@ -888,13 +912,7 @@ fn prepare_private<T: Serialize>(path: &Path, value: &T) -> Result<PreparedPriva
 
 fn prepare_private_bytes(path: &Path, bytes: &[u8]) -> Result<PreparedPrivate> {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
-    let parent = path.parent().context("private config has no parent")?;
-    fs::create_dir_all(parent).context("Cannot create personal forge credential directory")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-    }
+    create_private_dir(path)?;
     let temporary = path.with_extension(format!(
         "{}.{}.tmp",
         std::process::id(),
@@ -1515,9 +1533,8 @@ pub fn resolve_repository(
 /// The checkout's `origin` remote, when the directory is a Git repository at
 /// all. `None` for a plain workspace root; a spawn failure is an error.
 fn checkout_origin(cwd: &Path) -> Result<Option<String>> {
-    let output = Command::new("git")
+    let output = crate::git::git_command(cwd)
         .args(["remote", "get-url", "origin"])
-        .current_dir(cwd)
         .output()
         .context("Cannot inspect repository origin for forge credentials")?;
     if !output.status.success() {
@@ -1683,20 +1700,149 @@ pub(crate) fn select_credential_with_context(
     context: Option<(&Path, &KnitProject)>,
     target: &(String, String),
 ) -> Result<Option<String>> {
-    if registry.projects.values().all(BTreeMap::is_empty) {
-        return default_binding(registry, &target.0).map(|name| name.map(str::to_owned));
-    }
-    if let Some((root, project)) = context {
-        let key = project_key(root, &project.id)?;
-        if registry
-            .projects
-            .get(&key)
-            .is_some_and(|bindings| !bindings.is_empty())
-        {
-            return project_credential_name(registry, root, project, target);
+    decide(registry, context, target).credential()
+}
+
+/// Where a selected credential comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CredentialSource {
+    Assigned,
+    HostDefault(DefaultSource),
+}
+
+/// Why a repository is served by ambient Git/forge access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AmbientReason {
+    /// No assignment applies and the host has no default.
+    NoPolicy,
+    /// The project has assignments, and this exact remote was recorded as
+    /// working without a Knit credential.
+    RecordedAllowance,
+}
+
+/// Why no credential, and no ambient access either, may serve a repository.
+#[derive(Debug)]
+pub(crate) enum Refusal {
+    /// Several project repositories share the remote.
+    Ambiguous,
+    Unassigned {
+        project: String,
+        repo: String,
+        pending: bool,
+    },
+    NotInProject,
+    /// The assigned or default credential is missing or invalid.
+    BadCredential {
+        name: String,
+        source: CredentialSource,
+        error: anyhow::Error,
+    },
+    Other(anyhow::Error),
+}
+
+/// The one answer to "which credential serves this repository": used by the
+/// resolver, the plain-Git installer and `knit auth status`.
+#[derive(Debug)]
+pub(crate) enum Decision {
+    Credential {
+        name: String,
+        source: CredentialSource,
+    },
+    Ambient {
+        reason: AmbientReason,
+    },
+    Refused {
+        reason: Refusal,
+    },
+}
+
+impl Decision {
+    /// The resolver's view: a credential name, `None` for ambient access, or
+    /// the refusal as an error.
+    pub(crate) fn credential(self) -> Result<Option<String>> {
+        match self {
+            Decision::Credential { name, .. } => Ok(Some(name)),
+            Decision::Ambient { .. } => Ok(None),
+            Decision::Refused { reason } => Err(match reason {
+                Refusal::Ambiguous => anyhow::anyhow!(
+                    "Several project repositories match this forge remote; credential assignment is ambiguous"
+                ),
+                Refusal::Unassigned {
+                    project,
+                    repo,
+                    pending,
+                } => anyhow::anyhow!(
+                    "Project `{project}` repository `{repo}` has no assigned credential; run `knit auth setup`{}",
+                    if pending {
+                        ", then `knit pull` to clone it"
+                    } else {
+                        ""
+                    }
+                ),
+                Refusal::NotInProject => anyhow::anyhow!(
+                    "Remote is not a configured repository in this project; refusing to select a forge credential"
+                ),
+                Refusal::BadCredential { error, .. } | Refusal::Other(error) => error,
+            }),
         }
     }
-    default_binding(registry, &target.0).map(|name| name.map(str::to_owned))
+}
+
+/// Decide which credential serves `target` under `context`: nonempty project
+/// assignments win over the host default, and a `None` context or a project
+/// without assignments falls through to the host default.
+pub(crate) fn decide(
+    registry: &AuthStore,
+    context: Option<(&Path, &KnitProject)>,
+    target: &(String, String),
+) -> Decision {
+    if registry.projects.values().all(BTreeMap::is_empty) {
+        return host_default_decision(registry, &target.0);
+    }
+    if let Some((root, project)) = context {
+        let key = match project_key(root, &project.id) {
+            Ok(key) => key,
+            Err(error) => {
+                return Decision::Refused {
+                    reason: Refusal::Other(error),
+                }
+            }
+        };
+        if let Some(bindings) = registry
+            .projects
+            .get(&key)
+            .filter(|bindings| !bindings.is_empty())
+        {
+            return decide_in_project(
+                registry,
+                bindings,
+                project,
+                target,
+                &load_known_pending_repos(root, &project.id),
+                ambient_for(registry, &key),
+            );
+        }
+    }
+    host_default_decision(registry, &target.0)
+}
+
+fn host_default_decision(registry: &AuthStore, host: &str) -> Decision {
+    let Some((name, source)) = registry.default_for_host(host) else {
+        return Decision::Ambient {
+            reason: AmbientReason::NoPolicy,
+        };
+    };
+    let source = CredentialSource::HostDefault(source);
+    match validated_binding(registry, &name, host) {
+        Ok(_) => Decision::Credential { name, source },
+        Err(error) => Decision::Refused {
+            reason: Refusal::BadCredential {
+                name,
+                source,
+                error,
+            },
+        },
+    }
 }
 
 /// Shared project policy for Git/API resolution and clone helper coverage.
@@ -1736,12 +1882,34 @@ fn declared_group_member(project: &KnitProject, repo_id: &str) -> bool {
 
 fn binding_for_target<'a>(
     registry: &'a AuthStore,
-    bindings: &'a BTreeMap<String, String>,
+    bindings: &BTreeMap<String, String>,
     project: &KnitProject,
     target: &(String, String),
     pending: &BTreeMap<String, String>,
     ambient: &BTreeMap<String, String>,
 ) -> Result<Option<&'a str>> {
+    Ok(
+        decide_in_project(registry, bindings, project, target, pending, ambient)
+            .credential()?
+            .and_then(|name| registry_name(registry, &name)),
+    )
+}
+
+fn registry_name<'a>(registry: &'a AuthStore, name: &str) -> Option<&'a str> {
+    registry
+        .credentials
+        .get_key_value(name)
+        .map(|(key, _)| key.as_str())
+}
+
+fn decide_in_project(
+    registry: &AuthStore,
+    bindings: &BTreeMap<String, String>,
+    project: &KnitProject,
+    target: &(String, String),
+    pending: &BTreeMap<String, String>,
+    ambient: &BTreeMap<String, String>,
+) -> Decision {
     // Materialized membership is authoritative; pending entries are used
     // only when no materialized repository matches the target.
     let mut matches: Vec<&str> = project
@@ -1766,44 +1934,57 @@ fn binding_for_target<'a>(
         );
     }
     if matches.len() > 1 {
-        bail!("Several project repositories match this forge remote; credential assignment is ambiguous");
+        return Decision::Refused {
+            reason: Refusal::Ambiguous,
+        };
     }
     if let Some(id) = matches.first() {
         if let Some(name) = bindings.get(*id) {
-            return validated_binding(registry, name, &target.0);
+            let source = CredentialSource::Assigned;
+            return match validated_binding(registry, name, &target.0) {
+                Ok(_) => Decision::Credential {
+                    name: name.clone(),
+                    source,
+                },
+                Err(error) => Decision::Refused {
+                    reason: Refusal::BadCredential {
+                        name: name.clone(),
+                        source,
+                        error,
+                    },
+                },
+            };
         }
     }
-    if let Some(name) = default_binding(registry, &target.0)? {
-        return Ok(Some(name));
+    match host_default_decision(registry, &target.0) {
+        Decision::Ambient { .. } => {}
+        decision => return decision,
     }
     if let Some(id) = matches.first() {
         if !declared_group_member(project, id) && ambient_allows(ambient, id, &target.0, &target.1)
         {
-            return Ok(None);
+            return Decision::Ambient {
+                reason: AmbientReason::RecordedAllowance,
+            };
         }
-        bail!(
-            "Project `{}` repository `{id}` has no assigned credential; run `knit auth setup`{}",
-            project.id,
-            if pending_only {
-                ", then `knit pull` to clone it"
-            } else {
-                ""
-            }
-        );
+        return Decision::Refused {
+            reason: Refusal::Unassigned {
+                project: project.id.clone(),
+                repo: (*id).to_owned(),
+                pending: pending_only,
+            },
+        };
     }
-    bail!("Remote is not a configured repository in this project; refusing to select a forge credential")
+    Decision::Refused {
+        reason: Refusal::NotInProject,
+    }
 }
 
 /// The host's default credential, host-validated, when one resolves.
 fn default_binding<'a>(registry: &'a AuthStore, host: &str) -> Result<Option<&'a str>> {
-    let Some((name, _)) = registry.default_for_host(host) else {
-        return Ok(None);
-    };
-    validated_binding(registry, &name, host)?;
-    Ok(registry
-        .credentials
-        .get_key_value(&name)
-        .map(|(key, _)| key.as_str()))
+    Ok(host_default_decision(registry, host)
+        .credential()?
+        .and_then(|name| registry_name(registry, &name)))
 }
 
 fn validated_binding<'a>(
@@ -3118,9 +3299,8 @@ mod tests {
                 vec!["init", "--quiet"],
                 vec!["remote", "add", "origin", origin],
             ] {
-                assert!(Command::new("git")
+                assert!(crate::git::git_command(&path)
                     .args(&args)
-                    .current_dir(&path)
                     .status()
                     .unwrap()
                     .success());

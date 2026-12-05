@@ -42,6 +42,10 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let root = unique_temp_dir();
+        let project_id = root.file_name().unwrap().to_str().unwrap().to_owned();
+        Self::with_project(root, &project_id)
+    }
+    fn with_project(root: PathBuf, project_id: &str) -> Self {
         let service = root.join("service");
         init_repo(&service, "service");
         fs::write(service.join("release.py"),r#"import os,json,pathlib,sys
@@ -60,7 +64,7 @@ elif sys.argv[1]=='verify': assert state.read_text()==json.loads(os.environ['KNI
         );
         let head = git(&service, ["rev-parse", "HEAD"]).trim().to_string();
         fs::write(root.join("state"), "previous").unwrap();
-        let project_id = root.file_name().unwrap().to_str().unwrap().to_owned();
+        let project_id = project_id.to_owned();
         let config = json!({"schemaVersion":"0.1","kind":"KnitConfig","activeBundle":"demo","activeProject":project_id});
         write(&root.join(".knit/config.json"), &config);
         let mut b = serde_json::to_value(knit::model::ChangeGroup::new(
@@ -91,13 +95,8 @@ elif sys.argv[1]=='verify': assert state.read_text()==json.loads(os.environ['KNI
         }
     }
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_knit"));
-        command
-            .current_dir(&self.root)
-            .args(args)
-            .env_remove("KNIT_BUNDLE")
-            .env_remove("KNIT_SESSION")
-            .env("KNIT_HOME", self.root.join("home"));
+        let mut command = knit_command(&self.root, args, &[]);
+        command.env("KNIT_HOME", self.root.join("home"));
         command
     }
     fn cmd(&self, args: &[&str]) -> std::process::Output {
@@ -414,13 +413,19 @@ fn ownership_records_live_in_knit_home_and_records_left_in_temp_still_block() {
         "{}",
         String::from_utf8_lossy(&landed.stderr)
     );
+    // The record of this landing is keyed by its workspace and project and
+    // names the run it belongs to.
     let ownership = f.root.join("home/landing-ownership");
     let records: Vec<_> = fs::read_dir(&ownership)
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
-    assert_eq!(records, vec![generation_name.clone()]);
-    assert_eq!(read(&ownership.join(&generation_name))["quiescent"], true);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert!(records[0].ends_with(".generation.json"));
+    assert_ne!(records[0], generation_name);
+    let record = read(&ownership.join(&records[0]));
+    assert_eq!(record["quiescent"], true);
+    assert!(Path::new(record["runPath"].as_str().unwrap()).exists());
     assert_eq!(fs::read_dir(&legacy).unwrap().count(), 0);
 }
 #[test]
@@ -1642,9 +1647,19 @@ fn unlock_releases_unverifiable_locks_only_when_confirmed_and_never_a_running_on
     exited.wait().unwrap();
     // A lock as earlier releases wrote it: a bare PID, nothing about steps.
     fs::write(dir.join("earlier.lock"), format!("{dead}\n")).unwrap();
+    // A running owner holds the OS lock on its `.alive` file.
+    fs::write(dir.join("owner-x.json"), "{}").unwrap();
+    let alive = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("owner-x.alive"))
+        .unwrap();
+    alive.try_lock().unwrap();
     fs::write(
         dir.join("running.lock"),
-        json!({"pid": std::process::id(), "key": "project:running", "owner": "owner-x.json"})
+        json!({"pid": 1, "key": "project:running", "owner": "owner-x.json", "liveness": "owner-file-lock"})
             .to_string(),
     )
     .unwrap();
@@ -1660,6 +1675,7 @@ fn unlock_releases_unverifiable_locks_only_when_confirmed_and_never_a_running_on
     assert!(confirmed.status.success());
     assert!(!dir.join("earlier.lock").exists());
     assert!(dir.join("running.lock").exists());
+    drop(alive);
 }
 
 /// Linked worktrees git still records for `repo`, besides the main checkout.
@@ -2052,4 +2068,562 @@ fn skip_requirements_starts_a_plan_with_unmet_requirements() {
     assert!(applied.status.success(), "{}", text(&applied));
     // The declaration is only checked: the command itself did not need it.
     assert!(marker.exists() && notified.exists());
+}
+
+/// Put a wrapper in front of the fake `gh` that records every merge call and
+/// can fail one merge, or merge and then kill Knit before it records it, and
+/// can hold or fail the required checks of a review.
+#[cfg(unix)]
+fn wrap_fake_gh_merges(fake_bin: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::rename(fake_bin.join("gh"), fake_bin.join("gh-real")).unwrap();
+    let wrapper = fake_bin.join("gh");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+real="$(dirname "$0")/gh-real"
+if [ "$1" = "pr" ] && [ "$2" = "merge" ]; then
+  repo="${3#https://github.com/acme/}"
+  repo="${repo%%/*}"
+  printf '%s\n' "$repo" >> "$GH_FAKE_DIR/merge-calls.txt"
+  if [ -f "$GH_FAKE_DIR/fail-merge-once-$repo" ]; then
+    rm "$GH_FAKE_DIR/fail-merge-once-$repo"
+    echo "GraphQL: Base branch was modified. Review and try the merge again." >&2
+    exit 1
+  fi
+  if [ -f "$GH_FAKE_DIR/crash-after-merge-$repo" ]; then
+    rm "$GH_FAKE_DIR/crash-after-merge-$repo"
+    "$real" "$@" > /dev/null
+    kill -9 "$PPID"
+    exit 0
+  fi
+fi
+# `<call>-fails-<repo>` holds how many more of those calls answer HTTP 502.
+fail_counted() {
+  count_file="$GH_FAKE_DIR/$1"
+  [ -f "$count_file" ] || return 1
+  left="$(cat "$count_file")"
+  [ "$left" -gt 0 ] || return 1
+  echo $((left - 1)) > "$count_file"
+  echo "HTTP 502: Bad Gateway" >&2
+  exit 1
+}
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  repo="${3#https://github.com/acme/}"
+  repo="${repo%%/*}"
+  # With `view-barrier`, a repo's first view waits up to 10 s for another
+  # repo's view to be reading too, and records in `first-views.txt` whether
+  # one was.
+  if [ -f "$GH_FAKE_DIR/view-barrier" ] && [ ! -f "$GH_FAKE_DIR/viewing-$repo" ]; then
+    : > "$GH_FAKE_DIR/viewing-$repo"
+    waited=0
+    while [ "$(ls "$GH_FAKE_DIR" | grep -c '^viewing-')" -lt 2 ] && [ "$waited" -lt 200 ]; do
+      sleep 0.05
+      waited=$((waited + 1))
+    done
+    if [ "$waited" -lt 200 ]; then
+      printf '%s overlapped\n' "$repo" >> "$GH_FAKE_DIR/first-views.txt"
+    else
+      printf '%s alone\n' "$repo" >> "$GH_FAKE_DIR/first-views.txt"
+    fi
+  fi
+  fail_counted "view-fails-$repo"
+fi
+if [ "$1" = "pr" ] && [ "$2" = "checks" ]; then
+  repo="${3#https://github.com/acme/}"
+  repo="${repo%%/*}"
+  if [ -f "$GH_FAKE_DIR/checks-pending-$repo" ]; then
+    printf '[{"name":"build","state":"PENDING","bucket":"pending"}]\n'
+    exit 0
+  fi
+fi
+exec "$real" "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A published two-repo bundle whose fake forge reports the real feature
+/// heads and merges for real on the remotes.
+#[cfg(unix)]
+fn ready_two_repo_bundle(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let (workspace, fake_bin, fake_gh_dir) = publish_two_repo_bundle(root);
+    for repo in read_bundle(&workspace)["repos"].as_array().unwrap() {
+        let id = repo["id"].as_str().unwrap();
+        fs::write(
+            fake_gh_dir.join(format!("head-{id}")),
+            repo["headSha"].as_str().unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            fake_gh_dir.join(format!("clone-{id}")),
+            root.join(format!("{id}-collaborator")).to_str().unwrap(),
+        )
+        .unwrap();
+    }
+    wrap_fake_gh_merges(&fake_bin);
+    knit_with_fake_gh(&workspace, ["land"], &fake_bin, &fake_gh_dir);
+    (workspace, fake_bin, fake_gh_dir)
+}
+
+#[cfg(unix)]
+fn merge_calls(fake_gh_dir: &Path, repo: &str) -> usize {
+    fs::read_to_string(fake_gh_dir.join("merge-order.txt"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| *line == repo)
+        .count()
+}
+
+#[cfg(unix)]
+fn run_files(workspace: &Path) -> Vec<PathBuf> {
+    fs::read_dir(workspace.join(".knit/land-runs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.to_string_lossy().ends_with(".run.json"))
+        .collect()
+}
+
+#[test]
+#[cfg(unix)]
+fn a_review_merge_the_host_rejects_once_lands_on_resume() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) = ready_two_repo_bundle(&root);
+    fs::write(fake_gh_dir.join("fail-merge-once-frontend"), "").unwrap();
+
+    let failed = knit_fails_with_fake_gh(
+        &workspace,
+        ["land", "apply", "--no-remote"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    assert!(failed.contains("Base branch was modified"), "{failed}");
+    let run_path = run_files(&workspace).pop().unwrap();
+    assert!(
+        failed.contains(&format!(
+            "Next: `knit --bundle venue-capacity land resume --run {}`",
+            run_path.display()
+        )),
+        "{failed}"
+    );
+    let run = read(&run_path);
+    let step = run["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "merge-frontend")
+        .unwrap();
+    assert_eq!(step["status"], "failed");
+    assert_eq!(step["quiesced"], true);
+
+    let resumed = knit_with_fake_gh(
+        &workspace,
+        ["land", "resume", "--no-remote"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    assert!(resumed.contains("removed"), "{resumed}");
+    assert_eq!(read_bundle(&workspace)["state"], "archived");
+    assert_eq!(merge_calls(&fake_gh_dir, "frontend"), 1);
+    assert_eq!(merge_calls(&fake_gh_dir, "backend"), 1);
+    assert_eq!(read_bundle(&workspace)["state"], "archived");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn a_landing_killed_after_the_host_merged_resumes_without_merging_twice() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) = ready_two_repo_bundle(&root);
+    fs::write(fake_gh_dir.join("crash-after-merge-frontend"), "").unwrap();
+
+    expect_failure_or_kill(knit_command_with_fake_gh(
+        &workspace,
+        ["land", "apply", "--no-remote"],
+        &fake_bin,
+        &fake_gh_dir,
+        &[],
+    ));
+    let run_path = run_files(&workspace).pop().unwrap();
+    let step = read(&run_path)["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "merge-frontend")
+        .cloned()
+        .unwrap();
+    assert_eq!(step["attribution"], "uncertain", "{step}");
+    assert_eq!(step["quiesced"], false, "{step}");
+    assert_eq!(merge_calls(&fake_gh_dir, "frontend"), 1);
+
+    let resumed = knit_with_fake_gh(
+        &workspace,
+        ["land", "resume", "--no-remote"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    assert!(resumed.contains("removed"), "{resumed}");
+    assert_eq!(read_bundle(&workspace)["state"], "archived");
+    assert_eq!(merge_calls(&fake_gh_dir, "frontend"), 1);
+    let step = read(&run_path)["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "merge-frontend")
+        .cloned()
+        .unwrap();
+    assert_eq!(step["status"], "succeeded");
+    assert_eq!(step["attribution"], "performed");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn a_check_wait_that_timed_out_resumes_once_checks_pass() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) = ready_two_repo_bundle(&root);
+    let plan_path = workspace.join(".knit/land-plans/venue-capacity.land.json");
+    let mut plan = read(&plan_path);
+    for step in plan["steps"].as_array_mut().unwrap() {
+        if step["id"] == "merge-frontend" {
+            step["timeoutSeconds"] = json!(1);
+            step["intervalSeconds"] = json!(1);
+        }
+    }
+    write(&plan_path, &plan);
+    fs::write(fake_gh_dir.join("checks-pending-frontend"), "").unwrap();
+
+    let failed = knit_fails_with_fake_gh(
+        &workspace,
+        ["land", "apply", "--no-remote"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    assert!(failed.contains("timed out waiting for checks"), "{failed}");
+    assert_eq!(merge_calls(&fake_gh_dir, "frontend"), 0);
+
+    fs::remove_file(fake_gh_dir.join("checks-pending-frontend")).unwrap();
+    let resumed = knit_with_fake_gh(
+        &workspace,
+        ["land", "resume", "--no-remote"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    assert!(resumed.contains("removed"), "{resumed}");
+    assert_eq!(read_bundle(&workspace)["state"], "archived");
+    assert_eq!(merge_calls(&fake_gh_dir, "frontend"), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Each forge call retries a 502 four times on its own, so `n` failed
+/// readings take `4 * n` failing calls.
+const FAILED_READING: usize = 4;
+const QUICK_RETRIES: &[(&str, &str)] = &[
+    ("KNIT_RETRY_BASE_MS", "0"),
+    ("KNIT_LAND_WAIT_INTERVAL_MS", "20"),
+    ("KNIT_MERGEABILITY_SETTLE_MS", "0"),
+];
+
+#[test]
+#[cfg(unix)]
+fn land_apply_wait_keeps_waiting_through_failed_readings() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) = ready_two_repo_bundle(&root);
+    for repo in ["backend", "frontend"] {
+        fs::write(fake_gh_dir.join(format!("ci-{repo}")), "pass\n").unwrap();
+    }
+    fs::write(
+        fake_gh_dir.join("view-fails-backend"),
+        (2 * FAILED_READING).to_string(),
+    )
+    .unwrap();
+
+    let landed = knit_with_fake_gh_env(
+        &workspace,
+        ["land", "apply", "--no-remote", "--wait", "--timeout", "60s"],
+        &fake_bin,
+        &fake_gh_dir,
+        QUICK_RETRIES,
+    );
+    assert!(
+        landed.contains("backend #101: could not be read (1 of 3 in a row)"),
+        "{landed}"
+    );
+    assert!(landed.contains("Every review is ready"), "{landed}");
+    assert_eq!(merge_calls(&fake_gh_dir, "backend"), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn land_apply_wait_stops_after_three_failed_readings_in_a_row() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) = ready_two_repo_bundle(&root);
+    for repo in ["backend", "frontend"] {
+        fs::write(fake_gh_dir.join(format!("ci-{repo}")), "pass\n").unwrap();
+    }
+    fs::write(
+        fake_gh_dir.join("view-fails-backend"),
+        (3 * FAILED_READING).to_string(),
+    )
+    .unwrap();
+
+    let failed = knit_fails_with_fake_gh_env(
+        &workspace,
+        ["land", "apply", "--no-remote", "--wait", "--timeout", "60s"],
+        &fake_bin,
+        &fake_gh_dir,
+        QUICK_RETRIES,
+    );
+    assert!(
+        failed.contains("backend #101 could not be read 3 times in a row"),
+        "{failed}"
+    );
+    assert!(failed.contains("HTTP 502"), "{failed}");
+    assert_eq!(merge_calls(&fake_gh_dir, "backend"), 0);
+    assert!(!workspace.join(".knit/land-runs").exists() || run_files(&workspace).is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn a_verbose_step_keeps_the_run_file_small_and_logs_all_its_output() {
+    let f = Fixture::new();
+    let mut project = read(&f.project);
+    project["landing"]["merge"] = json!({"enabled": false});
+    project["landing"]["steps"][0]["command"] = json!([
+        python_executable(),
+        "-c",
+        "import sys\nsys.stdout.write('x' * 2000000 + 'END')"
+    ]);
+    write(&f.project, &project);
+    let generated = f.cmd(&["land", "plan"]);
+    assert!(generated.status.success());
+    let applied = f.cmd(&["land", "apply", "--keep-worktrees", "--no-remote"]);
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    let run = single_run(&f);
+    let size = fs::metadata(&run).unwrap().len();
+    assert!(size < 100_000, "run file is {size} bytes");
+    let step = &read(&run)["steps"][0];
+    assert!(step["stdout"].as_str().unwrap().ends_with("xxxEND"));
+    let attempt = step["attempts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["phase"] == "forward")
+        .unwrap()
+        .clone();
+    assert!(attempt.get("stdout").is_none(), "{attempt}");
+    let log = run
+        .parent()
+        .unwrap()
+        .join(attempt["logs"]["stdout"].as_str().unwrap());
+    assert_eq!(fs::metadata(&log).unwrap().len(), 2_000_003);
+}
+
+#[test]
+#[cfg(unix)]
+fn the_preflight_reads_reviews_in_parallel() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) = ready_two_repo_bundle(&root);
+    fs::write(fake_gh_dir.join("view-barrier"), "").unwrap();
+    let landed = knit_with_fake_gh(
+        &workspace,
+        ["land", "apply", "--no-remote"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    assert!(landed.contains("removed"), "{landed}");
+    let first_views = fs::read_to_string(fake_gh_dir.join("first-views.txt")).unwrap();
+    let mut first_views: Vec<&str> = first_views.lines().collect();
+    first_views.sort();
+    assert_eq!(
+        first_views,
+        ["backend overlapped", "frontend overlapped"],
+        "{landed}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A deployment that kills Knit while it runs: the run is left exactly as
+/// the crashed process wrote it, with the step uncertain and unquiesced.
+#[cfg(unix)]
+fn crashed_deploy_fixture(project_id: Option<&str>) -> (Fixture, PathBuf) {
+    let f = match project_id {
+        Some(id) => Fixture::with_project(unique_temp_dir(), id),
+        None => Fixture::new(),
+    };
+    let marker = f.root.join("crashed-once");
+    let counter = f.root.join("deploy-count");
+    let mut project = read(&f.project);
+    project["landing"]["onFailure"] = json!("stop");
+    project["landing"]["merge"] = json!({"enabled": false});
+    project["landing"]["steps"][0]["env"]["MARKER"] = json!(marker);
+    project["landing"]["steps"][0]["env"]["COUNTER"] = json!(counter);
+    project["landing"]["steps"][0]["command"] = json!([python_executable(), "-c",
+        "import os,pathlib,signal\nc=pathlib.Path(os.environ['COUNTER'])\nc.write_text(c.read_text()+'x' if c.exists() else 'x')\npathlib.Path(os.environ['STATE']).write_text('new')\nm=pathlib.Path(os.environ['MARKER'])\nif not m.exists():\n m.write_text('x')\n os.kill(os.getppid(),signal.SIGKILL)"]);
+    write(&f.project, &project);
+    let generated = f.cmd(&["land", "plan"]);
+    assert!(
+        generated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let killed = f.cmd(&["land", "apply", "--keep-worktrees", "--no-remote"]);
+    assert!(!killed.status.success());
+    let run = single_run(&f);
+    let step = &read(&run)["steps"][0];
+    assert_eq!(step["attribution"], "uncertain", "{step}");
+    assert_eq!(step["quiesced"], false, "{step}");
+    (f, run)
+}
+
+#[test]
+#[cfg(unix)]
+fn recover_changes_nothing_while_a_step_cannot_be_decided() {
+    let (f, run) = crashed_deploy_fixture(None);
+    let run_arg = run.to_str().unwrap();
+    let preview = f.cmd(&["land", "recover", "--run", run_arg]);
+    assert!(preview.status.success());
+    let preview: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(preview["recovery"]["automatic"], false, "{preview}");
+    assert!(preview["recovery"]["manualSteps"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("deploy")));
+    assert!(preview["recovery"]["needsDecision"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("--mark deploy=applied"));
+
+    let before = fs::read(&run).unwrap();
+    let refused = f.cmd(&["land", "recover", "--run", run_arg, "--apply"]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success());
+    assert!(stderr.contains("Recovery did not start"), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "knit --bundle demo land resume --run {run_arg} --mark deploy=absent"
+        )),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_to_string(f.root.join("state")).unwrap(), "new");
+    let after = read(&run);
+    assert!(after.get("recoveryStartedAt").is_none());
+    assert_eq!(
+        after["steps"],
+        serde_json::from_slice::<Value>(&before).unwrap()["steps"]
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn mark_absent_reruns_the_step_and_mark_applied_does_not() {
+    for (answer, runs) in [("absent", "xx"), ("applied", "x")] {
+        let (f, run) = crashed_deploy_fixture(None);
+        let run_arg = run.to_str().unwrap();
+        let refused = f.cmd(&["land", "resume", "--run", run_arg, "--no-remote"]);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success());
+        assert!(stderr.contains("--mark deploy=applied"), "{stderr}");
+        let marked = f.cmd(&[
+            "land",
+            "resume",
+            "--run",
+            run_arg,
+            "--mark",
+            &format!("deploy={answer}"),
+            "--keep-worktrees",
+            "--no-remote",
+        ]);
+        assert!(
+            marked.status.success(),
+            "{answer}: {}",
+            String::from_utf8_lossy(&marked.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(f.root.join("deploy-count")).unwrap(),
+            runs,
+            "{answer}"
+        );
+        let step = &read(&run)["steps"][0];
+        assert_eq!(step["status"], "succeeded");
+        assert_eq!(step["operatorMark"]["state"], answer);
+        assert!(step["operatorMark"]["at"].is_string());
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_deployment_that_exits_non_zero_runs_again_on_resume() {
+    let f = Fixture::new();
+    let marker = f.root.join("failed-once");
+    let mut project = read(&f.project);
+    project["landing"]["onFailure"] = json!("stop");
+    project["landing"]["merge"] = json!({"enabled": false});
+    project["landing"]["steps"][0]["env"]["MARKER"] = json!(marker);
+    project["landing"]["steps"][0]["command"] = json!([python_executable(), "-c",
+        "import os,pathlib,sys\npathlib.Path(os.environ['STATE']).write_text('new')\nm=pathlib.Path(os.environ['MARKER'])\nif not m.exists():\n m.write_text('x')\n sys.exit(3)"]);
+    write(&f.project, &project);
+    assert!(f.cmd(&["land", "plan"]).status.success());
+    let failed = f.cmd(&["land", "apply", "--keep-worktrees", "--no-remote"]);
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success());
+    let run = single_run(&f);
+    assert!(
+        stderr.trim_end().ends_with(&format!(
+            "Next: `knit --bundle demo land resume --run {}` continues this landing.",
+            run.display()
+        )),
+        "{stderr}"
+    );
+    let resumed = f.cmd(&["land", "resume", "--keep-worktrees", "--no-remote"]);
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let step = &read(&run)["steps"][0];
+    assert_eq!(step["status"], "succeeded");
+    let forward = step["attempts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["phase"] == "forward")
+        .count();
+    assert_eq!(forward, 2);
+}
+
+#[test]
+#[cfg(unix)]
+fn an_unresolved_run_in_one_workspace_does_not_block_another() {
+    let (a, run) = crashed_deploy_fixture(Some("shared-project"));
+    let b = Fixture::with_project(unique_temp_dir(), "shared-project");
+    let mut project = read(&b.project);
+    project["landing"]["onFailure"] = json!("stop");
+    project["landing"]["merge"] = json!({"enabled": false});
+    project["landing"]["steps"][0]["command"] = json!([python_executable(), "-c", "pass"]);
+    write(&b.project, &project);
+    let home = a.root.join("home");
+    let in_b = |args: &[&str]| b.command(args).env("KNIT_HOME", &home).output().unwrap();
+    assert!(in_b(&["land", "plan"]).status.success());
+    let landed = in_b(&["land", "apply", "--keep-worktrees", "--no-remote"]);
+    assert!(
+        landed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&landed.stderr)
+    );
+
+    // A second landing of the same project in workspace A is still refused,
+    // and the refusal names the run and how to decide it.
+    let again = a.cmd(&["land", "apply", "--keep-worktrees", "--no-remote"]);
+    let stderr = String::from_utf8_lossy(&again.stderr);
+    assert!(!again.status.success());
+    assert!(stderr.contains(run.to_str().unwrap()), "{stderr}");
+    assert!(stderr.contains("--mark deploy=applied"), "{stderr}");
 }

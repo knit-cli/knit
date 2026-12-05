@@ -145,7 +145,7 @@ pub(crate) fn repair_landed_nodes(bundle: &mut Value, runs: &[Value]) -> Vec<Str
                 "matching run is missing or ambiguous"
             );
             let run = candidates[0];
-            super::runtime::verify_run(run, &run["plan"])?;
+            super::journal::verify_run(run, &run["plan"])?;
             ensure!(
                 run["plan"]["kind"] == "KnitLandPlan" && run["plan"]["schemaVersion"] == "0.2",
                 "run lacks a v0.2 plan"

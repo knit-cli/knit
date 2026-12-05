@@ -4,9 +4,10 @@
 //! A plan that opts in with `preflight = { "mergeability": "all" }` may not
 //! change any remote ref or run any effectful command until every pending
 //! `merge_branch` step has been simulated: the target tip is resolved live,
-//! the exact pinned source is merged into it inside an isolated temporary
-//! checkout (the source checkout is never touched), and any conflicting files
-//! are collected into a report. One conflict anywhere fails the whole
+//! the exact pinned source is merged into it with `git merge-tree` (or, on
+//! Git before 2.42, in a temporary shared clone), which moves no ref and
+//! touches no checked-out file, and any conflicting files are collected into
+//! a report. One conflict anywhere fails the whole
 //! preflight, so a later repository's conflict can never leave an earlier
 //! repository's remote already merged. Plans without the policy get no
 //! global branch scans; the only always-on verification is integration
@@ -180,7 +181,7 @@ pub(crate) fn is_valid_branch(value: &str) -> bool {
         return false;
     }
     let refname = format!("refs/heads/{value}");
-    std::process::Command::new("git")
+    crate::git::git_command(std::path::Path::new("."))
         .args(["check-ref-format", "--allow-onelevel", &refname])
         .output()
         .map(|out| out.status.success())
@@ -439,6 +440,9 @@ pub(crate) fn simulate_merge_for_bundle(
             );
         }
     }
+    if merge_tree_supported() {
+        return merge_tree(root, source_sha, target_branch, target_sha);
+    }
     let temp = SimulationTemp::new(root)?;
     let tmp = &temp.dir;
     // A plain clone does not carry the repository's merge configuration;
@@ -513,6 +517,73 @@ pub(crate) fn simulate_merge_for_bundle(
     }
 }
 
+/// `merge-tree --write-tree` (Git 2.38) with `--attr-source` (Git 2.42)
+/// simulates in the repository itself, reading the target's attributes as a
+/// checkout of it would, so no copy of the repository is needed.
+fn merge_tree_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let Ok(version) = git(Path::new("."), &["--version"]) else {
+            return false;
+        };
+        let mut numbers = version
+            .trim_start_matches("git version ")
+            .split('.')
+            .map(|part| part.parse::<u32>().ok());
+        matches!(
+            (numbers.next().flatten(), numbers.next().flatten()),
+            (Some(major), Some(minor)) if (major, minor) >= (2, 42)
+        )
+    })
+}
+
+fn merge_tree(
+    root: &Path,
+    source_sha: &str,
+    target_branch: &str,
+    target_sha: &str,
+) -> Result<Simulation> {
+    if crate::git::is_ancestor(root, source_sha, target_sha) {
+        return Ok(Simulation {
+            contained: true,
+            conflicts: vec![],
+        });
+    }
+    let output = crate::git::git_command(root)
+        .args([
+            &format!("--attr-source={target_sha}"),
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            target_sha,
+            source_sha,
+        ])
+        .output()
+        .context("failed to run git merge-tree")?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let conflicts: Vec<String> = stdout
+        .lines()
+        .skip(1)
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+    match output.status.code() {
+        Some(0) => Ok(Simulation {
+            contained: false,
+            conflicts: vec![],
+        }),
+        Some(1) if !conflicts.is_empty() => Ok(Simulation {
+            contained: false,
+            conflicts,
+        }),
+        _ => bail!(
+            "simulated merge of {source_sha} into {target_branch} ({target_sha}) failed without reportable conflicts: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+    }
+}
+
 fn unmerged_paths(dir: &Path) -> Result<Vec<String>> {
     let out = git(dir, &["diff", "--name-only", "--diff-filter=U"])?;
     Ok(out
@@ -582,13 +653,13 @@ fn transfer_info_attributes(root: &Path, tmp: &Path) -> Result<()> {
 
 impl SimulationTemp {
     fn new(root: &Path) -> Result<Self> {
-        let dir = std::env::temp_dir().join(super::runtime::unique_id("knit-merge-sim"));
-        let output = std::process::Command::new("git")
+        let dir = std::env::temp_dir().join(super::journal::unique_id("knit-merge-sim"));
+        let output = crate::git::git_command(Path::new("."))
             .args([
                 "clone",
                 "--quiet",
                 "--no-checkout",
-                "--no-hardlinks",
+                "--shared",
                 &root.to_string_lossy(),
                 &dir.to_string_lossy(),
             ])
@@ -639,6 +710,8 @@ pub(crate) fn mergeability_checks(
         Some(steps) => steps.clone(),
         None => return (checks, vec!["plan steps required".to_owned()]),
     };
+    // Repositories are checked in parallel, each one's steps in plan order.
+    let mut repos: Vec<(&str, Vec<&Value>)> = vec![];
     for step in &steps {
         if step["type"] != "merge_branch" {
             continue;
@@ -653,155 +726,206 @@ pub(crate) fn mergeability_checks(
             // no pins. The opt-in stays opt-in.
             continue;
         }
-        let id = step["id"].as_str().unwrap_or("");
-        if is_done(id) {
+        if is_done(step["id"].as_str().unwrap_or("")) {
             continue;
         }
-        if mode == CheckMode::Report && !enabled && !overridden {
-            // Reporting an unconfigured merge is informational even when the
-            // caller supplied no checkout bindings. Structural validation
-            // reports malformed plans separately from live readiness.
-            let (source_branch, source_sha) =
-                merge_source(plan, bundle, repo_id).unwrap_or_default();
-            let target_branch = step["targetBranch"].as_str().unwrap_or("");
-            let target_sha = roots.get(repo_id).and_then(|root| {
-                target_tip(root, target_branch, destination(bundle, repo_id))
-                    .ok()
-                    .flatten()
-            });
-            checks.push(MergeCheck {
-                step_id: id.to_owned(),
-                repo_id: repo_id.to_owned(),
-                source_branch,
-                source_sha,
-                target_branch: target_branch.to_owned(),
-                target_sha,
-                status: "not_required".to_owned(),
-                conflicts: vec![],
-                error: None,
-            });
-            continue;
+        match repos.iter_mut().find(|(repo, _)| *repo == repo_id) {
+            Some((_, pending)) => pending.push(step),
+            None => repos.push((repo_id, vec![step])),
         }
-        let Some(target_branch) = step["targetBranch"].as_str() else {
-            errors.push(format!("{id}: merge_branch requires targetBranch"));
-            continue;
-        };
-        let Some(root) = roots.get(repo_id) else {
-            errors.push(format!(
-                "{id}: mergeability preflight requires a repo-root binding for {repo_id}"
-            ));
-            continue;
-        };
-        let Some((source_branch, source_sha)) = merge_source(plan, bundle, repo_id) else {
-            errors.push(format!("{id}: no pinned source for {repo_id}"));
-            continue;
-        };
-        let mut check = MergeCheck {
+    }
+    let limit = match crate::parallel::git_jobs() {
+        Ok(limit) => limit,
+        Err(error) => return (checks, vec![format!("{error:#}")]),
+    };
+    let mut results: Vec<(usize, Option<MergeCheck>, Option<String>)> = super::super::in_order(
+        &repos,
+        limit,
+        |(repo, _)| repo.to_string(),
+        |(_, pending)| {
+            pending
+                .iter()
+                .map(|step| {
+                    let index = steps
+                        .iter()
+                        .position(|s| std::ptr::eq(s, *step))
+                        .unwrap_or(0);
+                    let (check, error) = check_merge(plan, roots, bundle, mode, enabled, step);
+                    (index, check, error)
+                })
+                .collect::<Vec<_>>()
+        },
+    )
+    .into_iter()
+    .flatten()
+    .collect();
+    results.sort_by_key(|(index, _, _)| *index);
+    for (_, check, error) in results {
+        checks.extend(check);
+        errors.extend(error);
+    }
+    (checks, errors)
+}
+
+/// The preflight of one pending branch merge: its report entry, and the
+/// error that fails the whole preflight, if any.
+fn check_merge(
+    plan: &Value,
+    roots: &BTreeMap<String, PathBuf>,
+    bundle: &Value,
+    mode: CheckMode,
+    enabled: bool,
+    step: &Value,
+) -> (Option<MergeCheck>, Option<String>) {
+    let repo_id = step["repoId"].as_str().unwrap_or("");
+    let overridden = plan["integrationSources"][repo_id].is_object();
+    let id = step["id"].as_str().unwrap_or("");
+    if mode == CheckMode::Report && !enabled && !overridden {
+        // Reporting an unconfigured merge is informational even when the
+        // caller supplied no checkout bindings. Structural validation
+        // reports malformed plans separately from live readiness.
+        let (source_branch, source_sha) = merge_source(plan, bundle, repo_id).unwrap_or_default();
+        let target_branch = step["targetBranch"].as_str().unwrap_or("");
+        let target_sha = roots.get(repo_id).and_then(|root| {
+            target_tip(root, target_branch, destination(bundle, repo_id))
+                .ok()
+                .flatten()
+        });
+        let check = MergeCheck {
             step_id: id.to_owned(),
             repo_id: repo_id.to_owned(),
-            source_branch: source_branch.clone(),
-            source_sha: source_sha.clone(),
+            source_branch,
+            source_sha,
             target_branch: target_branch.to_owned(),
-            target_sha: None,
-            status: "pending".to_owned(),
+            target_sha,
+            status: "not_required".to_owned(),
             conflicts: vec![],
             error: None,
         };
-        // Integration source provenance is always verified live, whatever the
-        // mergeability policy: the override must stand on its own.
-        if plan["integrationSources"][repo_id].is_object() {
-            if let (Some(branch), Some(reviewed)) = (
-                source_branch.as_deref(),
-                plan["bundleHeads"][repo_id].as_str(),
-            ) {
-                if let Err(error) =
-                    verify_integration_source(root, repo_id, branch, &source_sha, reviewed, bundle)
-                {
-                    check.status = "source_drift".to_owned();
-                    check.error = Some(format!("{error:#}"));
-                    errors.push(format!("{error:#}"));
-                    checks.push(check);
-                    continue;
-                }
-            }
-        }
-        if !enabled {
-            // No policy declared. In report mode the entry is informational —
-            // resolve what is resolvable, require nothing. In apply mode only
-            // integration-source repositories reach this point, and their
-            // provenance was just verified above; no target is scanned or
-            // pinned for them.
-            if mode == CheckMode::Report {
-                check.target_sha = target_tip(root, target_branch, destination(bundle, repo_id))
-                    .ok()
-                    .flatten();
-            }
-            check.status = "not_required".to_owned();
-            checks.push(check);
-            continue;
-        }
-        let target_sha = match target_tip(root, target_branch, destination(bundle, repo_id)) {
-            Ok(Some(sha)) => sha,
-            Ok(None) => {
-                errors.push(format!(
-                    "{id}: target branch {target_branch} does not exist on origin for {repo_id}"
-                ));
-                check.status = "missing_target".to_owned();
-                checks.push(check);
-                continue;
-            }
-            Err(error) => {
-                errors.push(format!("{id}: failed to resolve target tip: {error:#}"));
-                check.status = "error".to_owned();
-                check.error = Some(format!("{error:#}"));
-                checks.push(check);
-                continue;
-            }
-        };
-        check.target_sha = Some(target_sha.clone());
-        match simulate_merge_for_bundle(
-            root,
-            repo_id,
-            source_branch.as_deref(),
-            &source_sha,
-            target_branch,
-            &target_sha,
-            bundle,
-        ) {
-            Ok(result) if result.contained => {
-                check.status = "already_contained".to_owned();
-            }
-            Ok(result) if result.conflicts.is_empty() => {
-                check.status = "mergeable".to_owned();
-            }
-            Ok(result) => {
-                check.status = "conflict".to_owned();
-                check.conflicts = result
-                    .conflicts
-                    .iter()
-                    .map(|file| {
-                        json!({
-                            "repo": repo_id,
-                            "source": source_sha,
-                            "target": target_sha,
-                            "file": file,
-                        })
-                    })
-                    .collect();
-                errors.push(format!(
-                    "{id}: {repo_id} source {source_sha} conflicts with {target_branch} ({target_sha}): {}",
-                    result.conflicts.join(", ")
-                ));
-            }
-            Err(error) => {
-                check.status = "error".to_owned();
-                check.error = Some(format!("{error:#}"));
-                errors.push(format!("{id}: merge simulation failed: {error:#}"));
-            }
-        }
-        checks.push(check);
+        return (Some(check), None);
     }
-    (checks, errors)
+    let Some(target_branch) = step["targetBranch"].as_str() else {
+        return (
+            None,
+            Some(format!("{id}: merge_branch requires targetBranch")),
+        );
+    };
+    let Some(root) = roots.get(repo_id) else {
+        return (
+            None,
+            Some(format!(
+                "{id}: mergeability preflight requires a repo-root binding for {repo_id}"
+            )),
+        );
+    };
+    let Some((source_branch, source_sha)) = merge_source(plan, bundle, repo_id) else {
+        return (None, Some(format!("{id}: no pinned source for {repo_id}")));
+    };
+    let mut check = MergeCheck {
+        step_id: id.to_owned(),
+        repo_id: repo_id.to_owned(),
+        source_branch: source_branch.clone(),
+        source_sha: source_sha.clone(),
+        target_branch: target_branch.to_owned(),
+        target_sha: None,
+        status: "pending".to_owned(),
+        conflicts: vec![],
+        error: None,
+    };
+    // Integration source provenance is always verified live, whatever the
+    // mergeability policy: the override must stand on its own.
+    if overridden {
+        if let (Some(branch), Some(reviewed)) = (
+            source_branch.as_deref(),
+            plan["bundleHeads"][repo_id].as_str(),
+        ) {
+            if let Err(error) =
+                verify_integration_source(root, repo_id, branch, &source_sha, reviewed, bundle)
+            {
+                check.status = "source_drift".to_owned();
+                check.error = Some(format!("{error:#}"));
+                return (Some(check), Some(format!("{error:#}")));
+            }
+        }
+    }
+    if !enabled {
+        // No policy declared. In report mode the entry is informational —
+        // resolve what is resolvable, require nothing. In apply mode only
+        // integration-source repositories reach this point, and their
+        // provenance was just verified above; no target is scanned or
+        // pinned for them.
+        if mode == CheckMode::Report {
+            check.target_sha = target_tip(root, target_branch, destination(bundle, repo_id))
+                .ok()
+                .flatten();
+        }
+        check.status = "not_required".to_owned();
+        return (Some(check), None);
+    }
+    let target_sha = match target_tip(root, target_branch, destination(bundle, repo_id)) {
+        Ok(Some(sha)) => sha,
+        Ok(None) => {
+            check.status = "missing_target".to_owned();
+            return (
+                Some(check),
+                Some(format!(
+                    "{id}: target branch {target_branch} does not exist on origin for {repo_id}"
+                )),
+            );
+        }
+        Err(error) => {
+            check.status = "error".to_owned();
+            check.error = Some(format!("{error:#}"));
+            return (
+                Some(check),
+                Some(format!("{id}: failed to resolve target tip: {error:#}")),
+            );
+        }
+    };
+    check.target_sha = Some(target_sha.clone());
+    let error = match simulate_merge_for_bundle(
+        root,
+        repo_id,
+        source_branch.as_deref(),
+        &source_sha,
+        target_branch,
+        &target_sha,
+        bundle,
+    ) {
+        Ok(result) if result.contained => {
+            check.status = "already_contained".to_owned();
+            None
+        }
+        Ok(result) if result.conflicts.is_empty() => {
+            check.status = "mergeable".to_owned();
+            None
+        }
+        Ok(result) => {
+            check.status = "conflict".to_owned();
+            check.conflicts = result
+                .conflicts
+                .iter()
+                .map(|file| {
+                    json!({
+                        "repo": repo_id,
+                        "source": source_sha,
+                        "target": target_sha,
+                        "file": file,
+                    })
+                })
+                .collect();
+            Some(format!(
+                "{id}: {repo_id} source {source_sha} conflicts with {target_branch} ({target_sha}): {}",
+                result.conflicts.join(", ")
+            ))
+        }
+        Err(error) => {
+            check.status = "error".to_owned();
+            check.error = Some(format!("{error:#}"));
+            Some(format!("{id}: merge simulation failed: {error:#}"))
+        }
+    };
+    (Some(check), error)
 }
 
 pub(crate) fn checks_to_json(checks: &[MergeCheck]) -> Vec<Value> {

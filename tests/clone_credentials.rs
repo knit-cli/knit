@@ -9,7 +9,8 @@
 mod common;
 
 use common::{
-    git, init_repo, isolated_git_config_global, isolated_knit_home, shell_quote, unique_temp_dir,
+    git, hold_knit_lock, init_repo, isolated_git_config_global, isolated_knit_home, shell_quote,
+    unique_temp_dir,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -853,7 +854,9 @@ fn denied_selected_credential_fails_closed_with_an_actionable_redacted_error() {
     let lock_dir = home.join(".knit/locks");
     fs::create_dir_all(&lock_dir).unwrap();
     let lock = lock_dir.join("forge-auth.lock");
-    fs::write(&lock, std::process::id().to_string()).unwrap();
+    let held = hold_knit_lock(&lock);
+    let mut locked_env = retry_env.to_vec();
+    locked_env.push(("KNIT_LOCK_WAIT_SECONDS", "1"));
     let blocked = root.join("blocked");
     let before = git_calls(&root).len();
     let (out, err, ok) = knit_run(
@@ -871,11 +874,11 @@ fn denied_selected_credential_fails_closed_with_an_actionable_redacted_error() {
             "work",
             "--no-worktree",
         ],
-        &retry_env,
+        &locked_env,
         None,
     );
-    fs::remove_file(lock).unwrap();
-    assert!(!ok && err.contains("Another Knit process"), "{out}{err}");
+    drop(held);
+    assert!(!ok && err.contains("Gave up after 1s"), "{out}{err}");
     assert_eq!(
         git_calls(&root).len(),
         before,

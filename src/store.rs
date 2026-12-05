@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 static BUNDLE_OVERRIDE: Mutex<Option<String>> = Mutex::new(None);
 
@@ -27,6 +28,10 @@ impl ActiveBundle {
             resolution_source: BundleResolutionSource::Config,
             _lock: None,
         }
+    }
+
+    pub fn holds_lock(&self) -> bool {
+        self._lock.is_some()
     }
 }
 
@@ -49,7 +54,9 @@ impl BundleResolutionSource {
     }
 }
 
+/// An exclusive OS file lock; the kernel releases it when the file closes or the process dies.
 pub struct KnitLock {
+    file: fs::File,
     path: PathBuf,
 }
 
@@ -84,6 +91,11 @@ fn load_active_bundle_inner(lock_for_update: bool) -> Result<ActiveBundle> {
     let bundle_path = root
         .join(".knit/bundles")
         .join(format!("{bundle_id}.bundle.json"));
+    let lock = if lock_for_update {
+        Some(acquire_bundle_lock(&root, &bundle_id)?)
+    } else {
+        None
+    };
     let bundle: ChangeGroup = read_json(&bundle_path)?;
     if lock_for_update {
         ensure_root_workspace_fallback_is_unambiguous(
@@ -95,11 +107,6 @@ fn load_active_bundle_inner(lock_for_update: bool) -> Result<ActiveBundle> {
             "update",
         )?;
     }
-    let lock = if lock_for_update {
-        Some(acquire_bundle_lock(&root, &bundle_id)?)
-    } else {
-        None
-    };
 
     Ok(ActiveBundle {
         root,
@@ -112,7 +119,7 @@ fn load_active_bundle_inner(lock_for_update: bool) -> Result<ActiveBundle> {
 
 pub fn save_active_bundle(active: &ActiveBundle) -> Result<()> {
     write_json(&active.bundle_path, &active.bundle)?;
-    crate::history::record_bundle_history(&active.root, &active.bundle)?;
+    crate::history::record_bundle_history_or_warn(&active.root, &active.bundle);
     Ok(())
 }
 
@@ -173,55 +180,8 @@ pub fn save_global_config(config: &KnitConfig) -> Result<()> {
 }
 
 fn write_private_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
     let text = serde_json::to_string_pretty(value).context("failed to serialize JSON")?;
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| "knit".to_string());
-    let temp_path = path.with_file_name(format!(
-        ".{file_name}.{}.{}.tmp",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&temp_path)
-        .with_context(|| format!("failed to create private config {}", temp_path.display()))?;
-    if let Err(error) = file.write_all(format!("{text}\n").as_bytes()) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(error).with_context(|| format!("failed to write {}", temp_path.display()));
-    }
-    drop(file);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(error) = fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600)) {
-            let _ = fs::remove_file(&temp_path);
-            return Err(error).with_context(|| {
-                format!("failed to restrict global config {}", temp_path.display())
-            });
-        }
-    }
-    match fs::rename(&temp_path, path) {
-        Ok(()) => Ok(()),
-        Err(_) if cfg!(windows) && path.exists() => {
-            fs::remove_file(path)
-                .with_context(|| format!("failed to replace {}", path.display()))?;
-            fs::rename(&temp_path, path)
-                .with_context(|| format!("failed to write {}", path.display()))
-        }
-        Err(error) => {
-            let _ = fs::remove_file(&temp_path);
-            Err(error).with_context(|| format!("failed to write {}", path.display()))
-        }
-    }
+    atomic_write(path, format!("{text}\n").as_bytes(), WriteMode::Private)
 }
 
 /// Merge user-global config with workspace config. Workspace remotes override global
@@ -348,138 +308,287 @@ pub fn set_workspace_active_bundle(root: &Path, bundle_id: &str) -> Result<()> {
     save_config(root, &config)
 }
 
+/// Hold an exclusive lock on `.knit/locks/<name>.lock`, waiting up to a minute for another holder.
 pub fn acquire_named_lock(root: &Path, name: &str) -> Result<KnitLock> {
+    acquire_lock(root, name, Duration::from_secs(60))
+}
+
+pub(crate) fn acquire_history_lock(root: &Path, project_id: &str) -> Result<KnitLock> {
+    acquire_lock(
+        root,
+        &format!("history-{project_id}"),
+        Duration::from_secs(30),
+    )
+}
+
+pub(crate) fn acquire_lock(root: &Path, name: &str, wait: Duration) -> Result<KnitLock> {
+    // Debug builds only: lets tests exercise the timeout without waiting a minute.
+    #[cfg(debug_assertions)]
+    let wait = match env::var("KNIT_LOCK_WAIT_SECONDS") {
+        Ok(value) if !wait.is_zero() => value.parse().map_or(wait, Duration::from_secs),
+        _ => wait,
+    };
     let dir = root.join(".knit/locks");
     fs::create_dir_all(&dir)
         .with_context(|| format!("failed to create Knit lock directory {}", dir.display()))?;
     let path = dir.join(format!("{name}.lock"));
-    if let Some(lock) = try_create_lock(&path)? {
-        return Ok(lock);
-    }
-
-    // A lock whose recorded holder process is gone is a leftover from a crash;
-    // reclaim it instead of demanding manual cleanup.
-    if lock_holder_is_dead(&path) {
-        let _ = fs::remove_file(&path);
-        if let Some(lock) = try_create_lock(&path)? {
-            return Ok(lock);
+    let started = Instant::now();
+    let mut pause = Duration::from_millis(5);
+    let mut announced = false;
+    loop {
+        let file = open_lock_file(&path, true)
+            .with_context(|| format!("failed to open Knit lock {}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => {
+                // The file is removed on release; a lock on an unlinked file
+                // would not exclude anyone, so lock the current one.
+                if !lock_file_is_current(&file, &path) {
+                    continue;
+                }
+                // A Knit older than file locks holds a lock by its pid alone.
+                if recorded_holder(&path).is_none_or(|pid| !holds_without_file_lock(pid)) {
+                    record_lock_holder(&file);
+                    return Ok(KnitLock { file, path });
+                }
+            }
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(error)) => {
+                return Err(error).with_context(|| format!("failed to lock {}", path.display()));
+            }
         }
+        drop(file);
+        let waited = started.elapsed();
+        if waited >= wait {
+            bail!(
+                "Gave up after {}s waiting for {} to finish; it holds {}. Run the command again once it is done, or stop that process if it is stuck.",
+                wait.as_secs(),
+                describe_lock_holder(&path),
+                path.display()
+            );
+        }
+        if !announced && waited >= Duration::from_secs(1) {
+            eprintln!("waiting for {} to finish…", describe_lock_holder(&path));
+            announced = true;
+        }
+        std::thread::sleep(pause.min(wait.saturating_sub(waited)));
+        pause = (pause * 2).min(Duration::from_millis(100));
     }
-
-    let holder = lock_holder_pid(&path)
-        .map(|pid| format!(" (pid {pid})"))
-        .unwrap_or_default();
-    bail!(
-        "Another Knit process{holder} is updating this state. Remove {} only if you are sure no Knit process is running.",
-        path.display()
-    )
 }
 
-fn try_create_lock(path: &Path) -> Result<Option<KnitLock>> {
-    match OpenOptions::new().write(true).create_new(true).open(path) {
-        Ok(mut file) => {
-            use std::io::Write;
-            let _ = write!(file, "{}", std::process::id());
-            Ok(Some(KnitLock {
-                path: path.to_path_buf(),
-            }))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+/// Take `.knit/locks/<name>.lock` only when nobody holds it; `None` when someone does.
+pub(crate) fn try_named_lock(root: &Path, name: &str) -> Result<Option<KnitLock>> {
+    if let Ok(lock) = acquire_lock(root, name, Duration::ZERO) {
+        return Ok(Some(lock));
+    }
+    let path = root.join(".knit/locks").join(format!("{name}.lock"));
+    if held_lock_holder(&path)?.is_some() {
+        return Ok(None);
+    }
+    acquire_lock(root, name, Duration::ZERO).map(Some)
+}
+
+/// Describe who holds the lock at `path`, or `None` when nobody holds it right now.
+pub(crate) fn held_lock_holder(path: &Path) -> Result<Option<String>> {
+    let file = match open_lock_file(path, false) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            Err(error).with_context(|| format!("failed to acquire Knit lock {}", path.display()))
+            return Err(error).with_context(|| format!("failed to open {}", path.display()))
+        }
+    };
+    match file.try_lock() {
+        Ok(()) if recorded_holder(path).is_some_and(holds_without_file_lock) => {
+            Ok(Some(describe_lock_holder(path)))
+        }
+        Ok(()) => Ok(None),
+        Err(fs::TryLockError::WouldBlock) => Ok(Some(describe_lock_holder(path))),
+        Err(fs::TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("failed to lock {}", path.display()))
         }
     }
 }
 
-fn lock_holder_pid(path: &Path) -> Option<u32> {
-    fs::read_to_string(path).ok()?.trim().parse().ok()
-}
-
-/// True only when the lock file records a holder pid and that process is
-/// verifiably gone. Locks without a pid (older Knit versions) and cases
-/// where liveness cannot be checked stay treated as held — never reclaim a
-/// lock that might still be active.
-fn lock_holder_is_dead(path: &Path) -> bool {
-    let Some(pid) = lock_holder_pid(path) else {
-        return false;
-    };
-    if pid == std::process::id() {
-        return false;
+fn open_lock_file(path: &Path, create: bool) -> std::io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(create);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Without FILE_SHARE_DELETE an older Knit cannot delete a held lock file.
+        options.share_mode(0x1 | 0x2);
     }
-    !process_is_running(pid)
+    options.open(path)
 }
 
 #[cfg(unix)]
-fn process_is_running(pid: u32) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(true)
+fn lock_file_is_current(file: &fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), fs::metadata(path)) {
+        (Ok(held), Ok(named)) => held.dev() == named.dev() && held.ino() == named.ino(),
+        _ => false,
+    }
 }
 
 #[cfg(windows)]
-fn process_is_running(pid: u32) -> bool {
-    use std::ffi::c_void;
+fn lock_file_is_current(_file: &fs::File, path: &Path) -> bool {
+    path.exists()
+}
 
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const STILL_ACTIVE: u32 = 259;
-    const ERROR_INVALID_PARAMETER: u32 = 87;
+/// The lock file holds the holder's pid and nothing else: Knit versions
+/// without file locks read it to tell a live holder from a crashed one.
+fn record_lock_holder(mut file: &fs::File) {
+    let _ = file.set_len(0);
+    let _ = file.write_all(std::process::id().to_string().as_bytes());
+}
 
-    extern "system" {
-        fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> *mut c_void;
-        fn GetExitCodeProcess(hProcess: *mut c_void, lpExitCode: *mut u32) -> i32;
-        fn CloseHandle(hObject: *mut c_void) -> i32;
-        fn GetLastError() -> u32;
+fn recorded_holder(path: &Path) -> Option<u32> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// Whether `pid` is another live process, which then holds the lock the old
+/// way: a holder with a file lock would have made `try_lock` fail.
+#[cfg(unix)]
+fn holds_without_file_lock(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return false;
     }
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // Signal 0 only checks that the process exists.
+    let exists = unsafe { libc::kill(pid, 0) == 0 };
+    exists || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
 
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            // Only treat "invalid parameter" as a definite "process gone"; other
-            // failures (e.g. access denied) mean we cannot verify liveness.
-            return GetLastError() != ERROR_INVALID_PARAMETER;
+#[cfg(not(unix))]
+fn holds_without_file_lock(_pid: u32) -> bool {
+    false
+}
+
+fn describe_lock_holder(path: &Path) -> String {
+    let Some(pid) = recorded_holder(path) else {
+        return "another Knit process".to_string();
+    };
+    match holder_command(pid) {
+        Some(command) => format!("`{command}` (pid {pid})"),
+        None => format!("another Knit process (pid {pid})"),
+    }
+}
+
+#[cfg(unix)]
+fn holder_command(pid: u32) -> Option<String> {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let command = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!command.is_empty()).then_some(command)
+}
+
+#[cfg(not(unix))]
+fn holder_command(_pid: u32) -> Option<String> {
+    None
+}
+
+impl Drop for KnitLock {
+    fn drop(&mut self) {
+        // Removed while still locked, so no later holder can lose its file.
+        // Windows cannot remove an open file; there it stays, naming a pid
+        // that is gone.
+        #[cfg(unix)]
+        if lock_file_is_current(&self.file, &self.path) {
+            let _ = fs::remove_file(&self.path);
         }
-        let mut exit_code = 0u32;
-        let ok = GetExitCodeProcess(handle, &mut exit_code);
-        CloseHandle(handle);
-        ok != 0 && exit_code == STILL_ACTIVE
+        #[cfg(not(unix))]
+        let _ = (&self.file, &self.path);
     }
 }
 
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    let text =
-        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let text = through_a_replace(|| fs::read_to_string(path))
+        .with_context(|| format!("failed to read {}", path.display()))?;
     serde_json::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))
 }
 
-/// Write JSON atomically: serialize to a sibling temp file, then rename over
-/// the target. A crash mid-write can no longer leave a torn artifact for a
-/// concurrent reader (another knit process or agent in the same workspace).
+/// Windows denies access to a file for a moment while another process renames
+/// a new version over it; try again instead of failing the command.
+fn through_a_replace<T>(mut action: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut attempts = if cfg!(windows) { 50 } else { 1 };
+    loop {
+        match action() {
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied && attempts > 1 => {
+                attempts -= 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Write JSON atomically, so a reader never sees a torn artifact.
 pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let text = serde_json::to_string_pretty(value).context("failed to serialize JSON")?;
+    atomic_write(path, format!("{text}\n").as_bytes(), WriteMode::Shared)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteMode {
+    Shared,
+    /// Readable and writable by the owner only (0600 on Unix).
+    Private,
+}
+
+/// Replace `path` with `bytes` through a synced sibling temp file and a rename.
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8], mode: WriteMode) -> Result<()> {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| "knit".to_string());
-    let temp_path = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
-    fs::write(&temp_path, format!("{text}\n"))
-        .with_context(|| format!("failed to write {}", temp_path.display()))?;
-    match fs::rename(&temp_path, path) {
-        Ok(()) => Ok(()),
-        // Windows refuses to rename over an existing file; fall back to
-        // replace-then-rename, accepting the tiny non-atomic window there.
-        Err(_) if cfg!(windows) && path.exists() => {
-            fs::remove_file(path)
-                .with_context(|| format!("failed to replace {}", path.display()))?;
-            fs::rename(&temp_path, path)
-                .with_context(|| format!("failed to write {}", path.display()))
+    let temp_path = path.with_file_name(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if mode == WriteMode::Private {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = options.open(&temp_path).and_then(|mut file| {
+        #[cfg(unix)]
+        if mode == WriteMode::Private {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
-        Err(error) => {
-            let _ = fs::remove_file(&temp_path);
-            Err(error).with_context(|| format!("failed to write {}", path.display()))
+        file.write_all(bytes)?;
+        file.sync_all()
+    });
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error).with_context(|| format!("failed to write {}", temp_path.display()));
+    }
+    // rename replaces the destination on Windows too; a failed rename leaves
+    // the previous file in place.
+    if let Err(error) = through_a_replace(|| fs::rename(&temp_path, path)) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error).with_context(|| format!("failed to write {}", path.display()));
+    }
+    // The rename is durable only once the directory entry reaches the disk.
+    #[cfg(unix)]
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
         }
     }
+    Ok(())
 }
 
 pub fn find_knit_root(start: &Path) -> Option<PathBuf> {
@@ -540,6 +649,13 @@ pub(crate) fn resolve_optional_bundle_id(
     if let Ok(bundle_id) = std::env::var("KNIT_BUNDLE") {
         let bundle_id = bundle_id.trim().to_string();
         if !bundle_id.is_empty() {
+            if let Some(cwd_bundle) =
+                infer_worktree_bundle(root, cwd).filter(|cwd_bundle| *cwd_bundle != bundle_id)
+            {
+                bail!(
+                    "KNIT_BUNDLE is set to `{bundle_id}`, but the current directory is inside bundle `{cwd_bundle}`'s worktree. Pass `--bundle {cwd_bundle}` (or `--bundle {bundle_id}`) to choose, or unset KNIT_BUNDLE."
+                );
+            }
             ensure_bundle_exists(root, &bundle_id)?;
             return Ok(Some((bundle_id, BundleResolutionSource::Env)));
         }
@@ -702,20 +818,30 @@ fn acquire_bundle_lock(root: &Path, bundle_id: &str) -> Result<BundleLock> {
 
 type BundleLock = KnitLock;
 
-impl Drop for KnitLock {
-    fn drop(&mut self) {
-        // On Windows a scanner or indexer can briefly hold a new file open, so
-        // a single delete may fail and leave the lock held by a live process.
-        let attempts = if cfg!(windows) { 50 } else { 1 };
-        for attempt in 1..=attempts {
-            match fs::remove_file(&self.path) {
-                Err(error)
-                    if error.kind() != std::io::ErrorKind::NotFound && attempt < attempts =>
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                _ => return,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_atomic_writes_to_one_path_always_leave_a_whole_file() {
+        let dir = std::env::temp_dir().join(crate::ids::node_id("atomic-write"));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shared.json");
+        std::thread::scope(|scope| {
+            for writer in 0..8 {
+                let path = &path;
+                scope.spawn(move || {
+                    for round in 0..25 {
+                        let value = serde_json::json!({"writer": writer, "round": round, "pad": "x".repeat(4096)});
+                        write_json(path, &value).unwrap();
+                        let read: serde_json::Value = read_json(path).unwrap();
+                        assert!(read["writer"].is_number());
+                    }
+                });
             }
-        }
+        });
+        let leftovers = fs::read_dir(&dir).unwrap().count();
+        assert_eq!(leftovers, 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

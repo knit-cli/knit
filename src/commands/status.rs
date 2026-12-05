@@ -3,14 +3,12 @@ use crate::checkout::{checkout_dir, checkout_display_path, checkout_mode_label, 
 use crate::commands::bundle::bundle_state;
 use crate::commands::bundle::BundleStatus;
 use crate::commands::review_reading::{self, Readiness, ReviewReading};
-use crate::git::current_branch;
-use crate::git::git_output;
 use crate::model::PublicationEntry;
 use crate::output as out;
-use crate::status::status_label;
+use crate::status::RepoSnapshot;
 use crate::store::{ensure_workspace_fallback_status_is_unambiguous, load_active_bundle};
-use crate::tracking::{behind_note, detect_ledger_drift, status_note};
-use anyhow::Result;
+use crate::tracking::{behind_note, ledger_drift_for_heads, status_note};
+use anyhow::{bail, Result};
 use serde::Serialize;
 
 /// Machine-readable `knit status --json` document. A host that drives knit
@@ -41,8 +39,11 @@ struct StatusRepo {
     worktree: String,
     mode: String,
     checkout_present: bool,
-    /// `clean`, `dirty`, or the missing-checkout reason.
+    /// `clean`, `dirty`, `broken`, or the missing-checkout reason.
     status: String,
+    /// Why a `broken` checkout could not be read, and what repairs it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    problem: Option<String>,
     /// True when an in-place checkout sits on a branch other than the bundle's.
     wrong_branch: bool,
     /// Commits made outside knit that the ledger has not recorded yet.
@@ -78,22 +79,51 @@ pub fn show_status(json: bool) -> Result<()> {
     // At the workspace base, a stale source checkout is the code people read
     // there; say so after the bundle status, or before the error that refuses
     // to pick a bundle. In `--json` mode it goes to stderr.
-    crate::commands::workspace::print_stale_source_checkouts_here(json);
-    shown
+    let repo_ids = shown.as_ref().ok().map(|(repo_ids, _)| repo_ids.as_slice());
+    crate::commands::workspace::print_stale_source_checkouts_here(json, repo_ids);
+    match shown?.1 {
+        0 => Ok(()),
+        1 => bail!("1 checkout could not be read; its row above says what repairs it."),
+        broken => {
+            bail!("{broken} checkouts could not be read; their rows above say what repairs them.")
+        }
+    }
 }
 
-fn show_bundle_status(json: bool) -> Result<()> {
+/// Prints the bundle's status. Returns its repo ids and how many of their
+/// checkouts could not be read.
+fn show_bundle_status(json: bool) -> Result<(Vec<String>, usize)> {
     let active = load_active_bundle()?;
     crate::commands::handoff::print_location(&active.bundle);
     ensure_workspace_fallback_status_is_unambiguous(&active)?;
-    let drift = detect_ledger_drift(&active)?;
+    let checkouts: Vec<_> = active
+        .bundle
+        .repos
+        .iter()
+        .map(|repo| (repo, checkout_dir(&active, repo)))
+        .collect();
+    let snapshots = crate::parallel::fan_out(
+        &checkouts,
+        crate::parallel::local_jobs()?,
+        |(repo, _)| repo.id.clone(),
+        |(_, dir)| dir.as_deref().map(RepoSnapshot::read).transpose(),
+        |_, _| {},
+    );
+    let heads: Vec<Option<String>> = snapshots
+        .iter()
+        .map(|snapshot| match snapshot {
+            Ok(Some(snapshot)) if !snapshot.rebasing() => snapshot.head.clone(),
+            _ => None,
+        })
+        .collect();
+    let drift = ledger_drift_for_heads(&active, &heads)?;
     let (unrecorded, behind) = (drift.unrecorded, drift.behind);
     let state = bundle_state(&active.bundle);
     let readings = review_reading::read_reviews(&active.bundle, chrono::Utc::now());
     let review_for = |repo_id: &str| readings.iter().find(|r| r.repo_id == repo_id).cloned();
 
     let mut repos = Vec::with_capacity(active.bundle.repos.len());
-    for repo in &active.bundle.repos {
+    for ((repo, dir), snapshot) in checkouts.iter().zip(snapshots) {
         let expected_branch = repo.feature_branch.clone();
         let worktree = checkout_display_path(repo);
         let mode = checkout_mode_label(repo).to_string();
@@ -105,49 +135,54 @@ fn show_bundle_status(json: bool) -> Result<()> {
             .iter()
             .find(|checkout| checkout.repo_id == repo.id)
             .map(behind_note);
-
-        let Some(status_dir) = checkout_dir(&active, repo) else {
-            let missing = if is_in_place(repo) {
-                "missing checkout"
-            } else {
-                "missing worktree"
-            };
-            repos.push(StatusRepo {
-                id: repo.id.clone(),
-                branch: None,
-                expected_branch,
-                worktree,
-                mode,
-                checkout_present: false,
-                status: missing.to_string(),
-                wrong_branch: false,
-                unrecorded: unrecorded_note,
-                behind: behind_note,
-                review: review_for(&repo.id),
-            });
-            continue;
-        };
-
-        let actual_branch =
-            current_branch(&status_dir)?.unwrap_or_else(|| "(detached)".to_string());
-        let wrong_branch = is_in_place(repo)
-            && repo.feature_branch.is_some()
-            && Some(&actual_branch) != repo.feature_branch.as_ref();
-        let short_status = git_output(&status_dir, ["status", "--short"])?;
-        repos.push(StatusRepo {
+        let mut row = StatusRepo {
             id: repo.id.clone(),
-            branch: Some(actual_branch),
+            branch: None,
             expected_branch,
             worktree,
             mode,
-            checkout_present: true,
-            status: status_label(&short_status).to_string(),
-            wrong_branch,
+            checkout_present: dir.is_some(),
+            status: String::new(),
+            problem: None,
+            wrong_branch: false,
             unrecorded: unrecorded_note,
             behind: behind_note,
             review: review_for(&repo.id),
-        });
+        };
+
+        match snapshot {
+            Ok(Some(snapshot)) => {
+                let actual_branch = snapshot
+                    .branch
+                    .clone()
+                    .unwrap_or_else(|| "(detached)".to_string());
+                row.wrong_branch = is_in_place(repo)
+                    && repo.feature_branch.is_some()
+                    && Some(&actual_branch) != repo.feature_branch.as_ref();
+                row.branch = Some(actual_branch);
+                row.status = snapshot.label().to_string();
+            }
+            Ok(None) => {
+                row.status = if is_in_place(repo) {
+                    "missing checkout"
+                } else {
+                    "missing worktree"
+                }
+                .to_string();
+            }
+            Err(error) => {
+                row.status = "broken".to_string();
+                row.problem = Some(format!(
+                    "{}; {}",
+                    first_line(&error),
+                    broken_checkout_repair(repo, dir.as_deref())
+                ));
+            }
+        }
+        repos.push(row);
     }
+    let broken = repos.iter().filter(|repo| repo.problem.is_some()).count();
+    let repo_ids = repos.iter().map(|repo| repo.id.clone()).collect();
 
     if json {
         let document = StatusDocument {
@@ -165,7 +200,7 @@ fn show_bundle_status(json: bool) -> Result<()> {
             revert_verified: latest_revert_verification(&active.bundle).map(|v| v.verified),
         };
         println!("{}", serde_json::to_string_pretty(&document)?);
-        return Ok(());
+        return Ok((repo_ids, broken));
     }
 
     println!(
@@ -216,6 +251,14 @@ fn show_bundle_status(json: bool) -> Result<()> {
         if let Some(note) = repo.unrecorded.as_ref().or(repo.behind.as_ref()) {
             label.push_str(&format!(" ({note})"));
         }
+        if let Some(problem) = &repo.problem {
+            label.push_str(&format!(": {problem}"));
+        } else if repo.status == "missing worktree" && state == BundleStatus::Open {
+            label.push_str(&format!(
+                " (run `knit --bundle {} bundle worktree`)",
+                active.bundle.id
+            ));
+        }
         println!(
             "{} {} {} {} {}",
             out::repo_field(&repo.id, 14),
@@ -229,7 +272,34 @@ fn show_bundle_status(json: bool) -> Result<()> {
     print_publication_summary(&active, &readings);
     print_closed_summary(&active, state);
 
-    Ok(())
+    Ok((repo_ids, broken))
+}
+
+fn first_line(error: &anyhow::Error) -> String {
+    format!("{error:#}")
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+/// What brings back a bundle checkout that exists but that git cannot read.
+fn broken_checkout_repair(repo: &crate::model::RepoEntry, dir: Option<&std::path::Path>) -> String {
+    if !std::path::Path::new(&repo.path).exists() {
+        return format!(
+            "its source repository {} is missing; move it back there (`knit doctor` lists every missing path)",
+            repo.path
+        );
+    }
+    match dir {
+        Some(dir) if !is_in_place(repo) => format!(
+            "run `git -C {} worktree repair {}`, or `knit doctor` to diagnose",
+            repo.path,
+            dir.display()
+        ),
+        _ => "run `knit doctor` to diagnose".to_string(),
+    }
 }
 
 fn latest_revert_verification(

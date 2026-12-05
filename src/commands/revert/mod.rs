@@ -20,6 +20,7 @@ use crate::store::{
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -70,6 +71,12 @@ struct RevertPlan {
     target_message: String,
     created_at: String,
     repos: Vec<RepoRevertPlan>,
+    /// Ledger id of the provider revert group, fixed before the first review opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group_id: Option<String>,
+    /// Revert review URL per repository, recorded as each one opens.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    opened_reviews: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,19 +111,55 @@ pub fn revert_target(target: &str, apply: bool, land: bool) -> Result<()> {
         return plan_revert(target);
     }
     if !land {
-        return apply_revert(target, false);
+        return apply_revert(target, false).map(|_| ());
     }
     let _clones = fallback::ClonesKept::start();
-    apply_revert(target, true)?;
-    crate::commands::land::land_default_destination()
+    let landed = match apply_revert(target, true)? {
+        Some(run) => crate::commands::land::resume_land_run(
+            Some(&run),
+            &[],
+            false,
+            false,
+            false,
+            None,
+            false,
+            &[],
+            None,
+            &[],
+            false,
+        ),
+        None => crate::commands::land::land_default_destination(),
+    };
+    landed.map_err(|error| {
+        let bundle = load_active_bundle()
+            .map(|active| active.bundle.id)
+            .unwrap_or_else(|_| "<bundle>".to_string());
+        error.context(format!(
+            "The revert PRs are open and recorded, but landing them stopped; `knit --bundle {bundle} land status` shows the landing run."
+        ))
+    })
 }
 
 fn plan_revert(target: &str) -> Result<()> {
     let active = load_active_bundle()?;
+    let target_node = resolve_log_node(&active.bundle.nodes, target)?;
+    if let Some(revert) = recorded_pr_revert(&active, &target_node.id) {
+        print_recorded_revert(&active, target_node, revert, false);
+        return Ok(());
+    }
+
+    let path = plan_path(&active, &target_node.id);
+    // A provider revert plan is the record of the reviews it already opened,
+    // so it is shown again instead of being replaced.
+    if target_node.node_type == "feature.landed" && path.exists() {
+        let plan = read_plan(&active, &path, target, &target_node.id)?;
+        print_plan(&plan, &path);
+        print_apply_hint(&plan);
+        return Ok(());
+    }
+
     let plan = build_plan(&active, target)?;
     preflight_plan(&active, &plan)?;
-
-    let path = plan_path(&active, &plan.target_node_id);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
@@ -127,9 +170,14 @@ fn plan_revert(target: &str) -> Result<()> {
     Ok(())
 }
 
-fn apply_revert(target: &str, land: bool) -> Result<()> {
+/// Returns the unfinished landing run of a revert recorded earlier, if any.
+fn apply_revert(target: &str, land: bool) -> Result<Option<PathBuf>> {
     let mut active = load_active_bundle_for_update()?;
     let target_node = resolve_log_node(&active.bundle.nodes, target)?.clone();
+    if let Some(revert) = recorded_pr_revert(&active, &target_node.id) {
+        print_recorded_revert(&active, &target_node, revert, land);
+        return unfinished_landing_since(&active, revert);
+    }
     let path = plan_path(&active, &target_node.id);
 
     // Provider reverts of a landing touch no checkout and every PR is
@@ -145,7 +193,7 @@ fn apply_revert(target: &str, land: bool) -> Result<()> {
         write_json(&path, &plan)?;
         print_plan(&plan, &path);
         println!();
-        return apply_provider_revert(&mut active, &plan, path, land);
+        return apply_provider_revert(&mut active, plan, path, land).map(|_| None);
     }
 
     if !path.exists() {
@@ -155,7 +203,33 @@ fn apply_revert(target: &str, land: bool) -> Result<()> {
         );
     }
 
-    let plan: RevertPlan = read_json(&path)?;
+    let plan = read_plan(&active, &path, target, &target_node.id)?;
+    preflight_plan(&active, &plan)?;
+    if plan_uses_provider_revert(&plan) {
+        return apply_provider_revert(&mut active, plan, path, land).map(|_| None);
+    }
+
+    apply_local_revert(&mut active, &plan, path).map(|_| None)
+}
+
+fn unfinished_landing_since(active: &ActiveBundle, revert: &BundleNode) -> Result<Option<PathBuf>> {
+    let Some(path) = crate::commands::land::latest_run_path(active)? else {
+        return Ok(None);
+    };
+    let run: serde_json::Value = read_json(&path)?;
+    let started_after = run["createdAt"]
+        .as_str()
+        .is_some_and(|created| created > revert.created_at.as_str());
+    Ok((started_after && run["status"] != "succeeded").then_some(path))
+}
+
+fn read_plan(
+    active: &ActiveBundle,
+    path: &Path,
+    target: &str,
+    target_node_id: &str,
+) -> Result<RevertPlan> {
+    let plan: RevertPlan = read_json(path)?;
     if plan.bundle_id != active.bundle.id {
         bail!(
             "Revert plan belongs to bundle {}, but resolved bundle is {}.",
@@ -163,20 +237,50 @@ fn apply_revert(target: &str, land: bool) -> Result<()> {
             active.bundle.id
         );
     }
-    if plan.target_node_id != target_node.id {
+    if plan.target_node_id != target_node_id {
         bail!(
-            "Revert plan targets {}, but {target} resolves to {} now. Re-run the plan.",
-            plan.target_node_id,
-            target_node.id
+            "Revert plan targets {}, but {target} resolves to {target_node_id} now. Re-run the plan.",
+            plan.target_node_id
         );
     }
+    Ok(plan)
+}
 
-    preflight_plan(&active, &plan)?;
-    if plan_uses_provider_revert(&plan) {
-        return apply_provider_revert(&mut active, &plan, path, land);
+/// The `pr.revert` node that already opened revert reviews for `target_node_id`.
+fn recorded_pr_revert<'a>(
+    active: &'a ActiveBundle,
+    target_node_id: &str,
+) -> Option<&'a BundleNode> {
+    active.bundle.nodes.iter().rev().find(|node| {
+        node.node_type == "pr.revert" && node.target_node_id.as_deref() == Some(target_node_id)
+    })
+}
+
+fn print_recorded_revert(
+    active: &ActiveBundle,
+    target_node: &BundleNode,
+    revert: &BundleNode,
+    landing_next: bool,
+) {
+    println!(
+        "{} {} is already reverted by PR revert group {}",
+        out::heading("Reverted:"),
+        out::node(&target_node.id),
+        out::node(&revert.id)
+    );
+    for url in &revert.publication_urls {
+        println!("  {} {url}", out::movement("revert PR"));
     }
-
-    apply_local_revert(&mut active, &plan, path)
+    if landing_next {
+        return;
+    }
+    crate::advice::print(
+        &active.root,
+        format!(
+            "run `knit --bundle {id} land`, then `knit --bundle {id} land apply` to merge the revert PRs that are still open.",
+            id = active.bundle.id
+        ),
+    );
 }
 
 fn repo_context(active: &ActiveBundle, repo_id: &str) -> Result<(usize, PathBuf)> {
@@ -261,14 +365,19 @@ fn print_plan(plan: &RevertPlan, path: &Path) {
         }
         for operation in &repo.operations {
             match operation.kind {
-                RevertOpKind::PrRevert => println!(
-                    "  {} {}",
-                    out::movement(operation.kind.as_str()),
-                    operation
-                        .selector
-                        .as_deref()
-                        .unwrap_or("(missing selector)")
-                ),
+                RevertOpKind::PrRevert => {
+                    println!(
+                        "  {} {}",
+                        out::movement(operation.kind.as_str()),
+                        operation
+                            .selector
+                            .as_deref()
+                            .unwrap_or("(missing selector)")
+                    );
+                    if let Some(url) = plan.opened_reviews.get(&repo.repo_id) {
+                        println!("  {} {url}", out::muted("revert PR already open:"));
+                    }
+                }
                 _ => println!(
                     "  {} {}",
                     out::movement(operation.kind.as_str()),
@@ -291,9 +400,14 @@ fn print_apply_hint(plan: &RevertPlan) {
     } else {
         String::new()
     };
+    let label = if plan.opened_reviews.is_empty() {
+        "Apply:"
+    } else {
+        "Continue:"
+    };
     println!(
         "{} knit {bundle_flag}revert {} --apply",
-        out::heading("Apply:"),
+        out::heading(label),
         plan.target_ref
     );
 }

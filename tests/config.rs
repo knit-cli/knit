@@ -73,8 +73,14 @@ fn bundle_lifecycle_clean_schema_migrate_doctor_and_advice_work() {
 
     assert!(knit(&workspace, ["doctor"]).contains("Knit doctor: ok"));
     fs::write(workspace.join(".knit/locks/stale.lock"), "").unwrap();
-    assert!(knit_fails(&workspace, ["doctor"]).contains("stale lock"));
-    fs::remove_file(workspace.join(".knit/locks/stale.lock")).unwrap();
+    assert!(knit(&workspace, ["doctor"]).contains("Knit doctor: ok"));
+    let held = hold_knit_lock(&workspace.join(".knit/locks/stale.lock"));
+    let doctor = knit_fails(&workspace, ["doctor"]);
+    assert!(
+        doctor.contains("holds") && doctor.contains("stale.lock"),
+        "{doctor}"
+    );
+    drop(held);
 
     knit(&workspace, ["config", "set", "advice", "false"]);
     assert!(fs::read_to_string(workspace.join(".knit/config.json"))

@@ -275,20 +275,22 @@ pub(super) fn assess_bundles(
     } else {
         crate::parallel::git_jobs()?
     };
-    let results: Mutex<Vec<(String, Result<PruneAssessment>)>> = Mutex::new(Vec::new());
-    std::thread::scope(|scope| {
-        crate::parallel::spawn_bounded(scope, &jobs, limit, |(path, bundle)| {
-            let mut bundle = bundle.lock().unwrap();
+    let results = crate::parallel::fan_out(
+        &jobs,
+        limit,
+        |(path, _)| path.display().to_string(),
+        |(path, bundle)| {
+            let mut bundle = bundle.lock().unwrap_or_else(|error| error.into_inner());
             let id = bundle.id.clone();
-            let result = assess_bundle(root, path, &mut bundle, refresh, cache);
-            results.lock().unwrap().push((id, result));
-        });
-    });
-
-    for (id, result) in results.into_inner().unwrap() {
+            assess_bundle(root, path, &mut bundle, refresh, cache)
+                .map_err(|err| anyhow::anyhow!("{id}: skipped during prune scan: {err:#}"))
+        },
+        |_, _| {},
+    );
+    for result in results {
         match result {
             Ok(assessment) => assessments.push(assessment),
-            Err(err) => print_prune_warning(format!("{id}: skipped during prune scan: {err:#}")),
+            Err(err) => print_prune_warning(format!("{err:#}")),
         }
     }
     // Workers finish in whatever order the hosts answer; the listing should

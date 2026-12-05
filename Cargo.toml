@@ -2,7 +2,7 @@
 # Published as `knit-cli` (the crates.io name `knit` is taken); the installed
 # binary is still `knit`.
 name = "knit-cli"
-version = "0.1.0-alpha.60"
+version = "0.1.0-alpha.61"
 edition = "2021"
 license = "Apache-2.0"
 description = "A local-first CLI for coordinating cross-repo feature bundles."
@@ -11,7 +11,7 @@ homepage = "https://github.com/knit-cli/knit"
 readme = "README.md"
 keywords = ["git", "monorepo", "worktree", "cross-repo", "orchestration"]
 categories = ["command-line-utilities", "development-tools"]
-rust-version = "1.86"
+rust-version = "1.89"
 
 [lib]
 name = "knit"
@@ -26,7 +26,7 @@ members = [".", "crates/knit-runtime"]
 
 [dependencies]
 anyhow = "1"
-knit-runtime = { version = "0.1.0-alpha.60", path = "crates/knit-runtime" }
+knit-runtime = { version = "0.1.0-alpha.61", path = "crates/knit-runtime" }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
 ctrlc = { version = "3.4", features = ["termination"] }

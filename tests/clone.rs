@@ -586,6 +586,13 @@ fn clone_fetches_each_bundle_artifact_individually() {
                     "lifecycleState": "open",
                     "currentArtifact": {"artifactHash": "hash-c", "sizeBytes": 42},
                 },
+                // The server cannot produce this one's artifact.
+                {
+                    "id": "rb-3",
+                    "slug": "feature-b",
+                    "lifecycleState": "open",
+                    "currentArtifact": {"artifactHash": "hash-b", "sizeBytes": 42},
+                },
             ],
             "historyEvents": [],
         }
@@ -647,16 +654,39 @@ fn clone_fetches_each_bundle_artifact_individually() {
         document["bundles"]["restored"],
         serde_json::json!(["feature-a"])
     );
+    let dropped = document["bundles"]["dropped"].as_array().unwrap();
+    assert_eq!(dropped.len(), 2, "{document}");
     assert_eq!(
-        document["bundles"]["dropped"],
-        serde_json::json!([{"id": "feature-c", "missingRepos": ["frontend"]}])
+        dropped[0],
+        serde_json::json!({"id": "feature-c", "missingRepos": ["frontend"]})
+    );
+    assert_eq!(dropped[1]["id"], "feature-b", "{document}");
+    assert_eq!(dropped[1]["missingRepos"], serde_json::json!([]));
+    assert!(
+        dropped[1]["error"].as_str().unwrap().contains("404"),
+        "{document}"
     );
 
-    // One request per bundle, in export order.
-    assert_eq!(
-        recorded_artifact_fetches(&fake_dir),
-        vec!["rb-1".to_string(), "rb-2".to_string()]
+    // One request per bundle; up to three run at once, so in no fixed order.
+    let mut fetches = recorded_artifact_fetches(&fake_dir);
+    fetches.sort();
+    assert_eq!(fetches, vec!["rb-1", "rb-2", "rb-3"]);
+    let (human, stderr, success) = knit_split_output(
+        &root,
+        &[
+            "clone",
+            "acme/demo",
+            root.join("second").to_str().unwrap(),
+            "--remote",
+            "hosted",
+            "--url",
+            &base_url,
+            "--no-worktree",
+        ],
+        &[],
     );
+    assert!(success, "{stderr}");
+    assert!(human.contains("knit bundle pull feature-b"), "{human}");
 
     let restored: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(target.join(".knit/bundles/feature-a.bundle.json")).unwrap(),

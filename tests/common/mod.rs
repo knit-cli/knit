@@ -124,24 +124,57 @@ fn dunce_canonicalize_or(path: PathBuf) -> PathBuf {
 }
 
 pub fn init_repo(path: &Path, label: &str) {
+    let key = format!("repo:{label}");
+    if let Some((template, _)) = fixture_template(&key) {
+        copy_tree(&template.join("repo"), path);
+        git(path, ["update-index", "-q", "--refresh"]);
+        return;
+    }
     fs::create_dir_all(path).unwrap();
-    git(path, ["init"]);
-    git(path, ["checkout", "-b", "main"]);
-    git(path, ["config", "user.email", "knit@example.test"]);
-    git(path, ["config", "user.name", "Knit Smoke"]);
+    git(path, ["init", "-b", "main"]);
+    let config = path.join(".git/config");
+    let mut text = fs::read_to_string(&config).unwrap();
     // Tests write and assert LF content; Git for Windows defaults to
     // autocrlf=true, which would rewrite checkouts to CRLF.
-    git(path, ["config", "core.autocrlf", "false"]);
+    text.push_str(
+        "[user]\n\temail = knit@example.test\n\tname = Knit Smoke\n[core]\n\tautocrlf = false\n",
+    );
+    fs::write(&config, text).unwrap();
     fs::write(path.join("app.txt"), format!("{label}\n")).unwrap();
     git(path, ["add", "app.txt"]);
     git(path, ["commit", "-m", &format!("Initial {label}")]);
+    save_fixture_template(&key, &[("repo", path)], path);
 }
 
 pub fn init_remote_repo(root: &Path, label: &str) -> (PathBuf, PathBuf, PathBuf) {
     let seed = root.join(format!("{label}-seed"));
-    init_repo(&seed, label);
-
     let remote = root.join(format!("{label}.git"));
+    let local = root.join(label);
+    let collaborator = root.join(format!("{label}-collaborator"));
+    let key = format!("remote:{label}");
+    if let Some((template, built_in)) = fixture_template(&key) {
+        for (name, repo) in [
+            ("seed", &seed),
+            ("bare", &remote),
+            ("local", &local),
+            ("collaborator", &collaborator),
+        ] {
+            copy_tree(&template.join(name), repo);
+        }
+        for config in [
+            remote.join("config"),
+            local.join(".git/config"),
+            collaborator.join(".git/config"),
+        ] {
+            retarget_config_paths(&config, &built_in, root);
+        }
+        for checkout in [&seed, &local, &collaborator] {
+            git(checkout, ["update-index", "-q", "--refresh"]);
+        }
+        return (remote, local, collaborator);
+    }
+
+    init_repo(&seed, label);
     git(
         root,
         [
@@ -151,36 +184,101 @@ pub fn init_remote_repo(root: &Path, label: &str) -> (PathBuf, PathBuf, PathBuf)
             remote.to_str().unwrap(),
         ],
     );
-
-    let local = root.join(label);
     // autocrlf must be set at clone time: setting it after checkout leaves a
     // CRLF-smudged working tree that git then reports as modified.
-    git(
-        root,
-        [
-            "clone",
-            "--config",
-            "core.autocrlf=false",
-            remote.to_str().unwrap(),
-            local.to_str().unwrap(),
+    for checkout in [&local, &collaborator] {
+        git(
+            root,
+            [
+                "clone",
+                "--config",
+                "core.autocrlf=false",
+                "--config",
+                "user.email=knit@example.test",
+                "--config",
+                "user.name=Knit Smoke",
+                remote.to_str().unwrap(),
+                checkout.to_str().unwrap(),
+            ],
+        );
+    }
+    save_fixture_template(
+        &key,
+        &[
+            ("seed", &seed),
+            ("bare", &remote),
+            ("local", &local),
+            ("collaborator", &collaborator),
         ],
-    );
-    configure_git_user(&local);
-
-    let collaborator = root.join(format!("{label}-collaborator"));
-    git(
         root,
-        [
-            "clone",
-            "--config",
-            "core.autocrlf=false",
-            remote.to_str().unwrap(),
-            collaborator.to_str().unwrap(),
-        ],
     );
-    configure_git_user(&collaborator);
-
     (remote, local, collaborator)
+}
+
+type FixtureTemplates = std::collections::BTreeMap<String, (PathBuf, PathBuf)>;
+
+/// Fixture repositories already built by this test process, by kind and
+/// label: a private copy plus the directory they were first built in. Copying
+/// one costs a fraction of the git processes building it does.
+static FIXTURE_TEMPLATES: std::sync::Mutex<FixtureTemplates> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn fixture_template(key: &str) -> Option<(PathBuf, PathBuf)> {
+    FIXTURE_TEMPLATES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(key)
+        .cloned()
+}
+
+fn save_fixture_template(key: &str, repos: &[(&str, &Path)], built_in: &Path) {
+    let template = unique_temp_dir();
+    for (name, repo) in repos {
+        copy_tree(repo, &template.join(name));
+    }
+    FIXTURE_TEMPLATES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(key.to_string())
+        .or_insert((template, built_in.to_path_buf()));
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else if let Err(error) = fs::copy(entry.path(), &target) {
+            // A lock file git removed between the listing and the copy.
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+        }
+    }
+}
+
+/// Point paths a copied fixture's git config records under `old_root` (clone
+/// origins) at the same names under `new_root`, in whichever spelling git used.
+fn retarget_config_paths(config: &Path, old_root: &Path, new_root: &Path) {
+    let text = fs::read_to_string(config).unwrap();
+    let (old_root, new_root) = (old_root.to_str().unwrap(), new_root.to_str().unwrap());
+    let spellings: [fn(&str) -> String; 3] = [
+        |path| path.to_string(),
+        |path| path.replace('\\', "\\\\"),
+        |path| path.replace('\\', "/"),
+    ];
+    let Some(spell) = spellings
+        .iter()
+        .find(|spell| text.contains(&spell(old_root)))
+    else {
+        assert!(
+            !text.contains("url ="),
+            "{}: unrecognised remote path in\n{text}",
+            config.display()
+        );
+        return;
+    };
+    fs::write(config, text.replace(&spell(old_root), &spell(new_root))).unwrap();
 }
 
 pub fn configure_git_user(path: &Path) {
@@ -265,9 +363,13 @@ sleep {seconds}
 }
 
 /// A pre-push hook that records how many pushes were in flight at once, so a
-/// test can assert the pool never exceeded its limit.
+/// test can assert the pool never exceeded its limit. Each push waits until a
+/// second one is in flight (or every probed push has started), so a pool of two
+/// is seen running two at once without relying on timing.
 pub fn install_concurrency_probe_hook(repo: &Path, state: &Path) {
     fs::create_dir_all(state).unwrap();
+    let total = read_counter(state, "total") + 1;
+    fs::write(state.join("total"), format!("{total}\n")).unwrap();
     write_hook(
         repo,
         "pre-push",
@@ -276,19 +378,41 @@ pub fn install_concurrency_probe_hook(repo: &Path, state: &Path) {
 set -eu
 state={state}
 lock="$state/lock"
-enter() {{
+lock() {{
   # The shell's noclobber create is atomic. uutils `mkdir` (Ubuntu 26.04)
   # can report success to two processes creating the same directory.
   while ! (set -C; : > "$lock") 2>/dev/null; do sleep 0.01; done
+}}
+enter() {{
+  lock
   live=$(cat "$state/live" 2>/dev/null || echo 0)
   live=$((live + $1))
   printf '%s\n' "$live" > "$state/live"
   peak=$(cat "$state/peak" 2>/dev/null || echo 0)
   if [ "$live" -gt "$peak" ]; then printf '%s\n' "$live" > "$state/peak"; fi
+  if [ "$1" -gt 0 ]; then
+    entered=$(cat "$state/entered" 2>/dev/null || echo 0)
+    printf '%s\n' "$((entered + 1))" > "$state/entered"
+  fi
   rm -f "$lock"
 }}
+waiting() {{
+  lock
+  live=$(cat "$state/live")
+  entered=$(cat "$state/entered")
+  rm -f "$lock"
+  [ "$live" -lt 2 ] && [ "$entered" -lt "$(cat "$state/total")" ]
+}}
 enter 1
-sleep 0.3
+i=0
+while waiting; do
+  i=$((i + 1))
+  if [ "$i" -ge 1000 ]; then
+    echo "timed out waiting for a concurrent push" >&2
+    exit 42
+  fi
+  sleep 0.01
+done
 enter -1
 "#,
             state = shell_quote(&state.to_string_lossy())
@@ -447,35 +571,108 @@ pub fn isolated_git_config_global() -> String {
 /// assertions. Test-provided env is applied after, so a test can still set any
 /// of these deliberately.
 fn scrub_ambient_git_identity(command: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        let key = key.to_string_lossy();
+        if key.starts_with("GIT_AUTHOR_") || key.starts_with("GIT_COMMITTER_") {
+            command.env_remove(key.as_ref());
+        }
+    }
     command
-        .env_remove("GIT_AUTHOR_NAME")
-        .env_remove("GIT_AUTHOR_EMAIL")
-        .env_remove("GIT_COMMITTER_NAME")
-        .env_remove("GIT_COMMITTER_EMAIL")
         .env_remove("T3_ACTOR_SESSION")
         .env_remove("T3_ACTOR_LABEL")
         .env_remove("T3_ACTOR_EMAIL");
 }
 
-// KNIT_BUNDLE and KNIT_SESSION are removed everywhere: the test process may
-// itself run inside a knit bundle / agent session (dogfooding), and inherited
-// bundle targeting or ledger attribution would break hermetic assertions.
-// Test-provided env is applied after, so a test can still set either.
+/// A command for `program` (git, knit or a fixture) that sees none of the
+/// developer's or agent session's environment: config injected through
+/// `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS` (read before global config, so
+/// an isolated `GIT_CONFIG_GLOBAL` alone does not shield against it), system
+/// config, identity, editor, and the bundle/session a dogfooding run sits in.
+/// Forge retries do not sleep unless a test sets `KNIT_RETRY_BASE_MS` itself.
+pub fn hermetic(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env("KNIT_HOME", isolated_knit_home())
+        .env("GIT_CONFIG_GLOBAL", isolated_git_config_global())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        // Replaces any injected config. Background maintenance would create
+        // and remove files in a fixture while a test copies or inspects it.
+        .env("GIT_CONFIG_COUNT", "2")
+        .env("GIT_CONFIG_KEY_0", "maintenance.auto")
+        .env("GIT_CONFIG_VALUE_0", "false")
+        .env("GIT_CONFIG_KEY_1", "gc.auto")
+        .env("GIT_CONFIG_VALUE_1", "0")
+        .env("KNIT_RETRY_BASE_MS", "0")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_EDITOR")
+        .env_remove("KNIT_BUNDLE")
+        .env_remove("KNIT_SESSION")
+        .env_remove("ELECTRON_RUN_AS_NODE");
+    scrub_ambient_git_identity(&mut command);
+    command
+}
+
+/// The knit binary under test in `cwd`, hermetic, with `env` applied last so a
+/// test can still override any default (for example its own `KNIT_HOME`).
+pub fn knit_command<I, S>(cwd: &Path, args: I, env: &[(&str, &str)]) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut command = hermetic(env!("CARGO_BIN_EXE_knit"));
+    command.args(args).current_dir(cwd);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command
+}
+
+/// `knit_command` with `fake_bin` first on PATH and `var` naming the fake's state directory.
+fn knit_with_fake_bin_command<I, S>(
+    cwd: &Path,
+    args: I,
+    fake_bin: &Path,
+    var: &str,
+    fake_dir: &Path,
+    env: &[(&str, &str)],
+) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let old_path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(fake_bin.to_path_buf()).chain(std::env::split_paths(&old_path)),
+    )
+    .unwrap();
+    let mut command = knit_command(cwd, args, &[]);
+    command.env("PATH", path).env(var, fake_dir);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command
+}
+
+/// Run an expected failure: knit must exit with its user-facing error codes
+/// (1 for errors, 2 for usage errors), never a panic or a signal.
+pub fn expect_failure(mut command: Command) -> String {
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        matches!(output.status.code(), Some(1 | 2)) && !stderr.contains("panicked at"),
+        "expected a clean failure (exit 1 or 2), got {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+    format!("{stdout}{stderr}")
+}
+
 pub fn knit<I, S>(cwd: &Path, args: I) -> String
 where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_knit"));
-    command
-        .args(args)
-        .current_dir(cwd)
-        .env("KNIT_HOME", isolated_knit_home())
-        .env("GIT_CONFIG_GLOBAL", isolated_git_config_global())
-        .env_remove("KNIT_BUNDLE")
-        .env_remove("KNIT_SESSION");
-    scrub_ambient_git_identity(&mut command);
-    run(command)
+    run(knit_command(cwd, args, &[]))
 }
 
 pub fn knit_with_env<I, S>(cwd: &Path, args: I, env: &[(&str, &str)]) -> String
@@ -483,20 +680,21 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_knit"));
-    command
-        .args(args)
-        .current_dir(cwd)
-        .env("KNIT_HOME", isolated_knit_home())
-        .env("GIT_CONFIG_GLOBAL", isolated_git_config_global())
-        .env_remove("KNIT_BUNDLE")
-        .env_remove("KNIT_SESSION");
-    scrub_ambient_git_identity(&mut command);
-    // Test-provided env wins, so a test can still point KNIT_HOME at its own dir.
-    for (key, value) in env {
-        command.env(key, value);
-    }
-    run(command)
+    run(knit_command(cwd, args, env))
+}
+
+/// Like `expect_failure`, for a test whose own fixture kills knit: a death
+/// by signal is accepted, a panic still is not.
+pub fn expect_failure_or_kill(mut command: Command) -> String {
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        matches!(output.status.code(), Some(1 | 2) | None) && !stderr.contains("panicked at"),
+        "expected a failure or a kill, got {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+    format!("{stdout}{stderr}")
 }
 
 pub fn knit_fails<I, S>(cwd: &Path, args: I) -> String
@@ -504,22 +702,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_knit"));
-    command
-        .args(args)
-        .current_dir(cwd)
-        .env("KNIT_HOME", isolated_knit_home())
-        .env("GIT_CONFIG_GLOBAL", isolated_git_config_global())
-        .env_remove("KNIT_BUNDLE")
-        .env_remove("KNIT_SESSION");
-    scrub_ambient_git_identity(&mut command);
-    let output = command.output().unwrap();
-    assert!(!output.status.success());
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
+    expect_failure(knit_command(cwd, args, &[]))
 }
 
 pub fn knit_fails_with_env<I, S>(cwd: &Path, args: I, env: &[(&str, &str)]) -> String
@@ -527,25 +710,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_knit"));
-    command
-        .args(args)
-        .current_dir(cwd)
-        .env("KNIT_HOME", isolated_knit_home())
-        .env("GIT_CONFIG_GLOBAL", isolated_git_config_global())
-        .env_remove("KNIT_BUNDLE")
-        .env_remove("KNIT_SESSION");
-    scrub_ambient_git_identity(&mut command);
-    for (key, value) in env {
-        command.env(key, value);
-    }
-    let output = command.output().unwrap();
-    assert!(!output.status.success());
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
+    expect_failure(knit_command(cwd, args, env))
 }
 
 pub fn knit_with_fake_gh<I, S>(cwd: &Path, args: I, fake_bin: &Path, fake_gh_dir: &Path) -> String
@@ -563,6 +728,29 @@ pub fn knit_with_fake_gh_env<I, S>(
     fake_gh_dir: &Path,
     env: &[(&str, &str)],
 ) -> String
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    run(knit_with_fake_bin_command(
+        cwd,
+        args,
+        fake_bin,
+        "GH_FAKE_DIR",
+        fake_gh_dir,
+        env,
+    ))
+}
+
+/// The command `knit_with_fake_gh_env` runs, for tests that drive the
+/// process themselves (timing it, signalling it).
+pub fn knit_command_with_fake_gh<I, S>(
+    cwd: &Path,
+    args: I,
+    fake_bin: &Path,
+    fake_gh_dir: &Path,
+    env: &[(&str, &str)],
+) -> Command
 where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
@@ -586,7 +774,20 @@ where
     for (key, value) in env {
         command.env(key, value);
     }
-    run(command)
+    command
+}
+
+/// Whether a process with this pid still runs (a zombie counts as gone).
+#[cfg(unix)]
+pub fn process_alive(pid: &str) -> bool {
+    Command::new("ps")
+        .args(["-o", "stat=", "-p", pid.trim()])
+        .output()
+        .map(|output| {
+            let stat = String::from_utf8_lossy(&output.stdout);
+            output.status.success() && !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+        })
+        .unwrap_or(false)
 }
 
 pub fn knit_fails_with_fake_gh<I, S>(
@@ -613,32 +814,14 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let old_path = std::env::var_os("PATH").unwrap_or_default();
-    let path = std::env::join_paths(
-        std::iter::once(fake_bin.to_path_buf()).chain(std::env::split_paths(&old_path)),
-    )
-    .unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_knit"));
-    command
-        .args(args)
-        .current_dir(cwd)
-        .env("KNIT_HOME", isolated_knit_home())
-        .env("GIT_CONFIG_GLOBAL", isolated_git_config_global())
-        .env_remove("KNIT_BUNDLE")
-        .env_remove("KNIT_SESSION")
-        .env("PATH", path)
-        .env("GH_FAKE_DIR", fake_gh_dir);
-    scrub_ambient_git_identity(&mut command);
-    for (key, value) in env {
-        command.env(key, value);
-    }
-    let output = command.output().unwrap();
-    assert!(!output.status.success());
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
+    expect_failure(knit_with_fake_bin_command(
+        cwd,
+        args,
+        fake_bin,
+        "GH_FAKE_DIR",
+        fake_gh_dir,
+        env,
+    ))
 }
 
 pub fn knit_with_fake_forge<I, S>(
@@ -652,23 +835,9 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let old_path = std::env::var_os("PATH").unwrap_or_default();
-    let path = std::env::join_paths(
-        std::iter::once(fake_bin.to_path_buf()).chain(std::env::split_paths(&old_path)),
-    )
-    .unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_knit"));
-    command
-        .args(args)
-        .current_dir(cwd)
-        .env("KNIT_HOME", isolated_knit_home())
-        .env("GIT_CONFIG_GLOBAL", isolated_git_config_global())
-        .env_remove("KNIT_BUNDLE")
-        .env_remove("KNIT_SESSION")
-        .env("PATH", path)
-        .env("FORGE_FAKE_DIR", fake_dir);
+    let mut command =
+        knit_with_fake_bin_command(cwd, args, fake_bin, "FORGE_FAKE_DIR", fake_dir, &[]);
     scrub_ambient_forge_env(&mut command);
-    scrub_ambient_git_identity(&mut command);
     for (key, value) in env {
         command.env(key, value);
     }
@@ -701,9 +870,8 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let mut command = Command::new("git");
+    let mut command = hermetic("git");
     command.args(args).current_dir(cwd);
-    scrub_ambient_git_identity(&mut command);
     run(command)
 }
 
@@ -712,9 +880,8 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let mut command = Command::new("git");
+    let mut command = hermetic("git");
     command.args(args).current_dir(cwd);
-    scrub_ambient_git_identity(&mut command);
     command.stdout(Stdio::null()).stderr(Stdio::null());
     command.status().unwrap().success()
 }
@@ -908,6 +1075,13 @@ if [ "$1" = "api" ]; then
           printf '[]\n'
         fi
       elif [ "$method" = "POST" ]; then
+        if [ -f "$GH_FAKE_DIR/create-fail-$pr_repo" ]; then
+          cat "$GH_FAKE_DIR/create-fail-$pr_repo" >&2
+          if [ -f "$GH_FAKE_DIR/create-fail-once-$pr_repo" ]; then
+            rm -f "$GH_FAKE_DIR/create-fail-once-$pr_repo" "$GH_FAKE_DIR/create-fail-$pr_repo"
+          fi
+          exit 1
+        fi
         if [ "$input" = "-" ]; then
           cat > "$GH_FAKE_DIR/api-$pr_repo.json"
           sed -n 's/.*"head":"\([^"]*\)".*/\1/p' "$GH_FAKE_DIR/api-$pr_repo.json" > "$GH_FAKE_DIR/api-$pr_repo.head"
@@ -996,6 +1170,14 @@ case "$sub" in
     printf 'x\n' >> "$GH_FAKE_DIR/create-attempts-$repo"
     printf 'pr-create-%s\n' "$repo" >> "$GH_FAKE_DIR/order-log.txt"
     touch "$GH_FAKE_DIR/create-attempted-$repo"
+    # A host that never answers: record who is waiting so a test can check
+    # that nothing outlives the timeout.
+    if [ -f "$GH_FAKE_DIR/create-hang-$repo" ]; then
+      printf '%s\n' "$$" > "$GH_FAKE_DIR/create-hang-$repo.pid"
+      sleep 30 &
+      printf '%s\n' "$!" > "$GH_FAKE_DIR/create-hang-$repo.sleep"
+      wait "$!"
+    fi
     if [ -f "$GH_FAKE_DIR/create-gate-$repo" ]; then
       sh "$GH_FAKE_DIR/create-gate-$repo"
     fi
@@ -1021,6 +1203,20 @@ case "$sub" in
     tail="${url#https://github.com/acme/}"
     pr_repo="${tail%%/*}"
     number="${url##*/}"
+    # `view-rendezvous` holds a repo count: each view waits (bounded) for that
+    # many views to be in flight at once and records whether they met.
+    if [ -f "$GH_FAKE_DIR/view-rendezvous" ]; then
+      : > "$GH_FAKE_DIR/view-arrived-$pr_repo"
+      want="$(cat "$GH_FAKE_DIR/view-rendezvous")"
+      tries=0
+      while [ "$(ls "$GH_FAKE_DIR" | grep -c '^view-arrived-')" -lt "$want" ] && [ "$tries" -lt 200 ]; do
+        sleep 0.05
+        tries=$((tries + 1))
+      done
+      if [ "$(ls "$GH_FAKE_DIR" | grep -c '^view-arrived-')" -ge "$want" ]; then
+        : > "$GH_FAKE_DIR/view-met-$pr_repo"
+      fi
+    fi
     base="main"
     if [ -f "$GH_FAKE_DIR/create-$pr_repo.base" ]; then
       base="$(cat "$GH_FAKE_DIR/create-$pr_repo.base")"
@@ -1152,6 +1348,10 @@ case "$sub" in
     printf 'https://github.com/acme/%s/pull/%s\n' "$pr_repo" "$number"
     ;;
   checks)
+    if [ "${GH_FAKE_CHECKS_FORBIDDEN:-0}" = "1" ]; then
+      echo "GraphQL: Resource not accessible by personal access token (repository.pullRequest.statusCheckRollup)" >&2
+      exit 1
+    fi
     if [ "${GH_FAKE_NO_REQUIRED_CHECKS_ERROR:-0}" = "1" ]; then
       echo "no required checks reported" >&2
       exit 1
@@ -1334,18 +1534,40 @@ pub fn write_fake_tea(fake_bin: &Path, fake_dir: &Path) {
         r##"#!/bin/sh
 set -eu
 repo="$(basename "$PWD")"
+if [ "$1" = "api" ]; then
+  endpoint="$4"
+  # Git for Windows' sh expands the braces of an argument a native program passes it.
+  case "$endpoint" in
+    repos/owner/repo/*) endpoint="repos/{owner}/{repo}/${endpoint#repos/owner/repo/}" ;;
+  esac
+  case "$endpoint" in
+    version) printf '{"version":"1.21.0"}\n' ;;
+    "repos/{owner}/{repo}/pulls/main/"*)
+      if [ -f "$FORGE_FAKE_DIR/tea-created" ]; then
+        printf '{"number":4,"html_url":"https://codeberg.org/acme/%s/pulls/4","state":"open","title":"feature","head":{"ref":"%s","sha":"deadbeef"},"base":{"ref":"main"}}\n' "$repo" "${endpoint#repos/\{owner\}/\{repo\}/pulls/main/}"
+      else
+        echo "Error: 404 Not Found" >&2
+        exit 1
+      fi
+      ;;
+    "repos/{owner}/{repo}/pulls/"*)
+      index="${endpoint#repos/\{owner\}/\{repo\}/pulls/}"
+      if [ -f "$FORGE_FAKE_DIR/tea-created" ] && [ "$index" = 4 ] || [ -f "$FORGE_FAKE_DIR/tea-review-$index" ]; then
+        merged=false
+        [ ! -f "$FORGE_FAKE_DIR/tea-merged" ] || merged=true
+        printf '{"number":%s,"html_url":"https://codeberg.org/acme/%s/pulls/%s","state":"open","merged":%s,"title":"feature","head":{"ref":"knit/forge-workspace","sha":"deadbeef"},"base":{"ref":"main"}}\n' "$index" "$repo" "$index" "$merged"
+      else
+        echo "Error: 404 Not Found" >&2
+        exit 1
+      fi
+      ;;
+    *) echo "unexpected tea api endpoint: $endpoint" >&2; exit 1 ;;
+  esac
+  exit 0
+fi
 [ "$1" = "pr" ] || { echo "unexpected tea command: $*" >&2; exit 1; }
 sub="$2"
 case "$sub" in
-  list)
-    state="open"
-    [ ! -f "$FORGE_FAKE_DIR/tea-merged" ] || state="merged"
-    if [ -f "$FORGE_FAKE_DIR/tea-created" ]; then
-      printf '[{"Index":4,"State":"%s","Title":"feature","Head":"knit/forge-workspace","Base":"main","URL":"https://codeberg.org/acme/%s/pulls/4"}]\n' "$state" "$repo"
-    else
-      printf '[]\n'
-    fi
-    ;;
   create)
     printf '%s\n' "$*" >"$FORGE_FAKE_DIR/tea-create.args"
     : >"$FORGE_FAKE_DIR/tea-created"
@@ -1648,6 +1870,30 @@ fn handle_fake_github_request(stream: &mut std::net::TcpStream, dir: &Path) -> s
         ("GET", ["repos", "acme", _, "commits", _, "status"]) => {
             (200, "{\"state\":\"success\",\"statuses\":[]}".to_string())
         }
+        // Required checks, read the way `gh pr checks --required` does; the
+        // same CI markers as the check-runs route mark one required run.
+        ("POST", ["graphql"]) => {
+            let request: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            let repo = request["variables"]["name"].as_str().unwrap_or_default();
+            let conclusion = if dir.join(format!("ci-fail-{repo}")).exists() {
+                Some("FAILURE")
+            } else if dir.join(format!("ci-pass-{repo}")).exists() {
+                Some("SUCCESS")
+            } else {
+                None
+            };
+            let nodes: Vec<serde_json::Value> = conclusion
+                .map(|conclusion| {
+                    serde_json::json!({"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": conclusion, "isRequired": true})
+                })
+                .into_iter()
+                .collect();
+            let reply = serde_json::json!({"data": {"repository": {"pullRequest": {"commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
+                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                "nodes": nodes,
+            }}}}]}}}}});
+            (200, reply.to_string())
+        }
         _ => (
             404,
             format!("{{\"message\":\"unexpected endpoint {method} /{path}\"}}"),
@@ -1786,11 +2032,7 @@ fn handle_fake_remote_bundle_request(
             }
         }
         ("GET", ["api", "v1", "bundles", bundle_id]) => {
-            let record = dir.join("artifact-fetches.txt");
-            let mut fetched = fs::read_to_string(&record).unwrap_or_default();
-            fetched.push_str(bundle_id);
-            fetched.push('\n');
-            fs::write(&record, fetched).unwrap();
+            append_line_locked(&dir.join("artifact-fetches.txt"), bundle_id).unwrap();
             match fs::read_to_string(dir.join(format!("bundle-{bundle_id}.json"))) {
                 Ok(body) => (200, body),
                 Err(_) => (
@@ -1924,6 +2166,14 @@ fn respond_with_json(stream: &mut std::net::TcpStream, body: &str) -> std::io::R
 /// - `enforce-fast-forward`: POSTs without `force: true` are refused with a
 ///   plain 409, like a remote whose ledger is ahead
 /// - `reject-node-type`: artifact POSTs containing this node type fail with 503
+/// - `fail-artifact-<slug>`: that bundle's artifact POSTs answer with the HTTP
+///   status the file holds
+/// - `hold-artifact-<slug>`: that bundle's artifact POST writes
+///   `held-artifact-<slug>` and answers only once `release-artifact-<slug>`
+///   exists
+///
+/// Every request is appended to `<dir>/requests.log` as `METHOD /path`; read
+/// them with [`recorded_requests`].
 pub fn spawn_fake_remote_push_api(dir: &Path) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -1981,6 +2231,7 @@ fn handle_fake_remote_push_request(
         .trim_start_matches('/')
         .to_string();
     let segments: Vec<&str> = path.split('/').collect();
+    record_request(dir, &method, &path)?;
     if method == "PATCH" && matches!(segments.as_slice(), ["api", "v1", "projects", _]) {
         let record = dir.join("project-shape-writes.jsonl");
         let mut existing = fs::read_to_string(&record).unwrap_or_default();
@@ -1991,6 +2242,11 @@ fn handle_fake_remote_push_request(
     let (status, response) = match (method.as_str(), segments.as_slice()) {
         ("GET" | "PUT", ["api", "v1", "projects", _, "landing-recipes"]) => {
             fake_recipe_request(dir, &method, &body)?
+        }
+        ("GET", ["api", "v1", "projects", _, "landing-artifacts"])
+            if dir.join("landing-plans.json").exists() =>
+        {
+            (200, fs::read_to_string(dir.join("landing-plans.json"))?)
         }
         ("GET", ["api", "v1", "me", "access-token"]) => (
             200,
@@ -2169,6 +2425,10 @@ fn handle_fake_remote_push_request(
         }
         ("POST", ["api", "v1", "bundles", bundle_id, "artifacts"]) => {
             let slug = bundle_id.trim_start_matches("rb-");
+            if dir.join(format!("hold-artifact-{slug}")).exists() {
+                fs::write(dir.join(format!("held-artifact-{slug}")), "")?;
+                wait_for_path(&dir.join(format!("release-artifact-{slug}")));
+            }
             let state = body["payload"]["state"].as_str().unwrap_or("unset");
             let record = dir.join(format!("artifact-{slug}.states"));
             let mut existing = fs::read_to_string(&record).unwrap_or_default();
@@ -2211,7 +2471,15 @@ fn handle_fake_remote_push_request(
                         .any(|node| node["type"].as_str() == Some(kind.trim()))
                 })
             });
-            let result = if reject {
+            let injected = fs::read_to_string(dir.join(format!("fail-artifact-{slug}")))
+                .ok()
+                .and_then(|status| status.trim().parse::<u16>().ok());
+            let result = if let Some(status) = injected {
+                (
+                    status,
+                    format!(r#"{{"error":{{"message":"stub refused /{path}"}}}}"#),
+                )
+            } else if reject {
                 (503, r#"{"error":{"kind":"unavailable","message":"injected artifact publication failure"}}"#.to_string())
             } else if let Some(expected) = expected {
                 // Compare-and-swap: accept only when the lease matches the
@@ -2265,6 +2533,47 @@ fn handle_fake_remote_push_request(
     stream.flush()
 }
 
+fn record_request(dir: &Path, method: &str, path: &str) -> std::io::Result<()> {
+    append_line_locked(&dir.join("requests.log"), &format!("{method} /{path}"))
+}
+
+/// Append one line to a log several stub request threads write at once.
+fn append_line_locked(path: &Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOG_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    writeln!(log, "{line}")
+}
+
+/// The requests a fake sync remote received, as `METHOD /path` lines.
+pub fn recorded_requests(dir: &Path) -> Vec<String> {
+    fs::read_to_string(dir.join("requests.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Block until `path` exists. Panics after two minutes so a broken handshake
+/// fails the test instead of hanging the suite.
+pub fn wait_for_path(path: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !path.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Run knit capturing stdout and stderr separately: `--json` commands put the
 /// machine-readable document alone on stdout with human lines on stderr, which
 /// the combined-output helpers cannot assert. Ambient remote credentials and
@@ -2275,18 +2584,11 @@ pub fn knit_split_output(
     args: &[&str],
     env: &[(&str, &str)],
 ) -> (String, String, bool) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_knit"));
+    let mut command = knit_command(cwd, args, &[]);
     command
-        .args(args)
-        .current_dir(cwd)
-        .env("KNIT_HOME", isolated_knit_home())
-        .env("GIT_CONFIG_GLOBAL", isolated_git_config_global())
-        .env_remove("KNIT_BUNDLE")
-        .env_remove("KNIT_SESSION")
         .env_remove("KNIT_REMOTE_URL")
         .env_remove("KNIT_REMOTE_TOKEN")
         .env_remove("KNIT_REMOTE_HOSTED_TOKEN");
-    scrub_ambient_git_identity(&mut command);
     for (key, value) in env {
         command.env(key, value);
     }
@@ -2567,3 +2869,138 @@ pub fn recorded_history_pushes(dir: &Path) -> Vec<Vec<String>> {
 }
 
 pub mod project_auth;
+
+/// Put a wrapper in front of the fake `gh` that scripts `pr revert` per repo.
+/// `revert-fail-<repo>` in the fake dir fails the next call before anything
+/// is created; `revert-lost-<repo>` lets the next call open the revert and
+/// then fails it, as when the reply is lost; `merge-fail-<repo>` fails the
+/// next merge. A lookup of GitHub's revert
+/// branch (`revert-<number>-<head>`) answers with the revert the fake opened.
+pub fn wrap_fake_gh_reverts(fake_bin: &Path) {
+    let script = fake_bin.join("gh");
+    fs::rename(&script, fake_bin.join("gh-inner")).unwrap();
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+set -eu
+inner="$(dirname "$0")/gh-inner"
+revert_json() {
+  number="$(cat "$GH_FAKE_DIR/revert-$1.number")"
+  printf '['
+  if [ "$2" = api ]; then
+    sh "$inner" api "repos/acme/$1/pulls/$number" | tr -d '\n'
+  else
+    sh "$inner" pr view "https://github.com/acme/$1/pull/$number" | tr -d '\n'
+  fi
+  printf ']\n'
+}
+if [ "${1:-}" = "pr" ] && [ "${2:-}" = "revert" ]; then
+  tail="${3#https://github.com/acme/}"
+  pr_repo="${tail%%/*}"
+  if [ -f "$GH_FAKE_DIR/revert-fail-$pr_repo" ]; then
+    rm "$GH_FAKE_DIR/revert-fail-$pr_repo"
+    echo "HTTP 422: revert of $pr_repo failed" >&2
+    exit 1
+  fi
+  if [ -f "$GH_FAKE_DIR/revert-lost-$pr_repo" ]; then
+    rm "$GH_FAKE_DIR/revert-lost-$pr_repo"
+    sh "$inner" "$@" > /dev/null
+    echo "HTTP 422: the reply for $pr_repo was lost" >&2
+    exit 1
+  fi
+fi
+if [ "${1:-}" = "pr" ] && [ "${2:-}" = "merge" ]; then
+  tail="${3#https://github.com/acme/}"
+  pr_repo="${tail%%/*}"
+  if [ -f "$GH_FAKE_DIR/merge-fail-$pr_repo" ]; then
+    rm "$GH_FAKE_DIR/merge-fail-$pr_repo"
+    echo "HTTP 405: merge of $pr_repo failed" >&2
+    exit 1
+  fi
+fi
+if [ "${1:-}" = "pr" ] && [ "${2:-}" = "list" ]; then
+  pr_repo="$(basename "$PWD")"
+  head=""
+  previous=""
+  for arg in "$@"; do
+    case "$previous" in
+      --repo) pr_repo="${arg#acme/}" ;;
+      --head) head="$arg" ;;
+    esac
+    previous="$arg"
+  done
+  case "$head" in
+    revert-*)
+      if [ -f "$GH_FAKE_DIR/revert-$pr_repo.number" ]; then
+        revert_json "$pr_repo" cli
+      else
+        printf '[]\n'
+      fi
+      exit 0
+      ;;
+  esac
+fi
+if [ "${1:-}" = "api" ]; then
+  for arg in "$@"; do
+    case "$arg" in
+      repos/acme/*/pulls\?*head=acme%3Arevert-*)
+        pr_repo="${arg#repos/acme/}"
+        pr_repo="${pr_repo%%/*}"
+        if [ -f "$GH_FAKE_DIR/revert-$pr_repo.number" ]; then
+          revert_json "$pr_repo" api
+        else
+          printf '[]\n'
+        fi
+        exit 0
+        ;;
+    esac
+  done
+fi
+exec sh "$inner" "$@"
+"#,
+    )
+    .unwrap();
+    make_executable(&script);
+    write_windows_shim(&script);
+}
+
+/// How many times the fake `gh` opened a revert review for `repo`.
+pub fn fake_gh_revert_calls(fake_gh_dir: &Path, repo: &str) -> usize {
+    fs::read_to_string(fake_gh_dir.join("revert-order.txt"))
+        .map(|log| log.lines().filter(|line| *line == repo).count())
+        .unwrap_or(0)
+}
+
+/// Hold `.knit/locks/<name>.lock` the way a running Knit command does, until the guard is dropped.
+pub fn hold_knit_lock(path: &Path) -> HeldKnitLock {
+    use std::io::Write;
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .unwrap();
+    file.lock().unwrap();
+    file.set_len(0).unwrap();
+    write!(file, "{}", std::process::id()).unwrap();
+    HeldKnitLock {
+        _file: file,
+        path: path.to_path_buf(),
+    }
+}
+
+pub struct HeldKnitLock {
+    _file: fs::File,
+    path: PathBuf,
+}
+
+impl Drop for HeldKnitLock {
+    fn drop(&mut self) {
+        // Knit removes its lock file on release; Windows cannot remove an open file.
+        if cfg!(unix) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}

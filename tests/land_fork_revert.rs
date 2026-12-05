@@ -134,6 +134,7 @@ if args[:2]==['pr','merge']:
  (root/'open').unlink(missing_ok=True)
  with (root/'calls').open('a', newline='\n') as f:f.write('MERGE repos/upstream/service/pulls/7\n')
  sys.exit(0)
+if args[:2]==['pr','checks']:print('[]');sys.exit(0)
 assert args[0]=='api',args
 endpoint=next(a for a in args if a.startswith('repos/'));method=args[args.index('--method')+1] if '--method' in args else 'GET'
 with (root/'calls').open('a', newline='\n') as f:f.write(method+' '+endpoint+'\n')
@@ -156,10 +157,15 @@ elif endpoint=='repos/upstream/service/pulls/7/merge' and method=='PUT':
  (root/'open').unlink(missing_ok=True);v={'merged':True}
 elif endpoint.endswith('/check-runs'):v={'check_runs':[]}
 elif endpoint.endswith('/status'):v={'state':'success','statuses':[]}
+elif endpoint.startswith('repos/upstream/service/pulls?') and method=='GET':
+ query=urllib.parse.parse_qs(urllib.parse.urlparse(endpoint).query);created=root/'created.json'
+ v=[json.loads(created.read_text())] if created.exists() and query['head'][0]=='contributor:'+json.loads(created.read_text())['head']['ref'] else []
 elif endpoint=='repos/upstream/service/pulls' and method=='POST':
  owner,branch=payload['head'].split(':',1);assert owner=='contributor';assert payload['head_repo']=='service';assert not payload['draft']
+ if (root/'fail-create').exists():(root/'fail-create').unlink();sys.stderr.write('gh: Validation Failed (HTTP 422)\n');sys.exit(1)
  v={'number':8,'html_url':'https://github.com/upstream/service/pull/8','state':'open','head':{'ref':branch,'sha':sha('fork',branch),'repo':{'full_name':'contributor/service'}},'base':{'ref':payload['base'],'repo':{'full_name':'upstream/service'}}}
  (root/'created.json').write_text(json.dumps(v))
+ if (root/'lose-create-reply').exists():(root/'lose-create-reply').unlink();sys.stderr.write('gh: Validation Failed (HTTP 422)\n');sys.exit(1)
 elif endpoint=='repos/upstream/service/pulls/8':v=json.loads((root/'created.json').read_text())
 else:raise AssertionError((method,endpoint))
 print(v['html_url'] if '--jq' in args else json.dumps(v))
@@ -471,4 +477,72 @@ fn rebase_merge_cannot_silently_revert_only_the_last_reviewed_commit() {
     )
     .trim()
     .is_empty());
+}
+
+fn revert_branches(fork: &Path) -> Vec<String> {
+    git(
+        fork,
+        [
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/heads/knit/revert-*",
+        ],
+    )
+    .lines()
+    .map(str::to_owned)
+    .collect()
+}
+
+#[test]
+fn rollback_rerun_opens_the_review_from_the_branch_an_earlier_run_pushed() {
+    let f = Fixture::new();
+    fs::write(f.api.join("fail-create"), "").unwrap();
+    let rollback = [
+        "land",
+        "--schema-version",
+        "0.1",
+        "rollback",
+        "--run",
+        "legacy.json",
+        "--apply",
+    ];
+    f.fail(&rollback);
+    let pushed = revert_branches(&f.fork);
+    assert_eq!(pushed.len(), 1, "{pushed:?}");
+    let tip = git(&f.fork, ["rev-parse", &pushed[0]]);
+
+    f.run(&rollback);
+    assert_eq!(revert_branches(&f.fork), pushed);
+    assert_eq!(git(&f.fork, ["rev-parse", &pushed[0]]), tip);
+    let created = read(&f.api.join("created.json"));
+    assert_eq!(created["head"]["ref"].as_str(), Some(pushed[0].as_str()));
+    assert!(read(&f.workspace.join("legacy.json"))["rolledBackAt"].is_string());
+}
+
+#[test]
+fn rollback_rerun_adopts_the_review_whose_reply_was_lost() {
+    let f = Fixture::new();
+    fs::write(f.api.join("lose-create-reply"), "").unwrap();
+    let rollback = [
+        "land",
+        "--schema-version",
+        "0.1",
+        "rollback",
+        "--run",
+        "legacy.json",
+        "--apply",
+    ];
+    f.fail(&rollback);
+    f.run(&rollback);
+    assert_eq!(
+        f.calls()
+            .lines()
+            .filter(|line| *line == "POST repos/upstream/service/pulls")
+            .count(),
+        1,
+        "{}",
+        f.calls()
+    );
+    assert_eq!(revert_branches(&f.fork).len(), 1);
+    assert!(read(&f.workspace.join("legacy.json"))["rolledBackAt"].is_string());
 }

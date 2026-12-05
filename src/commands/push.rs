@@ -1,32 +1,21 @@
 use crate::checkout::checkout_dir;
 use crate::git::{
-    current_branch, git_output, git_output_optional, git_output_with_timeout, ref_commit_sha,
-    remote_ref_sha, rev_parse,
+    current_branch, git_output, git_output_optional, ref_commit_sha, remote_ref_sha, rev_parse,
 };
 use crate::ids::short_sha;
-use crate::model::{BundleState, ChangeGroup, RepoEntry};
+use crate::model::{BundleState, ChangeGroup, KnitProject, RepoEntry};
 use crate::output as out;
 use crate::repo_selectors::resolve_repo_indexes;
 use crate::store::{load_active_bundle_for_update, save_active_bundle, ActiveBundle};
 use crate::tracking::latest_recorded_head_sha;
 use anyhow::{anyhow, bail, Context, Result};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 struct PushSuccess {
     upstream: String,
     sha: String,
-}
-
-/// What a push worker reports. `Note` carries mid-push lines (a retry, say)
-/// so they are printed in the main thread's stream rather than raced onto
-/// stdout from a worker.
-enum PushEvent {
-    Note(String),
-    Done {
-        repo_id: String,
-        result: Result<PushSuccess>,
-    },
 }
 
 /// How `git push` may move the remote branch. Mirrors git's own flags:
@@ -149,63 +138,39 @@ pub fn push_repos(
 
     // Report each repo the moment its push finishes rather than after the
     // slowest one: with many repos and a slow origin, a report batched after
-    // the last join reads as a hang. The pool is bounded so a hundred-repo
-    // bundle does not open a hundred connections at once.
-    let (tx, rx) = std::sync::mpsc::channel();
-    let failures: Vec<String> = std::thread::scope(|scope| {
-        let active_ref = &active;
-        let sender = tx.clone();
-        crate::parallel::spawn_bounded(scope, &indexes, limit, move |&index| {
-            let repo = &active_ref.bundle.repos[index];
-            let repo_id = repo.id.clone();
-            // Retry notes travel the same channel as the result, so the main
-            // thread stays the only writer and lines never interleave.
-            let notes = sender.clone();
-            let note_repo = repo_id.clone();
-            let _notes = crate::retry::stream_notes_to(move |line| {
-                let _ = notes.send(PushEvent::Note(format!(
-                    "{}: {line}",
-                    out::repo(&note_repo)
-                )));
-            });
-            let result = push_repo(active_ref, repo, set_upstream, force);
-            // The receiver outlives every worker; a send cannot fail.
-            let _ = sender.send(PushEvent::Done { repo_id, result });
-        });
-        drop(tx);
-
-        let mut failures = Vec::new();
-        let mut done = 0;
-        for event in rx {
-            match event {
-                PushEvent::Note(line) => println!("{line}"),
-                PushEvent::Done { repo_id, result } => {
-                    done += 1;
-                    let progress = out::progress(done, total);
-                    match result {
-                        Ok(success) => {
-                            println!(
-                                "{}: {} {} {}{progress}",
-                                out::repo(&repo_id),
-                                out::movement("pushed"),
-                                out::branch(success.upstream),
-                                out::sha(short_sha(&success.sha))
-                            );
-                        }
-                        Err(error) => {
-                            println!(
-                                "{}: {}{progress}",
-                                out::repo(&repo_id),
-                                out::danger("push failed")
-                            );
-                            failures.push(format!("{repo_id}: {error:#}"));
-                        }
-                    }
+    // the last join reads as a hang.
+    let mut failures = Vec::new();
+    let mut done = 0;
+    crate::parallel::fan_out(
+        &indexes,
+        limit,
+        |&index| active.bundle.repos[index].id.clone(),
+        |&index| push_repo(&active, &active.bundle.repos[index], set_upstream, force),
+        |&index, result| {
+            let repo_id = &active.bundle.repos[index].id;
+            done += 1;
+            let progress = out::progress(done, total);
+            match result {
+                Ok(success) => {
+                    println!(
+                        "{}: {} {} {}{progress}",
+                        out::repo(repo_id),
+                        out::movement("pushed"),
+                        out::branch(&success.upstream),
+                        out::sha(short_sha(&success.sha))
+                    );
+                }
+                Err(error) => {
+                    println!(
+                        "{}: {}{progress}",
+                        out::repo(repo_id),
+                        out::danger("push failed")
+                    );
+                    failures.push(format!("{repo_id}: {error:#}"));
                 }
             }
-        }
-        failures
-    });
+        },
+    );
 
     if !failures.is_empty() {
         let advice = if force.wants_lease() {
@@ -326,7 +291,7 @@ fn ensure_origin(repo: &RepoEntry, cwd: &Path) -> Result<()> {
 /// The one `git push` door for Knit's fan-out commands (`knit push`,
 /// `knit publish create`, the branch/artifact coupling below).
 ///
-/// Every push is bounded by `KNIT_GIT_PUSH_TIMEOUT` (default 300s) so a
+/// Every push is bounded by `KNIT_GIT_NETWORK_TIMEOUT` (default 300s) so a
 /// stalled connection cannot hold the command open, and a push that failed on
 /// the way to the remote — a reset connection, a hung-up remote, a timeout —
 /// is retried up to [`crate::retry::GIT_PUSH_ATTEMPTS`] times. A push the
@@ -357,7 +322,6 @@ fn run_push_to_source(
     recorded_source: Option<&str>,
     context: Option<(&ChangeGroup, &RepoEntry)>,
 ) -> Result<()> {
-    let timeout = crate::retry::git_push_timeout()?;
     let tracking = crate::contribution::push_tracking(cwd, remote, branch, recorded_source)?;
     // Resolve and validate once: a retry must never acquire a newer lease.
     let lease = if force.wants_lease() {
@@ -394,7 +358,7 @@ fn run_push_to_source(
             args.push(OsString::from(remote));
             args.push(OsString::from(branch));
 
-            git_output_with_timeout(cwd, args, timeout)?;
+            git_output(cwd, args)?;
             Ok(())
         },
     );
@@ -517,6 +481,55 @@ fn read_upstream(cwd: &Path) -> Option<String> {
     .ok()
 }
 
+/// The `knit/*` branch tips on the origin of each project source checkout,
+/// keyed by origin URL: one `git ls-remote` per repository instead of one per
+/// bundle and repository.
+#[derive(Default)]
+pub(crate) struct OriginHeads(BTreeMap<String, BTreeMap<String, String>>);
+
+impl OriginHeads {
+    /// A repository whose origin cannot be listed is left out; its bundles
+    /// ask origin themselves and report the failure there.
+    pub(crate) fn list(project: &KnitProject) -> Result<Self> {
+        let sources: Vec<PathBuf> = project
+            .repos
+            .iter()
+            .map(|repo| PathBuf::from(&repo.path))
+            .filter(|path| path.exists())
+            .collect();
+        let listed = crate::parallel::fan_out(
+            &sources,
+            crate::parallel::git_jobs()?,
+            |path| path.display().to_string(),
+            |path| {
+                let url = git_output(path, ["remote", "get-url", "origin"])?;
+                let listing = git_output(path, ["ls-remote", "origin", "refs/heads/knit/*"])?;
+                let heads = listing
+                    .lines()
+                    .filter_map(|line| {
+                        let mut parts = line.split_whitespace();
+                        let sha = parts.next()?;
+                        Some((parts.next()?.to_string(), sha.to_string()))
+                    })
+                    .collect();
+                Ok((url.trim().to_string(), heads))
+            },
+            |_, _| {},
+        );
+        Ok(Self(listed.into_iter().flatten().collect()))
+    }
+
+    /// `Some` with the tip of `reference` on `url` (`None` when absent) if
+    /// the listing covers it.
+    fn tip(&self, url: &str, reference: &str) -> Option<Option<String>> {
+        let name = reference.strip_prefix("refs/heads/knit/")?;
+        if name.contains('/') {
+            return None;
+        }
+        self.0.get(url).map(|heads| heads.get(reference).cloned())
+    }
+}
+
 /// Ensure an open bundle's feature branches are on git `origin` before its
 /// artifact is allowed onto a sync remote: "pushing a bundle" always means
 /// branches and artifact together. Branches that are missing or stale on origin are
@@ -526,10 +539,12 @@ fn read_upstream(cwd: &Path) -> Option<String> {
 /// branches were published before landing/archiving.
 ///
 /// Returns one human-readable line per branch that was actually pushed, in
-/// the same shape as `knit push` output, so callers can print them.
+/// the same shape as `knit push` output, so callers can print them. Branch
+/// tips found in `origin` are not asked for again.
 pub(crate) fn ensure_open_bundle_branches_on_origin(
     root: &Path,
     bundle: &ChangeGroup,
+    origin: Option<&OriginHeads>,
 ) -> Result<Vec<String>> {
     if !matches!(bundle.state, None | Some(BundleState::Open)) {
         return Ok(Vec::new());
@@ -563,12 +578,15 @@ pub(crate) fn ensure_open_bundle_branches_on_origin(
             // Artifact-only workspace (e.g. a pulled bundle without local
             // checkouts): nothing to push from, so verification-only against
             // the recorded remote URL.
-            let remote_sha = remote_ref_sha(root, remote_url, &reference).with_context(|| {
-                format!(
-                    "repo {}: git remote is unreachable, so feature branch {branch} cannot be verified on origin",
-                    repo.id
-                )
-            })?;
+            let remote_sha = match origin.and_then(|heads| heads.tip(remote_url, &reference)) {
+                Some(tip) => tip,
+                None => remote_ref_sha(root, remote_url, &reference).with_context(|| {
+                    format!(
+                        "repo {}: git remote is unreachable, so feature branch {branch} cannot be verified on origin",
+                        repo.id
+                    )
+                })?,
+            };
             verify_branch_at_recorded_head(bundle, repo, branch, remote_sha)?;
             continue;
         };
@@ -585,12 +603,15 @@ pub(crate) fn ensure_open_bundle_branches_on_origin(
         } else {
             "origin"
         };
-        let remote_sha = remote_ref_sha(&cwd, verify_remote, &reference).with_context(|| {
-            format!(
-                "repo {}: origin is unreachable, so feature branch {branch} cannot be verified",
-                repo.id
-            )
-        })?;
+        let remote_sha = match origin.and_then(|heads| heads.tip(remote_url, &reference)) {
+            Some(tip) => tip,
+            None => remote_ref_sha(&cwd, verify_remote, &reference).with_context(|| {
+                format!(
+                    "repo {}: origin is unreachable, so feature branch {branch} cannot be verified",
+                    repo.id
+                )
+            })?,
+        };
 
         let Some(local_tip) = local_tip else {
             // The checkout exists but the branch does not (yet): fall back to

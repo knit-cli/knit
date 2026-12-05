@@ -5,7 +5,7 @@ use crate::model::{BundleNode, CommitGroup, CommitRef, Movement, RepoChange};
 use crate::output as out;
 use crate::store::{load_active_bundle_for_update, save_active_bundle, ActiveBundle};
 use crate::time::now_iso;
-use crate::tracking::{behind_note, detect_behind_checkouts, sync_note, sync_observed_changes};
+use crate::tracking::{behind_note, sync_note, sync_observed_changes_and_behind};
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -13,10 +13,15 @@ use std::path::Path;
 pub fn sync_bundle() -> Result<()> {
     let mut active = load_active_bundle_for_update()?;
     ensure_mutable_checkouts(&active)?;
-    let changes = sync_observed_changes(&mut active)?;
+    let groups_before: BTreeSet<String> = active
+        .bundle
+        .commit_groups
+        .iter()
+        .map(|group| group.id.clone())
+        .collect();
+    let (changes, behind) = sync_observed_changes_and_behind(&mut active, None)?;
     // A checkout that is behind its recorded head has nothing to record; say
     // so, or the run reads as if the checkout and the ledger agreed.
-    let behind = detect_behind_checkouts(&active)?;
     for checkout in &behind {
         println!(
             "{}: {}",
@@ -37,6 +42,20 @@ pub fn sync_bundle() -> Result<()> {
             "{}: {}",
             out::repo(&change.repo_id),
             out::warn(sync_note(change))
+        );
+    }
+    // Commits an interrupted `knit commit` made, recorded as its group.
+    for group in active
+        .bundle
+        .commit_groups
+        .iter()
+        .filter(|group| !groups_before.contains(&group.id))
+    {
+        println!(
+            "{} {} {}",
+            out::heading("Recorded commit group"),
+            out::node(&group.id),
+            out::muted(&group.message)
         );
     }
 

@@ -5,7 +5,7 @@ corrections are welcome; reviews may take a while.
 
 ## Build
 
-You need Rust 1.86 or newer (the `rust-version` in `Cargo.toml`) and `git` on
+You need Rust 1.89 or newer (the `rust-version` in `Cargo.toml`) and `git` on
 `PATH`. The test suite also runs `sh`, Python 3 and `ssh-keygen`.
 
 ```sh

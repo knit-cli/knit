@@ -332,12 +332,21 @@ fn resume_tag_set(
 /// marking partial sets.
 pub fn list_tags() -> Result<()> {
     let (_root, targets) = resolve_read_targets()?;
+    let listings = crate::parallel::fan_out(
+        &targets,
+        crate::parallel::local_jobs()?,
+        |(repo_id, _)| repo_id.clone(),
+        |(_, path)| {
+            if !path.exists() {
+                return Ok(None);
+            }
+            git_output_optional(path, ["tag", "--list", "knit/*"])
+        },
+        |_, _| {},
+    );
     let mut tags: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (repo_id, path) in &targets {
-        if !path.exists() {
-            continue;
-        }
-        let Some(output) = git_output_optional(path, ["tag", "--list", "knit/*"])? else {
+    for ((repo_id, _), listing) in targets.iter().zip(listings) {
+        let Some(output) = listing? else {
             continue;
         };
         for line in output.lines() {
@@ -394,23 +403,35 @@ pub fn show_tag(name: &str) -> Result<()> {
         out::heading("Tag:"),
         out::branch(local_tag_name(name))
     );
-    for (repo_id, path) in &targets {
-        if !path.exists() {
+    let active = load_active_bundle().ok();
+    let reads = crate::parallel::fan_out(
+        &targets,
+        crate::parallel::git_jobs()?,
+        |(repo_id, _)| repo_id.clone(),
+        |(repo_id, path)| {
+            if !path.exists() {
+                return Ok(None);
+            }
+            let local = ref_commit_sha(path, &tag_ref(name))?;
+            let destination = active
+                .as_ref()
+                .and_then(|a| a.bundle.repos.iter().find(|r| &r.id == repo_id))
+                .map(super::merge::destination_remote)
+                .unwrap_or("origin");
+            let remote = match remote_ref_sha(path, destination, &tag_ref(name)) {
+                Ok(remote) => remote
+                    .map(|sha| short_sha(&sha))
+                    .unwrap_or_else(|| "-".to_string()),
+                Err(_) => "(unreachable)".to_string(),
+            };
+            Ok(Some((local, remote)))
+        },
+        |_, _| {},
+    );
+    for ((repo_id, path), read) in targets.iter().zip(reads) {
+        let Some((local, remote)) = read? else {
             crate::human!("  {} {}", out::repo(repo_id), out::muted("(missing path)"));
             continue;
-        }
-        let local = ref_commit_sha(path, &tag_ref(name))?;
-        let active = load_active_bundle().ok();
-        let destination = active
-            .as_ref()
-            .and_then(|a| a.bundle.repos.iter().find(|r| &r.id == repo_id))
-            .map(super::merge::destination_remote)
-            .unwrap_or("origin");
-        let remote = match remote_ref_sha(path, destination, &tag_ref(name)) {
-            Ok(remote) => remote
-                .map(|sha| short_sha(&sha))
-                .unwrap_or_else(|| "-".to_string()),
-            Err(_) => "(unreachable)".to_string(),
         };
         if local.is_some() {
             found_git = true;
@@ -536,20 +557,18 @@ fn targets_for(
 /// fetched before anything is created, so the set is internally consistent
 /// even when origin moves mid-run.
 fn fetch_pins(targets: &[TagTarget]) -> Result<Vec<(String, String)>> {
-    let results: Vec<(String, Result<String>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = targets
-            .iter()
-            .map(|target| scope.spawn(move || (target.repo_id.clone(), fetch_pin(target))))
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("tag fetch worker thread panicked"))
-            .collect()
-    });
+    let results = crate::parallel::fan_out(
+        targets,
+        crate::parallel::git_jobs()?,
+        |target| target.repo_id.clone(),
+        fetch_pin,
+        |_, _| {},
+    );
 
     let mut pins = Vec::new();
     let mut failures = Vec::new();
-    for (repo_id, result) in results {
+    for (target, result) in targets.iter().zip(results) {
+        let repo_id = target.repo_id.clone();
         match result {
             Ok(sha) => pins.push((repo_id, sha)),
             Err(error) => failures.push(format!("{repo_id}: {error:#}")),
@@ -584,22 +603,18 @@ fn fetch_pin(target: &TagTarget) -> Result<String> {
 /// Refuse to reuse a name that exists anywhere, locally or on origin. Tags
 /// are immutable and there is deliberately no `--force`.
 fn preflight_collisions(targets: &[TagTarget], name: &str) -> Result<()> {
-    let results: Vec<(String, Result<Vec<String>>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = targets
-            .iter()
-            .map(|target| {
-                scope.spawn(move || (target.repo_id.clone(), preflight_collision(target, name)))
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("tag preflight worker thread panicked"))
-            .collect()
-    });
+    let results = crate::parallel::fan_out(
+        targets,
+        crate::parallel::git_jobs()?,
+        |target| target.repo_id.clone(),
+        |target| preflight_collision(target, name),
+        |_, _| {},
+    );
 
     let mut collisions = Vec::new();
     let mut failures = Vec::new();
-    for (repo_id, result) in results {
+    for (target, result) in targets.iter().zip(results) {
+        let repo_id = &target.repo_id;
         match result {
             Ok(hits) => collisions.extend(hits.into_iter().map(|hit| format!("{repo_id} ({hit})"))),
             Err(error) => failures.push(format!("{repo_id}: {error:#}")),
@@ -903,45 +918,39 @@ fn create_local_tags(
 }
 
 fn push_tags(targets: &[TagTarget], name: &str) -> Result<()> {
-    let results: Vec<(String, Result<()>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = targets
-            .iter()
-            .map(|target| {
-                scope.spawn(move || {
-                    let result = git_output(
-                        &target.path,
-                        [
-                            OsString::from("push"),
-                            OsString::from(&target.remote),
-                            OsString::from(tag_ref(name)),
-                        ],
-                    )
-                    .map(|_| ());
-                    (target.repo_id.clone(), result)
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("tag push worker thread panicked"))
-            .collect()
-    });
-
     let mut failures = Vec::new();
-    for (repo_id, result) in results {
-        match result {
+    crate::parallel::fan_out(
+        targets,
+        crate::parallel::git_jobs()?,
+        |target| target.repo_id.clone(),
+        |target| {
+            git_output(
+                &target.path,
+                [
+                    OsString::from("push"),
+                    OsString::from(&target.remote),
+                    OsString::from(tag_ref(name)),
+                ],
+            )
+            .map(|_| ())
+        },
+        |target, result| match result {
             Ok(()) => crate::human!(
                 "{}: {} {}",
-                out::repo(&repo_id),
+                out::repo(&target.repo_id),
                 out::movement("pushed"),
                 out::branch(local_tag_name(name))
             ),
             Err(error) => {
-                crate::human!("{}: {}", out::repo(&repo_id), out::danger("push failed"));
-                failures.push(format!("{repo_id}: {error:#}"));
+                crate::human!(
+                    "{}: {}",
+                    out::repo(&target.repo_id),
+                    out::danger("push failed")
+                );
+                failures.push(format!("{}: {error:#}", target.repo_id));
             }
-        }
-    }
+        },
+    );
     if !failures.is_empty() {
         bail!(
             "tag push failed:\n{}\n\nre-run `knit tag {name}` to retry; already-pushed repos are skipped.",

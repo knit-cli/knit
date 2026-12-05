@@ -62,33 +62,18 @@ pub fn materialize_repos(
     }
 
     let root = active.root.clone();
-    let results: Vec<(String, Result<MaterializeResult>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = jobs
-            .iter()
-            .map(|(repo_index, repo)| {
-                let repo_index = *repo_index;
-                let repo = repo.clone();
-                let root = root.clone();
-                let bundle_id = bundle_id.clone();
-                let repo_id = repo.id.clone();
-                scope.spawn(move || {
-                    (
-                        repo_id,
-                        materialize_one_repo(&root, &bundle_id, repo_index, &repo),
-                    )
-                })
-            })
-            .collect();
-
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("worktree worker thread panicked"))
-            .collect()
-    });
+    let results = crate::parallel::fan_out(
+        &jobs,
+        crate::parallel::local_jobs()?,
+        |(_, repo)| repo.id.clone(),
+        |(repo_index, repo)| materialize_one_repo(&root, &bundle_id, *repo_index, repo),
+        |_, _| {},
+    );
 
     let mut materialized_repo_ids = Vec::new();
     let mut failures = Vec::new();
-    for (repo_id, result) in results {
+    for ((_, repo), result) in jobs.iter().zip(results) {
+        let repo_id = repo.id.clone();
         match result {
             Ok(update) => {
                 apply_materialize_result(&mut active.bundle.repos[update.repo_index], &update);
@@ -427,7 +412,7 @@ fn materialize_in_place(
 
     let current = current_branch(repo_root)?;
     if current.as_deref() != Some(feature_branch) {
-        let short_status = git_output(repo_root, ["status", "--short"])?;
+        let short_status = git_output(repo_root, ["--no-optional-locks", "status", "--short"])?;
         if !short_status.trim().is_empty() {
             bail!(
                 "{}: in-place checkout must be clean before switching branches.",

@@ -97,6 +97,8 @@ struct BitbucketParticipant {
 #[derive(Debug, Deserialize)]
 struct BitbucketList<T> {
     values: Vec<T>,
+    #[serde(default)]
+    next: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -294,18 +296,13 @@ impl Forge for Bitbucket {
         let repo = resolve_repo(target)?;
         let id = selector_id(selector)
             .with_context(|| format!("could not determine Bitbucket PR id from `{selector}`"))?;
-        let output = api_output(
-            target,
-            "GET",
+        read_statuses(
+            &|endpoint| api_output(target, "GET", endpoint, None),
             &format!(
-                "repositories/{}/pullrequests/{id}/statuses?pagelen=100",
+                "repositories/{}/pullrequests/{id}/statuses",
                 encode_repo(&repo)?
             ),
-            None,
-        )?;
-        let list: BitbucketList<BitbucketStatus> =
-            serde_json::from_str(&output).context("failed to parse Bitbucket statuses JSON")?;
-        Ok(list.values.into_iter().map(Into::into).collect())
+        )
     }
 }
 
@@ -386,19 +383,26 @@ impl From<BitbucketStatus> for CheckRun {
 }
 
 pub(crate) fn commit_check_runs(target: &PrTarget, repo: &str, sha: &str) -> Result<Vec<CheckRun>> {
-    let output = api_output(
-        target,
-        "GET",
+    read_statuses(
+        &|endpoint| api_output(target, "GET", endpoint, None),
         &format!(
-            "repositories/{}/commit/{}/statuses/build?pagelen=100",
+            "repositories/{}/commit/{}/statuses/build",
             encode_repo(repo)?,
             encode_path_component(sha)
         ),
-        None,
-    )?;
-    let list: BitbucketList<BitbucketStatus> =
-        serde_json::from_str(&output).context("failed to parse Bitbucket commit statuses JSON")?;
-    Ok(list.values.into_iter().map(Into::into).collect())
+    )
+}
+
+/// Every page of a status listing; Bitbucket names the next page in `next`.
+fn read_statuses(get: &dyn Fn(&str) -> Result<String>, endpoint: &str) -> Result<Vec<CheckRun>> {
+    let statuses = super::read_check_pages(|page| {
+        let output = get(&format!("{endpoint}?pagelen=100&page={page}"))?;
+        let list: BitbucketList<BitbucketStatus> =
+            serde_json::from_str(&output).context("failed to parse Bitbucket statuses JSON")?;
+        let more = list.next.is_some() && !list.values.is_empty();
+        Ok((list.values, more))
+    })?;
+    Ok(statuses.into_iter().map(Into::into).collect())
 }
 
 fn resolve_repo(target: &PrTarget) -> Result<String> {
@@ -685,6 +689,38 @@ fn base64_encode(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn statuses_are_read_across_pages() {
+        let read = std::cell::RefCell::new(Vec::new());
+        let checks = read_statuses(
+            &|endpoint| {
+                read.borrow_mut().push(endpoint.to_string());
+                let page: usize = endpoint
+                    .rsplit("page=")
+                    .next()
+                    .and_then(|page| page.parse().ok())
+                    .unwrap();
+                let state = if page == 2 { "FAILED" } else { "SUCCESSFUL" };
+                Ok(serde_json::json!({
+                    "values": [{"key": format!("ci-{page}"), "state": state}],
+                    "next": (page == 1).then(|| "https://api.bitbucket.org/2.0/next".to_string()),
+                })
+                .to_string())
+            },
+            "repositories/acme/backend/pullrequests/7/statuses",
+        )
+        .unwrap();
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[1].bucket.as_deref(), Some("fail"));
+        assert_eq!(
+            read.borrow().as_slice(),
+            [
+                "repositories/acme/backend/pullrequests/7/statuses?pagelen=100&page=1",
+                "repositories/acme/backend/pullrequests/7/statuses?pagelen=100&page=2",
+            ]
+        );
+    }
 
     #[test]
     fn maps_pull_request_author() {

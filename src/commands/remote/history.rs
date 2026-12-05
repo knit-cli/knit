@@ -1,13 +1,13 @@
 //! Remote sync for project history events.
 
 use super::client::{
-    effective_workspace_config, load_project_if_present, request_json, resolve_project_id,
-    resolve_remote, resolve_token, with_first_available_remote,
+    effective_workspace_config, load_project_if_present, resolve_project_id,
+    with_first_available_remote, SyncClient,
 };
 use crate::history::{
     append_history_events, load_history_events, record_bundle_history, refresh_project_history,
 };
-use crate::model::{HistoryEvent, KnitRemote};
+use crate::model::HistoryEvent;
 use crate::output as out;
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -38,13 +38,11 @@ pub fn push_history_to_remote(project: Option<&str>, remote_name: &str) -> Resul
         .and_then(|bundle| bundle.project_id.as_deref())
         .or(project);
     let project_id = resolve_project_id(&root, &config, project)?;
-    let remote = resolve_remote(&config, remote_name)?;
-    let token = resolve_token(remote_name, remote)?;
+    let client = &SyncClient::resolve(&config, remote_name)?;
     let local_project = load_project_if_present(&root, &project_id)?;
     let (remote_project, shape_push) = super::push::upsert_project_for_history(
         &root,
-        remote,
-        &token,
+        client,
         &project_id,
         local_project.as_ref(),
     )?;
@@ -55,16 +53,10 @@ pub fn push_history_to_remote(project: Option<&str>, remote_name: &str) -> Resul
     if let (Some(project), super::push::ProjectShapePush::Pushed) =
         (local_project.as_ref(), shape_push)
     {
-        super::push::push_repositories_for_history(
-            remote,
-            &token,
-            &remote_project.slug,
-            &project.repos,
-        )?;
+        super::push::push_repositories_for_history(client, &remote_project.slug, &project.repos)?;
     }
     let pushed = push_history_events(
-        remote,
-        &token,
+        client,
         &remote_project.slug,
         &root,
         &project_id,
@@ -83,8 +75,8 @@ pub fn push_history_to_remote(project: Option<&str>, remote_name: &str) -> Resul
 pub fn pull_history_from_remote(project: Option<&str>, remote_name: Option<&str>) -> Result<()> {
     let (root, config) = effective_workspace_config()?;
     let project_id = resolve_project_id(&root, &config, project)?;
-    let events = with_first_available_remote(&config, remote_name, |_, remote, token| {
-        fetch_project_history_events(remote, token, &project_id)
+    let events = with_first_available_remote(&config, remote_name, |client| {
+        fetch_project_history_events(client, &project_id)
     })?;
     let appended = append_history_events(&root, &project_id, &events)?;
     crate::human!(
@@ -97,27 +89,17 @@ pub fn pull_history_from_remote(project: Option<&str>, remote_name: Option<&str>
 }
 
 pub(super) fn push_project_history_events(
-    remote: &KnitRemote,
-    token: &str,
+    client: &SyncClient,
     project_slug: &str,
     root: &Path,
     project_id: &str,
     remote_name: &str,
 ) -> Result<usize> {
-    push_history_events(
-        remote,
-        token,
-        project_slug,
-        root,
-        project_id,
-        remote_name,
-        None,
-    )
+    push_history_events(client, project_slug, root, project_id, remote_name, None)
 }
 
 fn push_history_events(
-    remote: &KnitRemote,
-    token: &str,
+    client: &SyncClient,
     project_slug: &str,
     root: &Path,
     project_id: &str,
@@ -177,13 +159,7 @@ fn push_history_events(
                 scope.spawn(move || {
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let payload = json!({ "events": batch });
-                        request_json::<RemoteHistoryPush>(
-                            remote,
-                            token,
-                            "POST",
-                            path,
-                            Some(&payload),
-                        )
+                        client.request_json::<RemoteHistoryPush>("POST", path, Some(&payload))
                     }))
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("history push thread panicked")));
                     let _ = sender.send((group_index * HISTORY_PUSH_CONCURRENCY + offset, outcome));
@@ -381,42 +357,11 @@ fn record_history_sync(
     }
     let body =
         serde_json::to_string_pretty(&state).context("failed to encode history sync state")?;
-    // A sibling temp + rename leaves the previous cursor intact if writing
-    // fails or the process is interrupted. Never remove the old destination.
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let temporary = path.with_extension(format!(
-        "{}.{}.tmp",
-        std::process::id(),
-        SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .with_context(|| format!("failed to create {}", temporary.display()))?;
-    let result = (|| -> Result<()> {
-        file.write_all(format!("{body}\n").as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temporary, &path)?;
-        // On Unix, persist the renamed directory entry as well as the file.
-        #[cfg(unix)]
-        if let Some(parent) = path.parent() {
-            std::fs::File::open(parent)
-                .and_then(|directory| directory.sync_all())
-                .with_context(|| format!("failed to sync directory {}", parent.display()))?;
-        }
-        // Non-Unix std APIs do not provide a portable directory-sync operation.
-        // There we sync the file and rename only, without claiming that the
-        // directory entry is durable across a crash.
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result.with_context(|| format!("failed to write {}", path.display()))
+    crate::store::atomic_write(
+        &path,
+        format!("{body}\n").as_bytes(),
+        crate::store::WriteMode::Shared,
+    )
 }
 
 /// How many history events ride in one request, both directions.
@@ -428,8 +373,7 @@ const HISTORY_PAGE_SIZE: usize = 500;
 /// the cursor resends the newest page; the no-new-events guard turns that
 /// into "stop with what one page held" instead of a loop.
 pub(super) fn fetch_project_history_events(
-    remote: &KnitRemote,
-    token: &str,
+    client: &SyncClient,
     project_identifier: &str,
 ) -> Result<Vec<HistoryEvent>> {
     let base_path = format!("/projects/{project_identifier}/history-events");
@@ -444,8 +388,8 @@ pub(super) fn fetch_project_history_events(
             ),
             None => format!("{base_path}?limit={HISTORY_PAGE_SIZE}"),
         };
-        let page: Vec<serde_json::Value> = request_json(remote, token, "GET", &path, None)
-            .with_context(|| {
+        let page: Vec<serde_json::Value> =
+            client.request_json("GET", &path, None).with_context(|| {
                 format!("failed to fetch history for project `{project_identifier}`")
             })?;
         let page_len = page.len();

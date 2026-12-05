@@ -41,6 +41,9 @@ pub fn doctor_workspace() -> Result<()> {
     inspect_land_run_checkouts(&root, &mut issues);
     inspect_locks(&root, &mut issues);
     inspect_bundle_paths(&root, &mut issues);
+    inspect_orphan_worktrees(&root, &mut issues);
+    inspect_temp_files(&root.join(".knit/bundles"), &mut issues);
+    inspect_history(&root, &mut issues);
 
     if issues.is_empty() {
         println!("{}", out::ok("Knit doctor: ok"));
@@ -220,21 +223,117 @@ fn inspect_land_run_checkouts(root: &Path, issues: &mut Vec<String>) {
 
 fn inspect_locks(root: &Path, issues: &mut Vec<String>) {
     let dir = root.join(".knit/locks");
-    if !dir.exists() {
+    let Ok(entries) = fs::read_dir(&dir) else {
         return;
-    }
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            if entry
-                .path()
-                .extension()
-                .and_then(|extension| extension.to_str())
-                == Some("lock")
-            {
-                issues.push(format!("stale lock? {}", entry.path().display()));
-            }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("lock") {
+            continue;
+        }
+        match crate::store::held_lock_holder(&path) {
+            Ok(None) => {}
+            Ok(Some(holder)) => issues.push(format!(
+                "{holder} holds {} right now; Knit commands that need it wait for it to finish",
+                path.display()
+            )),
+            Err(error) => issues.push(format!("lock {}: {error:#}", path.display())),
         }
     }
+}
+
+/// Directories under `.knit/worktrees/` that no open bundle owns.
+fn inspect_orphan_worktrees(root: &Path, issues: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(root.join(".knit/worktrees")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let bundle_id = entry.file_name().to_string_lossy().to_string();
+        match read_json::<ChangeGroup>(&crate::store::bundle_path(root, &bundle_id)) {
+            Ok(bundle) if bundle_state(&bundle) == crate::commands::bundle::BundleStatus::Open => {}
+            // `--keep-worktrees` keeps a finished bundle's checkouts on purpose.
+            Ok(bundle)
+                if bundle
+                    .repos
+                    .iter()
+                    .filter_map(|repo| repo.worktree_path.as_deref())
+                    .any(|worktree| resolve_path(root, worktree).starts_with(&path)) => {}
+            Ok(_) => issues.push(format!(
+                "{} belongs to finished bundle `{bundle_id}`; run `knit clean --archived --worktrees` to remove it (add `--force` to discard uncommitted changes or checkouts whose git link is broken)",
+                path.display()
+            )),
+            Err(_) => issues.push(format!(
+                "{} belongs to no bundle artifact; copy out anything you need, delete the directory, then run `git worktree prune` in its source repositories",
+                path.display()
+            )),
+        }
+    }
+}
+
+/// Temp files an interrupted write left behind; a live write finishes in well under an hour.
+fn inspect_temp_files(dir: &Path, issues: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 60);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("tmp") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| modified < hour_ago);
+        if stale {
+            issues.push(format!(
+                "leftover temp file {} from an interrupted write; it is safe to delete",
+                path.display()
+            ));
+        }
+    }
+}
+
+fn inspect_history(root: &Path, issues: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(root.join(".knit/projects")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !is_project_file(&path) {
+            continue;
+        }
+        let Some(project_id) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".project.json"))
+        else {
+            continue;
+        };
+        if let Err(error) = crate::history::load_history_events(root, project_id) {
+            issues.push(format!("project `{project_id}` history: {error:#}"));
+        }
+    }
+}
+
+/// True when a worktree's `.git` no longer leads to an existing git directory.
+fn worktree_git_link_is_broken(worktree: &Path) -> bool {
+    let dot_git = worktree.join(".git");
+    if dot_git.is_dir() {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(&dot_git) else {
+        return true;
+    };
+    let Some(target) = text.trim().strip_prefix("gitdir:") else {
+        return true;
+    };
+    let target = Path::new(target.trim());
+    !worktree.join(target).exists()
 }
 
 fn inspect_bundle_paths(root: &Path, issues: &mut Vec<String>) {
@@ -272,6 +371,14 @@ fn inspect_bundle_paths(root: &Path, issues: &mut Vec<String>) {
                     issues.push(format!(
                         "{}:{} worktree missing: {}",
                         bundle.id, repo.id, worktree_path
+                    ));
+                } else if !archived && worktree_git_link_is_broken(&path) {
+                    issues.push(format!(
+                        "{}:{} worktree {} lost its git directory; move it aside (it may hold uncommitted changes), then run `knit --bundle {} bundle worktree` to recreate it",
+                        bundle.id,
+                        repo.id,
+                        path.display(),
+                        bundle.id
                     ));
                 }
             }

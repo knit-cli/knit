@@ -11,9 +11,12 @@
 //! Gates pause a run instead of blocking a terminal. A paused run is
 //! quiescent; `knit land resume` continues it.
 
+use super::{journal::*, merge::*, runtime::*};
+use crate::time::now_iso;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 pub(crate) const CAPABILITY: &str = "landing-gates";
 pub(crate) const EXECUTOR_VERSION: &str = "0.6";
@@ -813,6 +816,511 @@ pub(crate) fn path_matches(pattern: &str, path: &str) -> bool {
     }
     regex.push('$');
     regex::Regex::new(&regex).is_ok_and(|r| r.is_match(path))
+}
+
+pub(super) fn accepted_gate_pin(run: &Value, repo: &str) -> Option<String> {
+    run["steps"]
+        .as_array()
+        .and_then(|steps| {
+            steps.iter().find(|s| {
+                s["type"] == "await_update" && s["repoId"] == repo && s["status"] == "succeeded"
+            })
+        })
+        .and_then(|s| s["output"]["revision"].as_str().map(str::to_owned))
+}
+
+/// Evaluate a landing gate. A satisfied gate succeeds with a receipt; an
+/// unsatisfied one pauses the run and leaves the step pending.
+pub(super) fn gate(
+    step: &Value,
+    plan: &Value,
+    bundle: &Value,
+    roots: &Roots,
+    journal: &Journal,
+) -> Result<()> {
+    let id = step["id"].as_str().unwrap();
+    journal.edit_step(id, |s| {
+        s["status"] = json!("running");
+        s["startedAt"] = json!(now_iso());
+    })?;
+    match gate_outcome(step, plan, bundle, roots, journal) {
+        Ok(output) => journal.edit_step(id, |s| {
+            s["status"] = json!("succeeded");
+            s["attribution"] = json!("already_satisfied");
+            s["quiesced"] = json!(true);
+            s["output"] = output;
+            s["finishedAt"] = json!(now_iso());
+            if let Some(record) = s.as_object_mut() {
+                record.remove("waiting");
+                record.remove("error");
+            }
+        }),
+        Err(e) => {
+            let paused = e.downcast_ref::<super::gates::LandingPaused>().is_some();
+            journal.edit_step(id, |s| {
+                if paused {
+                    s["status"] = json!("pending");
+                    s.as_object_mut().unwrap().remove("error");
+                    s.as_object_mut().unwrap().remove("finishedAt");
+                    s["waiting"] = json!({"since": now_iso(), "reason": format!("{e}")});
+                } else {
+                    s["status"] = json!("failed");
+                    s["error"] = json!(format!("{e:#}"));
+                    s["finishedAt"] = json!(now_iso());
+                }
+            })?;
+            Err(e)
+        }
+    }
+}
+
+pub(super) fn upstream_merge_outcome(
+    step: &Value,
+    plan: &Value,
+    bundle: &Value,
+    roots: &Roots,
+    journal: &Journal,
+) -> Result<Value> {
+    let id = step["id"].as_str().unwrap();
+    let repo_id = step["repoId"].as_str().context("merge repo required")?;
+    let typed: crate::model::ChangeGroup =
+        serde_json::from_value(journal.bundle.lock().unwrap().clone())?;
+    let repo = typed
+        .repos
+        .iter()
+        .find(|r| r.id == repo_id)
+        .with_context(|| format!("{repo_id}: not tracked by this bundle"))?;
+    let publication = crate::providers::publication_for_repo(&typed, repo_id)
+        .with_context(|| format!("{repo_id}: {id} waits for a review, but none is recorded"))?;
+    let forge = crate::providers::for_repo(repo)?;
+    let mut target = provider_target(roots, forge.as_ref(), repo, &publication.base_branch)?;
+    target.verify_head = false;
+    let pr = forge.view(&target, &publication.url)?;
+    let reviewed = plan["bundleHeads"][repo_id]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| target.contribution.as_ref().map(|c| c.sha.clone()))
+        .or_else(|| repo.head_sha.clone());
+    let rewritten = matches!(
+        (reviewed.as_deref(), pr.head_ref_oid.as_deref()),
+        (Some(reviewed), Some(live)) if reviewed != live
+    );
+    let desired = step["targetBranch"]
+        .as_str()
+        .or(plan["targetBranches"][repo_id].as_str())
+        .or(plan["targetBranch"].as_str())
+        .unwrap_or(&publication.base_branch);
+    if super::super::state_is_merged(&pr) {
+        if pr
+            .base_ref_name
+            .as_deref()
+            .unwrap_or(&publication.base_branch)
+            != desired
+        {
+            bail!("{repo_id}: the review merged into another destination");
+        }
+        let mut output = json!({"attribution":"already_satisfied","mergedBy":"upstream","publicationUrl":publication.url,"source":pr.head_ref_oid,"targetBranch":desired,"reviewedHead":reviewed,"mergedHead":pr.head_ref_oid});
+        pin_merge_result(step, bundle, roots, &mut output)?;
+        if rewritten {
+            let matches = rewritten_patch_matches(repo_id, bundle, roots, &output, &pr);
+            output["patchMatches"] = json!(matches);
+            let short = |sha: &Value| {
+                sha.as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(7)
+                    .collect::<String>()
+            };
+            let (from, to) = (short(&output["reviewedHead"]), short(&output["mergedHead"]));
+            match matches {
+                Some(true) => eprintln!(
+                    "{repo_id}: the maintainers rewrote the review before merging it ({from} became {to}); the change is the same."
+                ),
+                Some(false) => eprintln!(
+                    "{repo_id}: the maintainers merged a different change than the one reviewed ({from} became {to}); recorded as landed, check {}.",
+                    publication.url
+                ),
+                None => eprintln!(
+                    "{repo_id}: the maintainers rewrote the review before merging it ({from} became {to}); Knit could not compare the two changes."
+                ),
+            }
+        }
+        return Ok(output);
+    }
+    if pr.state.as_deref() != Some("OPEN") {
+        bail!(
+            "{repo_id}: {} was closed without being merged",
+            publication.url
+        );
+    }
+    let updated = if rewritten {
+        " (a maintainer updated its branch)"
+    } else {
+        ""
+    };
+    let next = "Run `knit land resume` after they merge it; `knit land check` shows where each review stands.";
+    Err(super::gates::LandingPaused {
+        step: id.to_owned(),
+        instructions: step["instructions"].as_str().unwrap_or_default().to_owned(),
+        waiting_for: format!(
+            "{repo_id}'s maintainers to merge {}{updated}",
+            publication.url
+        ),
+        next: if rewritten {
+            format!("A maintainer updated its branch; Knit records whatever they merge. {next}")
+        } else {
+            next.to_owned()
+        },
+    }
+    .into())
+}
+
+/// Whether a review the maintainers rewrote still carries the reviewed change,
+/// or `None` when the commits cannot be compared.
+pub(super) fn rewritten_patch_matches(
+    repo_id: &str,
+    bundle: &Value,
+    roots: &Roots,
+    output: &Value,
+    pr: &crate::providers::PullRequest,
+) -> Option<bool> {
+    let root = roots.get(repo_id)?;
+    let reviewed = output["reviewedHead"].as_str()?;
+    let merged = output["mergedHead"].as_str()?;
+    let revision = output["revision"].as_str()?;
+    let source = super::mergeability::bundle_remote(bundle, repo_id, None, true);
+    let destination = super::mergeability::destination(bundle, repo_id);
+    let available = |sha: &str| {
+        let object = format!("{sha}^{{commit}}");
+        git(root, &["cat-file", "-e", &object]).is_ok()
+            || [
+                (source, sha.to_owned()),
+                (destination, sha.to_owned()),
+                (destination, format!("pull/{}/head", pr.number)),
+            ]
+            .iter()
+            .any(|(remote, spec)| {
+                git(root, &["fetch", "--no-tags", remote, spec]).is_ok()
+                    && git(root, &["cat-file", "-e", &object]).is_ok()
+            })
+    };
+    if !available(reviewed) || !available(merged) {
+        return None;
+    }
+    // The destination just before the merge tells each branch apart from the
+    // upstream history it was based on, whatever merge method was used.
+    let upstream = git(root, &["rev-parse", &format!("{revision}^1")])
+        .ok()
+        .or_else(|| repo_base(bundle, repo_id))?;
+    let reviewed = patch_id(root, &upstream, reviewed)?;
+    let merged = patch_id(root, &upstream, merged)?;
+    Some(reviewed == merged)
+}
+
+pub(super) fn repo_base(bundle: &Value, repo_id: &str) -> Option<String> {
+    bundle["repos"]
+        .as_array()?
+        .iter()
+        .find(|r| r["id"] == repo_id)?["baseSha"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+pub(super) fn patch_id(root: &Path, upstream: &str, head: &str) -> Option<String> {
+    use std::process::Stdio;
+    let base = git(root, &["merge-base", upstream, head]).ok()?;
+    let mut diff = crate::git::git_command(root)
+        .args(["diff", "--binary", &base, head])
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let output = crate::git::git_command(root)
+        .args(["patch-id", "--stable"])
+        .stdin(diff.stdout.take()?)
+        .output()
+        .ok()?;
+    if !diff.wait().ok()?.success() || !output.status.success() {
+        return None;
+    }
+    let id = String::from_utf8_lossy(&output.stdout);
+    Some(id.split_whitespace().next().unwrap_or_default().to_owned())
+}
+
+pub(super) fn gate_outcome(
+    step: &Value,
+    plan: &Value,
+    bundle: &Value,
+    roots: &Roots,
+    journal: &Journal,
+) -> Result<Value> {
+    if super::gates::upstream_merge(step) {
+        return upstream_merge_outcome(step, plan, bundle, roots, journal);
+    }
+    let id = step["id"].as_str().unwrap();
+    let instructions = step["instructions"].as_str().unwrap_or_default().to_owned();
+    let acknowledgement = journal.snapshot()["acknowledgements"][id].clone();
+    let acknowledged = acknowledgement.is_object();
+    if step["type"] == "manual" {
+        if acknowledged {
+            return Ok(
+                json!({"acknowledged":true,"notes":acknowledgement["notes"],"acknowledgedAt":acknowledgement["at"]}),
+            );
+        }
+        return Err(super::gates::LandingPaused {
+            step: id.to_owned(),
+            instructions,
+            waiting_for: "a person to confirm it".to_owned(),
+            next: format!("When that is done, run `knit land resume --acknowledge {id}`."),
+        }
+        .into());
+    }
+    let repo_id = step["repoId"]
+        .as_str()
+        .context("await_update requires repoId")?;
+    let typed: crate::model::ChangeGroup =
+        serde_json::from_value(journal.bundle.lock().unwrap().clone())?;
+    let repo = typed
+        .repos
+        .iter()
+        .find(|r| r.id == repo_id)
+        .with_context(|| format!("{repo_id}: not tracked by this bundle"))?;
+    let publication =
+        crate::providers::publication_for_repo(&typed, repo_id).with_context(|| {
+            format!("{repo_id}: {id} watches the repository's review, but none is recorded")
+        })?;
+    let forge = crate::providers::for_repo(repo)?;
+    let mut target = provider_target(roots, forge.as_ref(), repo, &publication.base_branch)?;
+    // Read the proposed SHA, then validate ancestry and paths below. Keep the
+    // contribution adapter's source repository, branch and base checks enabled.
+    target.verify_head = false;
+    let pr = forge.view(&target, &publication.url)?;
+    gated_review_identity(plan, repo, publication, &pr, Some(&journal.snapshot()))?;
+    if super::super::state_is_merged(&pr) {
+        bail!("{repo_id}: the review merged before {id} accepted an update; reconcile the landing by hand");
+    }
+    let pr = crate::providers::settle_mergeability(
+        forge.as_ref(),
+        &target,
+        &publication.url,
+        repo_id,
+        pr,
+    )?;
+    super::super::ensure_open_and_ready(repo_id, &pr)?;
+    if pr.head_ref_name.as_deref() != Some(publication.head_branch.as_str()) {
+        bail!("{repo_id}: review source branch differs from the recorded publication");
+    }
+    let planned_base = plan["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|s| s["type"] == "merge_pr" && s["repoId"] == repo_id)
+        .and_then(|s| s["targetBranch"].as_str())
+        .or(plan["targetBranches"][repo_id].as_str())
+        .or(plan["targetBranch"].as_str())
+        .unwrap_or(&publication.base_branch);
+    if !pr
+        .base_ref_name
+        .as_deref()
+        .is_some_and(|base| base == publication.base_branch || base == planned_base)
+    {
+        bail!("{repo_id}: review base differs from the recorded or planned destination");
+    }
+    let live = pr
+        .head_ref_oid
+        .clone()
+        .with_context(|| format!("{repo_id}: the provider did not report the review head"))?;
+    let reviewed = plan["bundleHeads"][repo_id]
+        .as_str()
+        .with_context(|| format!("{repo_id}: the plan has no reviewed head"))?
+        .to_owned();
+    if !super::mergeability::is_commit_sha(&live) || !super::mergeability::is_commit_sha(&reviewed)
+    {
+        bail!("{repo_id}: exact review commit SHAs are required");
+    }
+    if live == reviewed {
+        if crate::tracking::latest_recorded_head_sha(&typed, repo)
+            .is_some_and(|head| head != reviewed)
+        {
+            bail!("{repo_id}: recorded bundle head differs from the unchanged review; push and verify the recorded update first");
+        }
+        if acknowledged {
+            let root = roots.get(repo_id).context("update gate needs a checkout")?;
+            let local = update_git(root, &["rev-parse", "HEAD"])?;
+            update_changes(root, local.trim(), &live)
+                .context("local checkout contains work outside the accepted review head")?;
+            return Ok(
+                json!({"sourceRepository":pr.source_repository,"previous":reviewed,"revision":reviewed,"commits":[],"files":[],"acknowledged":true,"notes":acknowledgement["notes"]}),
+            );
+        }
+        let branch = repo
+            .feature_branch
+            .as_deref()
+            .unwrap_or("the feature branch");
+        return Err(super::gates::LandingPaused {
+            step: id.to_owned(),
+            instructions,
+            waiting_for: format!(
+                "a new commit on {repo_id}'s review (its head is still the reviewed {})",
+                crate::ids::short_sha(&reviewed)
+            ),
+            next: format!(
+                "Push the update to {branch} (for example `knit commit` then `knit push` in the {repo_id} checkout), then run `knit land resume`. If the reviewed head already contains it, run `knit land resume --acknowledge {id}`."
+            ),
+        }
+        .into());
+    }
+    let root = roots
+        .get(repo_id)
+        .with_context(|| format!("{repo_id}: {id} needs a checkout to verify the update"))?;
+    if git(root, &["cat-file", "-e", &format!("{live}^{{commit}}")]).is_err() {
+        let remote = super::mergeability::bundle_remote(bundle, repo_id, None, true);
+        if git(root, &["fetch", "--no-tags", remote, &live]).is_err() {
+            let branch = repo
+                .feature_branch
+                .as_deref()
+                .context("feature branch required to fetch the update")?;
+            git(
+                root,
+                &[
+                    "fetch",
+                    "--no-tags",
+                    remote,
+                    &format!("refs/heads/{branch}"),
+                ],
+            )?;
+        }
+    }
+    let local = update_git(root, &["rev-parse", "HEAD"])?;
+    update_changes(root, local.trim(), &live)
+        .context("local checkout contains work outside the accepted review head")?;
+    let (commits, files) = update_changes(root, &reviewed, &live)?;
+    if let Some(patterns) = step["paths"].as_array() {
+        let patterns: Vec<&str> = patterns.iter().filter_map(Value::as_str).collect();
+        let outside: Vec<&String> = files
+            .iter()
+            .filter(|f| !patterns.iter().any(|p| super::gates::path_matches(p, f)))
+            .collect();
+        if !outside.is_empty() {
+            bail!(
+                "{repo_id}: the update touches files outside the allowed paths ({}): {}",
+                patterns.join(", "),
+                outside
+                    .iter()
+                    .map(|f| f.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
+    let observation = gate_observation(journal, root, repo_id, &reviewed, &live, &commits)?;
+    Ok(
+        json!({"sourceRepository":pr.source_repository,"previous":reviewed,"revision":live,"commits":commits,"files":files,"observation":observation,"acknowledged":acknowledged}),
+    )
+}
+
+/// Security-sensitive local plumbing: preserve path delimiters and refuse
+/// non-UTF-8 names instead of lossily matching them against allowed globs.
+pub(super) fn update_git(root: &Path, args: &[&str]) -> Result<String> {
+    let output = crate::git::git_command(root)
+        .arg("--no-replace-objects")
+        .args(args)
+        .output()?;
+    if !output.status.success() {
+        bail!(
+            "update verification failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    String::from_utf8(output.stdout).context("update paths must be valid UTF-8")
+}
+
+pub(super) fn update_changes(
+    root: &Path,
+    reviewed: &str,
+    live: &str,
+) -> Result<(Vec<String>, Vec<String>)> {
+    for sha in [reviewed, live] {
+        if !super::mergeability::is_commit_sha(sha) {
+            bail!("update requires exact commit SHAs");
+        }
+    }
+    let grafts = update_git(root, &["rev-parse", "--git-path", "info/grafts"])?;
+    if root.join(grafts.trim()).exists() || std::env::var_os("GIT_GRAFT_FILE").is_some() {
+        bail!("update verification refuses grafted history");
+    }
+    if update_git(root, &["rev-parse", "--is-shallow-repository"])?.trim() == "true" {
+        bail!("update verification requires complete history; unshallow the checkout first");
+    }
+    update_git(root, &["merge-base", "--is-ancestor", reviewed, live]).context(
+        "update must contain the reviewed head and append commits, not rewrite reviewed work",
+    )?;
+    let commits: Vec<String> = update_git(
+        root,
+        &["rev-list", "--reverse", &format!("{reviewed}..{live}")],
+    )?
+    .lines()
+    .map(str::to_owned)
+    .collect();
+    let mut touched = BTreeSet::new();
+    for commit in &commits {
+        let output = update_git(
+            root,
+            &[
+                "diff-tree",
+                "--root",
+                "-m",
+                "--no-commit-id",
+                "--name-only",
+                "--no-renames",
+                "-r",
+                "-z",
+                commit,
+            ],
+        )?;
+        touched.extend(
+            output
+                .split('\0')
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned),
+        );
+    }
+    Ok((commits, touched.into_iter().collect()))
+}
+
+/// Record commits a gate accepted in the bundle ledger when this workspace
+/// has not recorded them yet (the update may come from another machine).
+pub(super) fn gate_observation(
+    journal: &Journal,
+    root: &Path,
+    repo_id: &str,
+    reviewed: &str,
+    live: &str,
+    commits: &[String],
+) -> Result<Value> {
+    let bundle = journal.bundle.lock().unwrap();
+    let typed: crate::model::ChangeGroup = serde_json::from_value(bundle.clone())?;
+    let Some(repo) = typed.repos.iter().find(|r| r.id == repo_id) else {
+        return Ok(Value::Null);
+    };
+    let recorded = crate::tracking::latest_recorded_head_sha(&typed, repo)
+        .unwrap_or_else(|| reviewed.to_owned());
+    if recorded == live {
+        return Ok(Value::Null);
+    }
+    update_changes(root, reviewed, &recorded)
+        .context("recorded bundle head rewrote reviewed work")?;
+    let (remaining, _) = update_changes(root, &recorded, live)
+        .context("live review does not contain the recorded bundle head")?;
+    let commits = if recorded == reviewed {
+        commits
+    } else {
+        &remaining
+    };
+    Ok(json!({
+        "repoId": repo_id, "movement": "advanced", "beforeSha": recorded,
+        "afterSha": live, "commits": commits, "droppedCommits": [],
+        "commitDetails": crate::git::commit_details(root, commits),
+    }))
 }
 
 #[cfg(test)]
