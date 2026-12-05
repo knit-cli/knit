@@ -61,7 +61,10 @@ jobs:
       # toolchain than the published crate does.
       - run: cargo check --all-features
 
-  # Primary supported platform: full build + test suite.
+  # Primary supported platform: full build + test suite. Tests run under
+  # cargo-nextest, one process per test; the slower platforms split the suite
+  # into partitions that build and run in parallel, so the answer for a pull
+  # request comes back in minutes rather than the length of one serial run.
   linux:
     name: Linux (build + test)
     runs-on: ubuntu-latest
@@ -69,25 +72,29 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: cargo build
-        run: cargo build --all-targets
-      - name: cargo test
-        run: cargo test --no-fail-fast
+      - uses: taiki-e/install-action@nextest
+      - name: cargo nextest
+        run: cargo nextest run --profile ci --no-fail-fast
 
   # macOS is the primary development platform, but CI coverage matters for
   # contributors and because APFS is case-insensitive by default — closer to
   # Windows than Linux for path-identity behavior.
   macos:
-    name: macOS (build + test)
+    name: macOS (build + test) ${{ matrix.partition }}/2
     runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [1, 2]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: cargo build
-        run: cargo build --all-targets
-      - name: cargo test
-        run: cargo test --no-fail-fast
+        with:
+          save-if: ${{ matrix.partition == 1 }}
+      - uses: taiki-e/install-action@nextest
+      - name: cargo nextest
+        run: cargo nextest run --profile ci --no-fail-fast --partition hash:${{ matrix.partition }}/2
 
   # Gate release packagers: archive, checksum, and metadata tests require
   # only stdlib Python, without rebuilding Rust.
@@ -102,15 +109,21 @@ jobs:
   # Windows support status lives in docs/windows.md. The fixtures are
   # cross-platform: fake forge CLIs are sh scripts launched through .cmd shims
   # (Git for Windows provides sh on the runners), and the GitHub API transport
-  # is exercised against a local HTTP stub.
+  # is exercised against a local HTTP stub. Process launches cost several
+  # times what they do elsewhere, so the suite runs in four partitions.
   windows:
-    name: Windows (build + test)
+    name: Windows (build + test) ${{ matrix.partition }}/4
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: cargo build
-        run: cargo build --all-targets
-      - name: cargo test
-        run: cargo test --no-fail-fast
+        with:
+          save-if: ${{ matrix.partition == 1 }}
+      - uses: taiki-e/install-action@nextest
+      - name: cargo nextest
+        run: cargo nextest run --profile ci --no-fail-fast --partition hash:${{ matrix.partition }}/4
