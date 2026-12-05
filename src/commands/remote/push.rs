@@ -2,6 +2,7 @@
 //! local project and bundle artifact to a sync remote, including the implicit
 //! sync-on-push.
 
+use super::apply::{record_sync_target_for_active, record_sync_target_locked, SyncReceipt};
 use super::client::{
     configured_sync_remote_names, decode_response, effective_workspace_config,
     fetch_project_export, load_project_if_present, normalize_base_url, remote_token_env_name,
@@ -15,7 +16,7 @@ use crate::model::{ChangeGroup, KnitConfig, KnitProject, KnitRemote, ProjectRepo
 use crate::output as out;
 use crate::store::{
     find_knit_root, load_active_bundle_for_update, load_config, load_effective_config,
-    load_global_config, save_active_bundle, save_config, save_global_config, ActiveBundle,
+    load_global_config, save_config, save_global_config, ActiveBundle,
 };
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -767,25 +768,14 @@ fn push_active_bundle_to_remote_impl(
     }
 
     let pushed_bundle = upsert_bundle(remote, &token, &pushed_project.slug, &active.bundle)?;
-    active
-        .bundle
-        .sync_targets
-        .iter_mut()
-        .filter(|target| {
-            target.remote == remote_name
-                && (target.bundle_id != pushed_bundle.id
-                    || target.api_url.trim_end_matches('/') != remote.url.trim_end_matches('/'))
-        })
-        .for_each(|target| target.artifact_hash = None);
-    if active.bundle.record_sync_target_with_web_url(
+    let mut receipt = SyncReceipt {
         remote_name,
-        &pushed_bundle.id,
-        &remote.url,
-        pushed_bundle.web_url.as_deref(),
-        None,
-    ) {
-        save_active_bundle(active)?;
-    }
+        remote_bundle_id: &pushed_bundle.id,
+        api_url: &remote.url,
+        web_url: pushed_bundle.web_url.as_deref(),
+        artifact_hash: None,
+    };
+    record_sync_target_for_active(active, &receipt)?;
     let artifact = push_bundle_artifact(
         remote_name,
         remote,
@@ -794,15 +784,8 @@ fn push_active_bundle_to_remote_impl(
         &active.bundle,
         force,
     )?;
-    if active.bundle.record_sync_target_with_web_url(
-        remote_name,
-        &pushed_bundle.id,
-        &remote.url,
-        pushed_bundle.web_url.as_deref(),
-        Some(&artifact.artifact_hash),
-    ) {
-        save_active_bundle(active)?;
-    }
+    receipt.artifact_hash = Some(&artifact.artifact_hash);
+    record_sync_target_for_active(active, &receipt)?;
     // The artifact is already on the remote. A refused landing plan must not
     // report the whole sync as skipped or stop history from following it.
     let plans_result = super::landing::push_plans_scoped_at(
@@ -1656,7 +1639,7 @@ fn rejected_artifact_message(bundle: &ChangeGroup) -> String {
 /// with a warning (catching up is `knit sync pull`'s job); other per-bundle
 /// failures are collected and fail the sweep at the end.
 ///
-/// Returns how many artifacts this sweep pushed. It deliberately prints no
+/// Returns what the sweep did. It deliberately prints no
 /// total: `exclude_bundle` hands the resolved bundle to a richer push, and a
 /// sweep that reported only its own share contradicted the "pushed <bundle>"
 /// line the caller had just printed. The caller owns the total.
@@ -1665,7 +1648,7 @@ pub fn push_all_bundles_to_remote(
     project: Option<&str>,
     exclude_bundle: Option<&str>,
     force: PushForce,
-) -> Result<usize> {
+) -> Result<SweepSummary> {
     let cwd = std::env::current_dir().context("failed to read current directory")?;
     let root = find_knit_root(&cwd).context("No Knit workspace found.")?;
     let config = load_effective_config(&root)?;
@@ -1674,7 +1657,7 @@ pub fn push_all_bundles_to_remote(
 
     let dir = root.join(".knit/bundles");
     if !dir.exists() {
-        return Ok(0);
+        return Ok(SweepSummary::default());
     }
     let mut paths: Vec<_> = std::fs::read_dir(&dir)
         .with_context(|| format!("failed to read {}", dir.display()))?
@@ -1686,20 +1669,46 @@ pub fn push_all_bundles_to_remote(
 
     let mut project_slugs: BTreeMap<String, String> = BTreeMap::new();
     let mut pushed = 0usize;
+    let mut busy = 0usize;
     let mut remote_ahead = Vec::new();
     let mut failures = Vec::new();
 
     for path in paths {
-        let mut bundle: ChangeGroup = match crate::store::read_json(&path) {
-            Ok(bundle) => bundle,
+        let Some(bundle_id) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".bundle.json"))
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if exclude_bundle == Some(bundle_id.as_str()) {
+            continue;
+        }
+        // A command working on this bundle right now owns it; the next sweep
+        // picks it up.
+        let mut bundle: ChangeGroup = match crate::store::try_named_lock(&root, &bundle_id) {
+            Ok(Some(_lock)) => match crate::store::read_json(&path) {
+                Ok(bundle) => bundle,
+                Err(error) => {
+                    failures.push(format!("{}: {error:#}", path.display()));
+                    continue;
+                }
+            },
+            Ok(None) => {
+                println!(
+                    "  {} {}",
+                    out::node(&bundle_id),
+                    out::muted("busy, skipped")
+                );
+                busy += 1;
+                continue;
+            }
             Err(error) => {
-                failures.push(format!("{}: {error:#}", path.display()));
+                failures.push(format!("{bundle_id}: {error:#}"));
                 continue;
             }
         };
-        if exclude_bundle == Some(bundle.id.as_str()) {
-            continue;
-        }
         // Open bundles are gated on their feature branches being on git
         // origin; one that cannot satisfy that is warn-skipped so the rest of
         // the sweep continues. Terminal-state bundles sweep artifact-only.
@@ -1746,49 +1755,31 @@ pub fn push_all_bundles_to_remote(
                 upserted.slug
             }
         };
-        let outcome =
-            upsert_bundle(remote, &token, &project_slug, &bundle).and_then(|remote_bundle| {
-                bundle
-                    .sync_targets
-                    .iter_mut()
-                    .filter(|target| {
-                        target.remote == remote_name
-                            && (target.bundle_id != remote_bundle.id
-                                || target.api_url.trim_end_matches('/')
-                                    != remote.url.trim_end_matches('/'))
-                    })
-                    .for_each(|target| target.artifact_hash = None);
-                if bundle.record_sync_target_with_web_url(
-                    remote_name,
-                    &remote_bundle.id,
-                    &remote.url,
-                    remote_bundle.web_url.as_deref(),
-                    None,
-                ) {
-                    crate::store::write_json(&path, &bundle)?;
-                    crate::history::record_bundle_history(&root, &bundle)?;
-                }
-                let outcome = push_bundle_artifact_outcome(
-                    remote_name,
-                    remote,
-                    &token,
-                    &remote_bundle.id,
-                    &bundle,
-                    force,
-                )?;
-                if let ArtifactPushOutcome::Pushed(artifact) = &outcome {
-                    bundle.record_sync_target_with_web_url(
-                        remote_name,
-                        &remote_bundle.id,
-                        &remote.url,
-                        remote_bundle.web_url.as_deref(),
-                        Some(&artifact.artifact_hash),
-                    );
-                    crate::store::write_json(&path, &bundle)?;
-                    crate::history::record_bundle_history(&root, &bundle)?;
-                }
-                Ok(outcome)
-            });
+        let outcome = (|| -> Result<ArtifactPushOutcome> {
+            let remote_bundle = upsert_bundle(remote, &token, &project_slug, &bundle)?;
+            let mut receipt = SyncReceipt {
+                remote_name,
+                remote_bundle_id: &remote_bundle.id,
+                api_url: &remote.url,
+                web_url: remote_bundle.web_url.as_deref(),
+                artifact_hash: None,
+            };
+            record_sync_target_locked(&root, &bundle.id, &receipt)?;
+            receipt.apply(&mut bundle);
+            let outcome = push_bundle_artifact_outcome(
+                remote_name,
+                remote,
+                &token,
+                &remote_bundle.id,
+                &bundle,
+                force,
+            )?;
+            if let ArtifactPushOutcome::Pushed(artifact) = &outcome {
+                receipt.artifact_hash = Some(&artifact.artifact_hash);
+                record_sync_target_locked(&root, &bundle.id, &receipt)?;
+            }
+            Ok(outcome)
+        })();
         match outcome {
             Ok(ArtifactPushOutcome::Pushed(_)) => {
                 if let Err(error) = super::landing::push_plans_scoped(
@@ -1821,14 +1812,22 @@ pub fn push_all_bundles_to_remote(
     for message in remote_ahead {
         println!("{} {message}", out::warn("Skipped"));
     }
-    if !failures.is_empty() {
-        bail!(
-            "failed to push {} bundle artifact(s):\n{}",
-            failures.len(),
-            failures.join("\n")
-        );
-    }
-    Ok(pushed)
+    Ok(SweepSummary {
+        pushed,
+        unchanged: 0,
+        busy,
+        failures,
+    })
+}
+
+/// What one bundle sweep did. Failures are listed per bundle; the sweep itself
+/// went on past each of them.
+#[derive(Default)]
+pub struct SweepSummary {
+    pub pushed: usize,
+    pub unchanged: usize,
+    pub busy: usize,
+    pub failures: Vec<String>,
 }
 
 // Recipe fingerprints and CAS use the authored JSON, including empty arrays and

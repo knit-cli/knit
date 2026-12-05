@@ -8,6 +8,7 @@
 //! - [`pull`] pulling/fetching recorded bundle state and remote bundle cleanup
 //! - [`history`] project history event sync
 
+mod apply;
 mod client;
 mod clone;
 mod credentials;

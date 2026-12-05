@@ -5269,3 +5269,64 @@ fn root_status_names_how_to_update_each_stale_source_checkout() {
 
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn bundle_sweep_keeps_a_commit_made_while_its_artifact_is_uploading() {
+    let (root, workspace, fake_dir) = force_push_scaffold(&["held work", "other work"]);
+    let env = [("KNIT_REMOTE_TOKEN", "test-token")];
+    fs::write(fake_dir.join("hold-artifact-held-work"), "").unwrap();
+
+    let sweep = knit_command(&workspace, ["sync", "push", "--bundles"], &env)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_path(&fake_dir.join("held-artifact-held-work"));
+
+    let checkout = workspace.join(".knit/worktrees/held-work/backend");
+    append_line(&checkout.join("app.txt"), "work during sync");
+    knit(&checkout, ["commit", "--all", "-m", "Work during sync"]);
+    fs::write(fake_dir.join("release-artifact-held-work"), "").unwrap();
+
+    let output = sweep.wait_with_output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{text}");
+    let bundle: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(workspace.join(".knit/bundles/held-work.bundle.json")).unwrap(),
+    )
+    .unwrap();
+    let groups = bundle["commitGroups"].as_array().unwrap();
+    assert!(
+        groups
+            .iter()
+            .any(|group| group["message"] == "Work during sync"),
+        "the sweep erased the commit made during its upload: {bundle:#}"
+    );
+    assert_eq!(bundle["syncTargets"][0]["bundleId"], "rb-held-work");
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn bundle_sweep_skips_a_bundle_another_command_holds() {
+    let (root, workspace, fake_dir) = force_push_scaffold(&["busy work", "free work"]);
+    let env = [("KNIT_REMOTE_TOKEN", "test-token")];
+    let held = hold_knit_lock(&workspace.join(".knit/locks/busy-work.lock"));
+
+    let output = knit_with_env(&workspace, ["sync", "push", "--bundles"], &env);
+    drop(held);
+    assert!(output.contains("busy-work"), "{output}");
+    assert!(output.contains("busy, skipped"), "{output}");
+    assert!(
+        output.contains("pushed 1 bundle artifact(s), 0 unchanged, 1 skipped busy, 0 failed"),
+        "{output}"
+    );
+    assert!(!fake_dir.join("artifact-busy-work.states").exists());
+    assert!(fake_dir.join("artifact-free-work.states").exists());
+
+    fs::remove_dir_all(root).unwrap();
+}
