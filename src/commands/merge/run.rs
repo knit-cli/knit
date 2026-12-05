@@ -72,13 +72,21 @@ pub(super) fn start_merge(
     fs::create_dir_all(root.join(".knit/merge-worktrees"))
         .context("failed to create .knit/merge-worktrees")?;
 
-    for repo in &source_plan.repos {
-        let source_ref = source_plan
-            .refs_by_repo
-            .get(&repo.id)
-            .with_context(|| format!("{}: no source ref resolved", repo.id))?;
-        let step = prepare_merge_step(root, &target_plan, repo, source_ref, fetch)?;
-        run.steps.push(step);
+    let steps = crate::parallel::fan_out(
+        &source_plan.repos,
+        crate::parallel::git_jobs()?,
+        |repo| repo.id.clone(),
+        |repo| {
+            let source_ref = source_plan
+                .refs_by_repo
+                .get(&repo.id)
+                .with_context(|| format!("{}: no source ref resolved", repo.id))?;
+            prepare_merge_step(root, &target_plan, repo, source_ref, fetch)
+        },
+        |_, _| {},
+    );
+    for step in steps {
+        run.steps.push(step?);
     }
     // Merge commits are authored with the git-config identity; refuse before
     // the run is recorded or any repository is merged.
@@ -272,8 +280,8 @@ fn apply_merge_step(
     manual: bool,
 ) -> std::result::Result<(), MergeStepFailure> {
     let checkout = resolve_stored_path(root, &step.checkout_path);
-    let status =
-        git_output(&checkout, ["status", "--porcelain"]).map_err(MergeStepFailure::Fatal)?;
+    let status = git_output(&checkout, ["--no-optional-locks", "status", "--porcelain"])
+        .map_err(MergeStepFailure::Fatal)?;
     if !status.trim().is_empty() {
         return Err(MergeStepFailure::Fatal(anyhow::anyhow!(
             "target checkout is not clean: {}",
@@ -341,7 +349,7 @@ pub(super) fn continue_latest_merge(root: &Path) -> Result<()> {
         })?;
     }
 
-    let status = git_output(&checkout, ["status", "--porcelain"])?;
+    let status = git_output(&checkout, ["--no-optional-locks", "status", "--porcelain"])?;
     if !status.trim().is_empty() {
         bail!(
             "{}: target checkout still has uncommitted changes. Commit or clean them before continuing.",
@@ -442,7 +450,7 @@ fn prepare_merge_step(
 
     ensure_ref_exists(&checkout, source_ref)
         .with_context(|| format!("{}: source ref {source_ref} was not found", source_repo.id))?;
-    let status = git_output(&checkout, ["status", "--porcelain"])?;
+    let status = git_output(&checkout, ["--no-optional-locks", "status", "--porcelain"])?;
     if !status.trim().is_empty() {
         bail!(
             "{}: target checkout is not clean at {}.",
@@ -593,7 +601,7 @@ pub(crate) fn merge_branch_into_target(
     }
     ensure_ref_exists(&checkout, source_ref)
         .with_context(|| format!("{}: source ref {source_ref} was not found", repo.id))?;
-    let status = git_output(&checkout, ["status", "--porcelain"])?;
+    let status = git_output(&checkout, ["--no-optional-locks", "status", "--porcelain"])?;
     if !status.trim().is_empty() {
         bail!(
             "{}: merge checkout is not clean at {}.",

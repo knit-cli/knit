@@ -1,0 +1,390 @@
+mod common;
+
+use common::*;
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const REPOS: [&str; 3] = ["alpha", "beta", "gamma"];
+
+/// A project with three local repositories and an open bundle `feat` over all
+/// of them. Returns the workspace and the source checkouts.
+fn three_repo_bundle(root: &Path) -> (PathBuf, Vec<PathBuf>) {
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["init", "demo"]);
+    let mut sources = Vec::new();
+    for id in REPOS {
+        let source = root.join(id);
+        init_repo(&source, id);
+        knit(&workspace, ["project", "add", id, source.to_str().unwrap()]);
+        sources.push(source);
+    }
+    knit(&workspace, ["bundle", "feat"]);
+    (workspace, sources)
+}
+
+fn worktree(workspace: &Path, id: &str) -> PathBuf {
+    workspace.join(".knit/worktrees/feat").join(id)
+}
+
+fn run(command: std::process::Command) -> (bool, String) {
+    let mut command = command;
+    let output = command.output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!text.contains("panicked at"), "{text}");
+    (output.status.success(), text)
+}
+
+#[test]
+fn commit_runs_pre_commit_hooks_at_most_local_jobs_at_a_time() {
+    let root = unique_temp_dir();
+    let (workspace, sources) = three_repo_bundle(&root);
+    let state = root.join("probe");
+    for (id, source) in REPOS.iter().zip(&sources) {
+        install_concurrency_probe_hook(source, &state);
+        let hooks = source.join(".git/hooks");
+        fs::rename(hooks.join("pre-push"), hooks.join("pre-commit")).unwrap();
+        append_line(&worktree(&workspace, id).join("app.txt"), "change");
+    }
+
+    let output = knit_with_env(
+        &workspace,
+        ["commit", "--all", "-m", "Bounded hooks"],
+        &[("KNIT_LOCAL_JOBS", "2")],
+    );
+
+    assert_eq!(read_counter(&state, "peak"), 2, "{output}");
+    for id in REPOS {
+        assert!(output.contains(&format!("{id}: committed")), "{output}");
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn status_reads_each_repository_with_at_most_two_git_processes() {
+    let root = unique_temp_dir();
+    let (workspace, _) = three_repo_bundle(&root);
+    let real_git = run({
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "command -v git"]);
+        command
+    })
+    .1;
+    let bin = root.join("bin");
+    let log = root.join("git.log");
+    fs::create_dir_all(&bin).unwrap();
+    let wrapper = bin.join("git");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\necho x >> {}\nexec {} \"$@\"\n",
+            shell_quote(&log.to_string_lossy()),
+            shell_quote(real_git.trim())
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::join_paths(
+        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+
+    let mut command = knit_command(&workspace, ["--bundle", "feat", "status"], &[]);
+    command.env("PATH", path);
+    let (ok, output) = run(command);
+    assert!(ok, "{output}");
+
+    let calls = fs::read_to_string(&log).unwrap_or_default().lines().count();
+    assert!(
+        calls <= 2 * REPOS.len() + 2,
+        "knit status ran {calls} git processes for {} repositories:\n{output}",
+        REPOS.len()
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn pull_current_exits_non_zero_when_one_checkout_cannot_fast_forward() {
+    let root = unique_temp_dir();
+    let (_backend_remote, backend, backend_collab) = init_remote_repo(&root, "backend");
+    let (_frontend_remote, frontend, frontend_collab) = init_remote_repo(&root, "frontend");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["init", "demo"]);
+    knit(
+        &workspace,
+        ["project", "add", "backend", backend.to_str().unwrap()],
+    );
+    knit(
+        &workspace,
+        ["project", "add", "frontend", frontend.to_str().unwrap()],
+    );
+    for collaborator in [&backend_collab, &frontend_collab] {
+        append_line(&collaborator.join("app.txt"), "remote update");
+        git(collaborator, ["commit", "-am", "Remote update"]);
+        git(collaborator, ["push", "origin", "main"]);
+    }
+    fs::write(backend.join("other.txt"), "local work\n").unwrap();
+    git(&backend, ["add", "other.txt"]);
+    git(&backend, ["commit", "-m", "Local work"]);
+    let frontend_remote = git(&frontend_collab, ["rev-parse", "HEAD"]);
+
+    let output = knit_fails(&workspace, ["pull", "--current"]);
+
+    assert!(output.contains("backend failed"), "{output}");
+    assert!(output.contains("1 failed"), "{output}");
+    assert!(
+        output.contains("1 of 2 could not be updated (1 source checkouts)"),
+        "{output}"
+    );
+    assert_eq!(git(&frontend, ["rev-parse", "HEAD"]), frontend_remote);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn status_shows_every_repository_when_one_checkout_is_broken() {
+    let root = unique_temp_dir();
+    let (workspace, sources) = three_repo_bundle(&root);
+    let moved = root.join("beta-moved");
+    fs::rename(&sources[1], &moved).unwrap();
+
+    let output = knit_fails(&workspace, ["--bundle", "feat", "status"]);
+
+    assert!(output.contains("alpha"), "{output}");
+    assert!(output.contains("gamma"), "{output}");
+    assert!(output.contains("broken"), "{output}");
+    assert!(
+        output.contains(&format!(
+            "its source repository {} is missing; move it back there",
+            sources[1].display()
+        )),
+        "{output}"
+    );
+    assert!(output.contains("1 checkout could not be read"), "{output}");
+
+    let json = knit_command(&workspace, ["--bundle", "feat", "status", "--json"], &[])
+        .output()
+        .unwrap();
+    assert!(!json.status.success());
+    let document: Value = serde_json::from_slice(&json.stdout).unwrap();
+    let beta = &document["repos"][1];
+    assert_eq!(beta["status"], "broken");
+    assert!(beta["problem"].as_str().unwrap().contains("move it back"));
+    assert_eq!(document["repos"][2]["status"], "clean");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn status_names_the_command_that_recreates_a_missing_worktree() {
+    let root = unique_temp_dir();
+    let (workspace, _) = three_repo_bundle(&root);
+    fs::remove_dir_all(worktree(&workspace, "beta")).unwrap();
+
+    let output = knit(&workspace, ["--bundle", "feat", "status"]);
+
+    assert!(
+        output.contains("missing worktree (run `knit --bundle feat bundle worktree`)"),
+        "{output}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn workspace_status_shows_every_repository_when_one_source_checkout_moved() {
+    let root = unique_temp_dir();
+    let (workspace, sources) = three_repo_bundle(&root);
+    fs::rename(&sources[1], root.join("beta-moved")).unwrap();
+
+    let output = knit_fails(&workspace, ["workspace", "status"]);
+
+    assert!(output.contains("alpha current=main"), "{output}");
+    assert!(output.contains("gamma current=main"), "{output}");
+    assert!(output.contains("beta broken"), "{output}");
+    assert!(
+        output.contains("knit project add beta <new-path>"),
+        "{output}"
+    );
+    assert!(output.contains("Open bundles: 1"), "{output}");
+    assert!(
+        output.contains("1 source checkout could not be read"),
+        "{output}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn diff_shows_every_repository_when_one_checkout_is_broken() {
+    let root = unique_temp_dir();
+    let (workspace, sources) = three_repo_bundle(&root);
+    for id in ["alpha", "gamma"] {
+        append_line(&worktree(&workspace, id).join("app.txt"), "diffed line");
+    }
+    fs::rename(&sources[1], root.join("beta-moved")).unwrap();
+
+    let output = knit_fails(&workspace, ["--bundle", "feat", "diff"]);
+
+    assert!(output.contains("== alpha"), "{output}");
+    assert!(output.contains("== gamma"), "{output}");
+    assert!(output.contains("beta: diff failed"), "{output}");
+    assert!(output.contains("move it back there"), "{output}");
+    assert!(
+        output.contains("1 repository could not be diffed"),
+        "{output}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn cherrypick_conflict_lists_untouched_repositories_and_the_command_that_picks_the_rest() {
+    let root = unique_temp_dir();
+    let (workspace, _) = three_repo_bundle(&root);
+    knit(&workspace, ["bundle", "source"]);
+    for id in REPOS {
+        let checkout = workspace.join(".knit/worktrees/source").join(id);
+        append_line(&checkout.join("app.txt"), "source change");
+    }
+    knit(
+        &workspace,
+        [
+            "--bundle",
+            "source",
+            "commit",
+            "--all",
+            "-m",
+            "Source change",
+        ],
+    );
+    let group = read_json(&workspace.join(".knit/bundles/source.bundle.json"))["commitGroups"][0]
+        ["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let alpha = worktree(&workspace, "alpha");
+    append_line(&alpha.join("app.txt"), "conflicting change");
+    knit(
+        &workspace,
+        [
+            "--bundle",
+            "feat",
+            "commit",
+            "--all",
+            "-m",
+            "Conflicting change",
+        ],
+    );
+
+    let output = knit_fails(
+        &workspace,
+        ["--bundle", "feat", "cherrypick", "--from", "source", &group],
+    );
+
+    assert!(
+        output.contains("Not attempted yet: beta, gamma."),
+        "{output}"
+    );
+    let left = output
+        .lines()
+        .find_map(|line| line.split("then run `").nth(1))
+        .and_then(|rest| rest.split('`').next())
+        .unwrap_or_else(|| panic!("no continue command: {output}"))
+        .to_string();
+    assert!(
+        left.starts_with("knit cherrypick --from source "),
+        "{output}"
+    );
+    assert!(
+        output.contains("to pick the 2 commit(s) that are left"),
+        "{output}"
+    );
+
+    // A resolution that differs from the source change: picking the same
+    // group again would conflict again, so only what is left is picked.
+    fs::write(alpha.join("app.txt"), "alpha\nresolved\n").unwrap();
+    git(&alpha, ["add", "app.txt"]);
+    git(
+        &alpha,
+        ["-c", "core.editor=true", "cherry-pick", "--continue"],
+    );
+    let mut continued = vec!["--bundle", "feat"];
+    continued.extend(left.split(' ').skip(1));
+    let output = knit(&workspace, continued);
+
+    assert!(!output.contains("alpha: picking"), "{output}");
+    for id in ["beta", "gamma"] {
+        assert!(
+            fs::read_to_string(worktree(&workspace, id).join("app.txt"))
+                .unwrap()
+                .contains("source change"),
+            "{id}: {output}"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn sync_records_commits_with_a_knit_group_trailer_as_that_group() {
+    let root = unique_temp_dir();
+    let (workspace, _) = three_repo_bundle(&root);
+    for (id, bundle) in [("alpha", "feat"), ("beta", "feat"), ("gamma", "other")] {
+        let checkout = worktree(&workspace, id);
+        append_line(&checkout.join("app.txt"), "interrupted");
+        git(&checkout, ["add", "app.txt"]);
+        let group = if bundle == "feat" {
+            "kg_interrupted"
+        } else {
+            "kg_elsewhere"
+        };
+        git(
+            &checkout,
+            [
+                "commit",
+                "-m",
+                &format!("Interrupted change\n\nKnit-Group: {group}\nKnit-Bundle: {bundle}"),
+            ],
+        );
+    }
+
+    let output = knit(&workspace, ["--bundle", "feat", "sync"]);
+    assert!(
+        output.contains("Recorded commit group kg_interrupted"),
+        "{output}"
+    );
+
+    let bundle = read_json(&workspace.join(".knit/bundles/feat.bundle.json"));
+    let groups = bundle["commitGroups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1, "{bundle}");
+    assert_eq!(groups[0]["id"], "kg_interrupted");
+    assert_eq!(groups[0]["message"], "Interrupted change");
+    let repos: Vec<&str> = groups[0]["commits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|commit| commit["repoId"].as_str().unwrap())
+        .collect();
+    assert_eq!(repos, ["alpha", "beta"]);
+    let nodes = bundle["nodes"].as_array().unwrap();
+    assert!(nodes
+        .iter()
+        .any(|node| node["type"] == "commit.group" && node["commitGroupId"] == "kg_interrupted"));
+    let observed: Vec<&str> = nodes
+        .iter()
+        .filter(|node| node["type"] == "git.observed")
+        .flat_map(|node| node["repoChanges"].as_array().unwrap())
+        .map(|change| change["repoId"].as_str().unwrap())
+        .collect();
+    assert_eq!(observed, ["gamma"]);
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}

@@ -81,26 +81,23 @@ pub fn init_project_with_repos(
     init_project(name, false)?;
     let root = find_knit_root(&std::env::current_dir()?).context("No Knit workspace found")?;
     let _credentials = crate::auth::activate_clone_root(root.clone());
-    let (send, receive) = std::sync::mpsc::channel();
-    std::thread::scope(|scope| {
-        crate::parallel::spawn_bounded(scope, &repos, jobs, |(id, url)| {
-            let result = clone_url(&root, id, Path::new(url))
-                .and_then(|path| path.context("repository reference is not a clone URL"));
-            let _ = send.send((id.clone(), result));
-        });
-    });
-    drop(send);
-    let mut results: BTreeMap<_, _> = receive.into_iter().collect();
+    let clones = crate::parallel::fan_out(
+        &repos,
+        jobs,
+        |(id, _)| id.clone(),
+        |(id, url)| {
+            clone_url(&root, id, Path::new(url))
+                .and_then(|path| path.context("repository reference is not a clone URL"))
+        },
+        |_, _| {},
+    );
     let mut failed = false;
     let mut announced = false;
-    for (id, _) in &repos {
-        let result = results
-            .remove(id)
-            .context("clone worker returned no result")?
-            .and_then(|path| {
-                add_project_repo_inner(id, &path, None, false, false, true)?;
-                apply_project_repo_mode(&root, id, mode, owner, &mut announced)
-            });
+    for ((id, _), clone) in repos.iter().zip(clones) {
+        let result = clone.and_then(|path| {
+            add_project_repo_inner(id, &path, None, false, false, true)?;
+            apply_project_repo_mode(&root, id, mode, owner, &mut announced)
+        });
         if let Err(error) = result {
             eprintln!("{id}: {error:#}");
             failed = true;
