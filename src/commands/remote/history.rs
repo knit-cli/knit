@@ -357,42 +357,11 @@ fn record_history_sync(
     }
     let body =
         serde_json::to_string_pretty(&state).context("failed to encode history sync state")?;
-    // A sibling temp + rename leaves the previous cursor intact if writing
-    // fails or the process is interrupted. Never remove the old destination.
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let temporary = path.with_extension(format!(
-        "{}.{}.tmp",
-        std::process::id(),
-        SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .with_context(|| format!("failed to create {}", temporary.display()))?;
-    let result = (|| -> Result<()> {
-        file.write_all(format!("{body}\n").as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temporary, &path)?;
-        // On Unix, persist the renamed directory entry as well as the file.
-        #[cfg(unix)]
-        if let Some(parent) = path.parent() {
-            std::fs::File::open(parent)
-                .and_then(|directory| directory.sync_all())
-                .with_context(|| format!("failed to sync directory {}", parent.display()))?;
-        }
-        // Non-Unix std APIs do not provide a portable directory-sync operation.
-        // There we sync the file and rename only, without claiming that the
-        // directory entry is durable across a crash.
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result.with_context(|| format!("failed to write {}", path.display()))
+    crate::store::atomic_write(
+        &path,
+        format!("{body}\n").as_bytes(),
+        crate::store::WriteMode::Shared,
+    )
 }
 
 /// How many history events ride in one request, both directions.

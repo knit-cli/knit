@@ -1058,23 +1058,12 @@ pub(crate) struct LandingOwnership {
 }
 
 fn private_save(path: &Path, value: &Value) -> Result<()> {
-    use std::io::Write;
     fs::create_dir_all(path.parent().context("ownership directory missing")?)?;
-    let mut options = fs::OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let temporary = path.with_extension(format!("{}.tmp", crate::ids::node_id("private")));
-    let mut file = options.open(&temporary)?;
-    file.write_all(serde_json::to_string(value)?.as_bytes())?;
-    file.sync_all()?;
-    fs::rename(&temporary, path)?;
-    #[cfg(unix)]
-    fs::File::open(path.parent().context("ownership directory missing")?)?.sync_all()?;
-    Ok(())
+    crate::store::atomic_write(
+        path,
+        serde_json::to_string(value)?.as_bytes(),
+        crate::store::WriteMode::Private,
+    )
 }
 
 /// Call only after acquiring the local environment lock. A synced plan must

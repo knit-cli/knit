@@ -512,20 +512,11 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8], mode: WriteMode) -> Result
         let _ = fs::remove_file(&temp_path);
         return Err(error).with_context(|| format!("failed to write {}", temp_path.display()));
     }
-    match fs::rename(&temp_path, path) {
-        Ok(()) => {}
-        // Windows refuses to rename over an existing file; fall back to
-        // replace-then-rename, accepting the tiny non-atomic window there.
-        Err(_) if cfg!(windows) && path.exists() => {
-            fs::remove_file(path)
-                .with_context(|| format!("failed to replace {}", path.display()))?;
-            fs::rename(&temp_path, path)
-                .with_context(|| format!("failed to write {}", path.display()))?;
-        }
-        Err(error) => {
-            let _ = fs::remove_file(&temp_path);
-            return Err(error).with_context(|| format!("failed to write {}", path.display()));
-        }
+    // rename replaces the destination on Windows too; a failed rename leaves
+    // the previous file in place.
+    if let Err(error) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error).with_context(|| format!("failed to write {}", path.display()));
     }
     // The rename is durable only once the directory entry reaches the disk.
     #[cfg(unix)]
