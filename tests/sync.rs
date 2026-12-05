@@ -5493,6 +5493,7 @@ fn logging_git(dir: &Path, log: &Path) -> String {
         .unwrap()
 }
 
+#[cfg(unix)]
 fn network_git_calls(log: &Path) -> Vec<String> {
     fs::read_to_string(log)
         .unwrap_or_default()

@@ -78,11 +78,18 @@ pub(super) fn execute_run(
         }
 
         let active_shared: &ActiveBundle = active;
-        let results: Vec<(String, StepOutcome)> = if pending.len() == 1 {
-            let (step, _) = &pending[0];
-            let outcome = match execute_step(active_shared, plan, step) {
-                Ok(outcome) => outcome,
-                Err(error) => StepOutcome {
+        let outcomes = crate::parallel::fan_out(
+            &pending,
+            pending.len(),
+            |(step, _)| step.id.clone(),
+            |(step, _)| execute_step(active_shared, plan, step),
+            |_, _| {},
+        );
+        let results: Vec<(String, StepOutcome)> = pending
+            .iter()
+            .zip(outcomes)
+            .map(|((step, _), outcome)| {
+                let outcome = outcome.unwrap_or_else(|error| StepOutcome {
                     success: false,
                     detail: error.to_string(),
                     publication_url: step_publication(active_shared, step)
@@ -91,40 +98,10 @@ pub(super) fn execute_run(
                     stderr: None,
                     exit_code: None,
                     publication_update: None,
-                },
-            };
-            vec![(step.id.clone(), outcome)]
-        } else {
-            let mut results = Vec::with_capacity(pending.len());
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = pending
-                    .iter()
-                    .map(|(step, _)| {
-                        let step_id = step.id.clone();
-                        scope.spawn(move || {
-                            let outcome = match execute_step(active_shared, plan, step) {
-                                Ok(outcome) => outcome,
-                                Err(error) => StepOutcome {
-                                    success: false,
-                                    detail: error.to_string(),
-                                    publication_url: step_publication(active_shared, step)
-                                        .map(|publication| publication.url),
-                                    stdout: None,
-                                    stderr: None,
-                                    exit_code: None,
-                                    publication_update: None,
-                                },
-                            };
-                            (step_id, outcome)
-                        })
-                    })
-                    .collect();
-                for handle in handles {
-                    results.push(handle.join().expect("land step thread panicked"));
-                }
-            });
-            results
-        };
+                });
+                (step.id.clone(), outcome)
+            })
+            .collect();
 
         let mut bundle_dirty = false;
         let mut any_failed = false;

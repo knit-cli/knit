@@ -717,32 +717,19 @@ pub(super) fn fast_forward_feature_checkouts(active: &mut ActiveBundle) -> Resul
         return Ok(());
     }
 
-    let results: Vec<(String, Result<(usize, String)>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = jobs
-            .iter()
-            .map(|(repo_index, repo, checkout, branch)| {
-                let repo_index = *repo_index;
-                let repo = repo.clone();
-                let repo_id = repo.id.clone();
-                let checkout = checkout.clone();
-                let branch = branch.clone();
-                scope.spawn(move || {
-                    (
-                        repo_id.clone(),
-                        fast_forward_one_checkout(repo_index, &repo, &checkout, &branch),
-                    )
-                })
-            })
-            .collect();
-
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("fast-forward worker thread panicked"))
-            .collect()
-    });
+    let results = crate::parallel::fan_out(
+        &jobs,
+        crate::parallel::local_jobs()?,
+        |(_, repo, _, _)| repo.id.clone(),
+        |(repo_index, repo, checkout, branch)| {
+            fast_forward_one_checkout(*repo_index, repo, checkout, branch)
+        },
+        |_, _| {},
+    );
 
     let mut failures = Vec::new();
-    for (repo_id, result) in results {
+    for ((_, repo, _, _), result) in jobs.iter().zip(results) {
+        let repo_id = &repo.id;
         match result {
             Ok((repo_index, head_sha)) => {
                 active.bundle.repos[repo_index].head_sha = Some(head_sha);

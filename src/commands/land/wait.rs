@@ -318,9 +318,12 @@ pub(super) fn wait_until_ready(
     loop {
         let mut waiting: Vec<String> = Vec::new();
         let mut blocked: Vec<String> = Vec::new();
-        let readings = super::in_order(&reviews, limit, |(repo, url)| {
-            assess_landing_readiness(active, repo, url)
-        });
+        let readings = super::in_order(
+            &reviews,
+            limit,
+            |(repo, _)| repo.id.clone(),
+            |(repo, url)| assess_landing_readiness(active, repo, url),
+        );
         // A read cut short by the interrupt is not a finding.
         interrupted()?;
         for ((repo, _), reading) in reviews.iter().zip(readings) {

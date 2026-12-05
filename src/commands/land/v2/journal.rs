@@ -5,8 +5,7 @@ use crate::time::now_iso;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -30,29 +29,10 @@ pub(super) fn durable(path: &Path, value: &Value) -> Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
-    let temp = path.with_extension(format!("{}.tmp", unique_id("write")));
-    let mut opts = OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&temp)?;
-    serde_json::to_writer_pretty(&mut file, value)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    // Close our writer before Windows replaces the destination. std::fs::rename
-    // uses MoveFileExW(REPLACE_EXISTING); never delete the durable old receipt.
-    drop(file);
-    if let Err(error) = fs::rename(&temp, path) {
-        let _ = fs::remove_file(&temp);
-        return Err(error)
-            .with_context(|| format!("failed to replace landing receipt {}", path.display()));
-    }
-    #[cfg(unix)]
-    fs::File::open(parent)?.sync_all()?;
-    Ok(())
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    crate::store::atomic_write(path, &bytes, crate::store::WriteMode::Private)
+        .with_context(|| format!("failed to replace landing receipt {}", path.display()))
 }
 
 pub(super) struct Journal {
