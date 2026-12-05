@@ -531,9 +531,13 @@ pub(super) fn check_runs(
     target: &PrTarget,
     repo_full_name: &str,
     selector: &str,
-    _required_only: bool,
+    required_only: bool,
 ) -> Result<Vec<CheckRun>> {
     let pr = view(target, repo_full_name, selector)?;
+    if required_only {
+        let post = |body: &str| github_api_output(target, "POST", "graphql", Some(body));
+        return required_check_runs(&post, repo_full_name, pr.number);
+    }
     let sha = pr
         .head_ref_oid
         .as_deref()
@@ -548,26 +552,103 @@ pub(super) fn commit_check_runs(
     repo_full_name: &str,
     sha: &str,
 ) -> Result<Vec<CheckRun>> {
-    let mut runs = Vec::new();
+    let get = |endpoint: &str| github_api_output(target, "GET", endpoint, None);
+    read_commit_checks(&get, repo_full_name, sha)
+}
 
-    let check_runs_endpoint = format!(
-        "repos/{repo_full_name}/commits/{}/check-runs?per_page=100",
-        encode_path_component(sha)
-    );
-    let output = github_api_output(target, "GET", &check_runs_endpoint, None)?;
-    let collection: GitHubApiCheckRunCollection =
-        serde_json::from_str(&output).context("failed to parse GitHub check-runs API JSON")?;
-    runs.extend(collection.check_runs.into_iter().map(Into::into));
+const CHECKS_PAGE_SIZE: usize = 100;
 
-    let status_endpoint = format!(
-        "repos/{repo_full_name}/commits/{}/status",
-        encode_path_component(sha)
-    );
-    let output = github_api_output(target, "GET", &status_endpoint, None)?;
-    let collection: GitHubApiStatusCollection =
-        serde_json::from_str(&output).context("failed to parse GitHub statuses API JSON")?;
-    runs.extend(collection.statuses.into_iter().map(Into::into));
+const REQUIRED_CHECKS_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!, $after: String) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { __typename ... on CheckRun { name status conclusion detailsUrl isRequired(pullRequestNumber: $number) } ... on StatusContext { context state targetUrl isRequired(pullRequestNumber: $number) } } } } } } } } } }";
 
+/// The review's required checks, as `gh pr checks --required` reads them:
+/// the head commit's rollup filtered by GitHub's own `isRequired`.
+fn required_check_runs(
+    post: &dyn Fn(&str) -> Result<String>,
+    repo_full_name: &str,
+    number: u64,
+) -> Result<Vec<CheckRun>> {
+    let (owner, name) = repo_full_name
+        .split_once('/')
+        .with_context(|| format!("invalid GitHub repository name `{repo_full_name}`"))?;
+    let mut after: Option<String> = None;
+    let contexts = crate::providers::read_check_pages(|_| {
+        let body = json!({
+            "query": REQUIRED_CHECKS_QUERY,
+            "variables": {"owner": owner, "name": name, "number": number, "after": after},
+        })
+        .to_string();
+        let reply: serde_json::Value = serde_json::from_str(&post(&body)?)
+            .context("failed to parse GitHub required checks JSON")?;
+        if let Some(errors) = reply["errors"].as_array().filter(|e| !e.is_empty()) {
+            let messages: Vec<&str> = errors
+                .iter()
+                .filter_map(|error| error["message"].as_str())
+                .collect();
+            return Err(anyhow::Error::new(crate::providers::ChecksNotRead(format!(
+                "GitHub refused the required-checks query ({}). Give the token read access to checks and commit statuses, then retry.",
+                messages.join("; ")
+            ))));
+        }
+        let contexts = &reply["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]
+            ["statusCheckRollup"]["contexts"];
+        let nodes = contexts["nodes"].as_array().cloned().unwrap_or_default();
+        let more = contexts["pageInfo"]["hasNextPage"].as_bool() == Some(true);
+        after = contexts["pageInfo"]["endCursor"]
+            .as_str()
+            .map(str::to_string);
+        Ok((nodes, more))
+    })?;
+    let lower =
+        |node: &serde_json::Value, key: &str| node[key].as_str().map(str::to_ascii_lowercase);
+    Ok(contexts
+        .iter()
+        .filter(|node| node["isRequired"].as_bool() == Some(true))
+        .map(|node| match node["__typename"].as_str() {
+            Some("StatusContext") => GitHubApiStatus {
+                context: node["context"].as_str().map(str::to_string),
+                state: lower(node, "state").unwrap_or_default(),
+                target_url: node["targetUrl"].as_str().map(str::to_string),
+            }
+            .into(),
+            _ => GitHubApiCheckRun {
+                name: node["name"].as_str().unwrap_or("check").to_string(),
+                status: lower(node, "status"),
+                conclusion: lower(node, "conclusion"),
+                html_url: node["detailsUrl"].as_str().map(str::to_string),
+            }
+            .into(),
+        })
+        .collect())
+}
+
+fn read_commit_checks(
+    get: &dyn Fn(&str) -> Result<String>,
+    repo_full_name: &str,
+    sha: &str,
+) -> Result<Vec<CheckRun>> {
+    let sha = encode_path_component(sha);
+    let mut runs: Vec<CheckRun> = crate::providers::read_check_pages(|page| {
+        let output = get(&format!(
+            "repos/{repo_full_name}/commits/{sha}/check-runs?per_page={CHECKS_PAGE_SIZE}&page={page}"
+        ))?;
+        let collection: GitHubApiCheckRunCollection =
+            serde_json::from_str(&output).context("failed to parse GitHub check-runs API JSON")?;
+        let more = collection.check_runs.len() == CHECKS_PAGE_SIZE;
+        Ok((collection.check_runs, more))
+    })?
+    .into_iter()
+    .map(Into::into)
+    .collect();
+    let statuses = crate::providers::read_check_pages(|page| {
+        let output = get(&format!(
+            "repos/{repo_full_name}/commits/{sha}/status?per_page={CHECKS_PAGE_SIZE}&page={page}"
+        ))?;
+        let collection: GitHubApiStatusCollection =
+            serde_json::from_str(&output).context("failed to parse GitHub statuses API JSON")?;
+        let more = collection.statuses.len() == CHECKS_PAGE_SIZE;
+        Ok((collection.statuses, more))
+    })?;
+    runs.extend(statuses.into_iter().map(Into::into));
     Ok(runs)
 }
 
@@ -929,6 +1010,94 @@ mod tests {
         assert_eq!(value["title"], "feature title");
         assert_eq!(value["body"], "Body line one\nBody line two");
         assert_eq!(value["draft"], true);
+    }
+
+    fn page_of(endpoint: &str) -> usize {
+        endpoint
+            .rsplit("page=")
+            .next()
+            .and_then(|page| page.parse().ok())
+            .unwrap()
+    }
+
+    #[test]
+    fn a_failing_status_past_the_first_page_fails_the_checks() {
+        let get = |endpoint: &str| -> Result<String> {
+            let page = page_of(endpoint);
+            if endpoint.contains("/check-runs") {
+                return Ok(r#"{"check_runs":[]}"#.to_string());
+            }
+            let statuses: Vec<serde_json::Value> = if page == 1 {
+                (0..100)
+                    .map(|n| json!({"context": format!("ci-{n}"), "state": "success"}))
+                    .collect()
+            } else {
+                vec![json!({"context": "late", "state": "failure"})]
+            };
+            Ok(json!({ "statuses": statuses }).to_string())
+        };
+        let runs = read_commit_checks(&get, "acme/backend", "abc").unwrap();
+        assert_eq!(runs.len(), 101);
+        assert!(matches!(
+            crate::providers::checks_state(&runs),
+            crate::providers::ChecksState::Failed(name) if name == "late"
+        ));
+    }
+
+    #[test]
+    fn endless_check_pages_leave_the_checks_unread() {
+        let get = |endpoint: &str| -> Result<String> {
+            let runs: Vec<serde_json::Value> = (0..100)
+                .map(|n| json!({"name": format!("{endpoint}-{n}"), "status": "completed", "conclusion": "success"}))
+                .collect();
+            Ok(json!({ "check_runs": runs }).to_string())
+        };
+        let error = read_commit_checks(&get, "acme/backend", "abc").unwrap_err();
+        assert!(error.to_string().starts_with("checks not read:"), "{error}");
+    }
+
+    #[test]
+    fn required_only_keeps_what_github_marks_required() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let post = |body: &str| -> Result<String> {
+            let request: serde_json::Value = serde_json::from_str(body).unwrap();
+            calls
+                .borrow_mut()
+                .push(request["variables"]["after"].clone());
+            let (nodes, next) = if request["variables"]["after"].is_null() {
+                (
+                    json!([
+                        {"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "FAILURE", "isRequired": false},
+                        {"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": true},
+                    ]),
+                    true,
+                )
+            } else {
+                (
+                    json!([{"__typename": "StatusContext", "context": "deploy", "state": "PENDING", "isRequired": true}]),
+                    false,
+                )
+            };
+            Ok(json!({"data": {"repository": {"pullRequest": {"commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
+                "pageInfo": {"hasNextPage": next, "endCursor": "c1"},
+                "nodes": nodes,
+            }}}}]}}}}})
+            .to_string())
+        };
+        let runs = required_check_runs(&post, "acme/backend", 7).unwrap();
+        let names: Vec<&str> = runs.iter().map(|run| run.name.as_str()).collect();
+        assert_eq!(names, ["build", "deploy"]);
+        assert_eq!(calls.borrow()[1], json!("c1"));
+        assert!(matches!(
+            crate::providers::checks_state(&runs),
+            crate::providers::ChecksState::Pending
+        ));
+
+        let refused = |_: &str| -> Result<String> {
+            Ok(json!({"errors": [{"message": "Resource not accessible by personal access token"}]}).to_string())
+        };
+        let error = required_check_runs(&refused, "acme/backend", 7).unwrap_err();
+        assert!(error.to_string().starts_with("checks not read:"), "{error}");
     }
 
     #[test]

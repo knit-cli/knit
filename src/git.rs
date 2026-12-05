@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 pub fn git_root(path: &Path) -> Result<PathBuf> {
     let path = crate::paths::canonicalize(path)
@@ -207,9 +208,8 @@ pub(crate) fn branch_merge_message(
     use std::io::Write;
     git_output(root, ["check-ref-format", &format!("refs/heads/{name}")])?;
     let sha = rev_parse(root, &format!("{source}^{{commit}}"))?;
-    let mut child = Command::new("git")
+    let mut child = git_command(root)
         .args(["fmt-merge-msg", "--into-name", target])
-        .current_dir(root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -448,14 +448,8 @@ pub fn remote_ref_sha(cwd: &Path, remote: &str, reference: &str) -> Result<Optio
 /// Probe whether a remote repository URL answers `git ls-remote` at all, using
 /// the project's assigned credential when configured. `Err` carries redacted
 /// git error text.
-/// `GIT_TERMINAL_PROMPT=0` keeps a missing credential from turning the probe
-/// into an interactive hang.
 pub fn remote_repo_reachable(cwd: &Path, url: &str) -> std::result::Result<(), String> {
-    match git_output_with_env(
-        cwd,
-        ["ls-remote", url, "HEAD"],
-        &[("GIT_TERMINAL_PROMPT", "0")],
-    ) {
+    match git_output(cwd, ["ls-remote", url, "HEAD"]) {
         Ok(_) => Ok(()),
         Err(error) => Err(format!("{error:#}")),
     }
@@ -478,12 +472,42 @@ pub fn display_color_args() -> Vec<OsString> {
     }
 }
 
+/// Variables git exports to hooks and `rebase --exec` that would point every
+/// child at the caller's repository instead of `cwd`.
+const REPOSITORY_LOCATION_VARIABLES: [&str; 12] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE",
+    "GIT_REPLACE_REF_BASE",
+];
+
+/// Clones fetch a whole repository, so they get this many network timeouts.
+const CLONE_TIMEOUT_FACTOR: u32 = 12;
+
+/// A `git` child that runs in `cwd`, whatever repository the caller's environment names.
+pub(crate) fn git_command(cwd: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.current_dir(cwd);
+    for name in REPOSITORY_LOCATION_VARIABLES {
+        command.env_remove(name);
+    }
+    command
+}
+
 pub fn git_output<I, S>(cwd: &Path, args: I) -> Result<String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    git_output_inner(cwd, collect_args(args), true)
+    run_git(cwd, &collect_args(args), &[], true, None)
 }
 
 /// Inspection fetches use existing credentials without repairing persisted auth state.
@@ -492,170 +516,16 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    git_output_inner(cwd, collect_args(args), false)
+    run_git(cwd, &collect_args(args), &[], false, None)
 }
 
-fn git_output_inner(cwd: &Path, args: Vec<OsString>, allow_recovery: bool) -> Result<String> {
-    let mut command = Command::new("git");
-    let credentials = match crate::auth_git::configure(cwd, &args, &mut command) {
-        Ok(credentials) => credentials,
-        Err(error) => {
-            if allow_recovery && crate::git_fallback::recover(cwd, &args, &format!("{error:#}"))? {
-                return git_output_inner(cwd, args, false);
-            }
-            return Err(error);
-        }
-    };
-    crate::author::configure(&args, &mut command)?;
-    command.args(&args).current_dir(cwd);
-    let output = if crate::commands::land::git_progress::active(&args) {
-        crate::commands::land::git_progress::run(&mut command, &args, &credentials)
-    } else {
-        command.output().map_err(anyhow::Error::from)
-    }
-    .with_context(|| format!("failed to run git in {}", cwd.display()))?;
-
-    if output.status.success() {
-        return Ok(crate::auth_git::redact(
-            &credentials,
-            String::from_utf8_lossy(&output.stdout).trim_end(),
-        ));
-    }
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let detail = if stderr.trim().is_empty() {
-        stdout.trim()
-    } else {
-        stderr.trim()
-    };
-    if allow_recovery && crate::git_fallback::recover(cwd, &args, detail)? {
-        return git_output_inner(cwd, args, false);
-    }
-    bail!(
-        "git {} failed in {}: {}",
-        crate::auth_git::redact(&credentials, &display_args(&args)),
-        cwd.display(),
-        crate::auth_git::redact(&credentials, detail)
-    );
-}
-
-/// Like `git_output`, but bounded in time: the child is killed when `timeout`
-/// expires and the failure names the command, the directory and the limit.
-///
-/// `Command::output()` waits forever. That is fine for local plumbing and
-/// wrong for anything that talks to a remote: one stalled TCP connection to a
-/// code host would hold a whole fan-out command open with nothing to show for
-/// it. Output is drained by reader threads so a chatty child cannot deadlock
-/// on a full pipe, and stdin is closed so git can never sit waiting for a
-/// credential prompt.
-pub fn git_output_with_timeout<I, S>(
-    cwd: &Path,
-    args: I,
-    timeout: std::time::Duration,
-) -> Result<String>
+/// Like `git_output`, with `timeout` instead of the network timeout from the environment.
+pub fn git_output_with_timeout<I, S>(cwd: &Path, args: I, timeout: Duration) -> Result<String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    git_output_timeout_inner(cwd, collect_args(args), timeout, true)
-}
-
-fn git_output_timeout_inner(
-    cwd: &Path,
-    args: Vec<OsString>,
-    timeout: std::time::Duration,
-    allow_recovery: bool,
-) -> Result<String> {
-    use std::io::Read;
-    let mut command = Command::new("git");
-    let credentials = match crate::auth_git::configure(cwd, &args, &mut command) {
-        Ok(credentials) => credentials,
-        Err(error) => {
-            if allow_recovery && crate::git_fallback::recover(cwd, &args, &format!("{error:#}"))? {
-                return git_output_timeout_inner(cwd, args, timeout, false);
-            }
-            return Err(error);
-        }
-    };
-    let mut child = command
-        .args(&args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("failed to run git in {}", cwd.display()))?;
-
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let stdout_reader = std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        if let Some(pipe) = stdout_pipe.as_mut() {
-            let _ = pipe.read_to_end(&mut buffer);
-        }
-        buffer
-    });
-    let stderr_reader = std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        if let Some(pipe) = stderr_pipe.as_mut() {
-            let _ = pipe.read_to_end(&mut buffer);
-        }
-        buffer
-    });
-
-    let deadline = std::time::Instant::now() + timeout;
-    let status = loop {
-        match child
-            .try_wait()
-            .with_context(|| format!("failed to wait for git in {}", cwd.display()))?
-        {
-            Some(status) => break Some(status),
-            None => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-        }
-    };
-
-    let stdout = stdout_reader.join().unwrap_or_default();
-    let stderr = stderr_reader.join().unwrap_or_default();
-    let Some(status) = status else {
-        bail!(
-            "git {} in {} timed out after {}s",
-            crate::auth_git::redact(&credentials, &display_args(&args)),
-            cwd.display(),
-            timeout.as_secs()
-        );
-    };
-
-    if status.success() {
-        return Ok(crate::auth_git::redact(
-            &credentials,
-            String::from_utf8_lossy(&stdout).trim_end(),
-        ));
-    }
-
-    let stderr = String::from_utf8_lossy(&stderr);
-    let stdout = String::from_utf8_lossy(&stdout);
-    let detail = if stderr.trim().is_empty() {
-        stdout.trim()
-    } else {
-        stderr.trim()
-    };
-    if allow_recovery && crate::git_fallback::recover(cwd, &args, detail)? {
-        return git_output_timeout_inner(cwd, args, timeout, false);
-    }
-    bail!(
-        "git {} failed in {}: {}",
-        crate::auth_git::redact(&credentials, &display_args(&args)),
-        cwd.display(),
-        crate::auth_git::redact(&credentials, detail)
-    );
+    run_git(cwd, &collect_args(args), &[], true, Some(timeout))
 }
 
 /// Like `git_output`, but with extra environment variables set for the child
@@ -666,34 +536,55 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    git_output_env_inner(cwd, collect_args(args), envs, true)
+    run_git(cwd, &collect_args(args), envs, true, None)
 }
 
-fn git_output_env_inner(
+pub fn git_output_optional<I, S>(cwd: &Path, args: I) -> Result<Option<String>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let args = collect_args(args);
+    let (mut command, credentials) = prepare(cwd, &args, &[])?;
+    let output = execute(cwd, &args, &mut command, &credentials, None)?;
+    if output.status.success() {
+        let stdout =
+            crate::auth_git::redact(&credentials, String::from_utf8_lossy(&output.stdout).trim());
+        return Ok((!stdout.is_empty()).then_some(stdout));
+    }
+    Ok(None)
+}
+
+fn git_success<I, S>(cwd: &Path, args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let args = collect_args(args);
+    let Ok((mut command, credentials)) = prepare(cwd, &args, &[]) else {
+        return false;
+    };
+    execute(cwd, &args, &mut command, &credentials, None)
+        .is_ok_and(|output| output.status.success())
+}
+
+fn run_git(
     cwd: &Path,
-    args: Vec<OsString>,
+    args: &[OsString],
     envs: &[(&str, &str)],
     allow_recovery: bool,
+    timeout: Option<Duration>,
 ) -> Result<String> {
-    let mut command = Command::new("git");
-    for (key, value) in envs {
-        command.env(key, value);
-    }
-    let credentials = match crate::auth_git::configure(cwd, &args, &mut command) {
-        Ok(credentials) => credentials,
+    let (mut command, credentials) = match prepare(cwd, args, envs) {
+        Ok(prepared) => prepared,
         Err(error) => {
-            if allow_recovery && crate::git_fallback::recover(cwd, &args, &format!("{error:#}"))? {
-                return git_output_env_inner(cwd, args, envs, false);
+            if allow_recovery && crate::git_fallback::recover(cwd, args, &format!("{error:#}"))? {
+                return run_git(cwd, args, envs, false, timeout);
             }
             return Err(error);
         }
     };
-    crate::author::configure(&args, &mut command)?;
-    command.args(&args).current_dir(cwd);
-    let output = command
-        .output()
-        .with_context(|| format!("failed to run git in {}", cwd.display()))?;
-
+    let output = execute(cwd, args, &mut command, &credentials, timeout)?;
     if output.status.success() {
         return Ok(crate::auth_git::redact(
             &credentials,
@@ -708,58 +599,272 @@ fn git_output_env_inner(
     } else {
         stderr.trim()
     };
-    if allow_recovery && crate::git_fallback::recover(cwd, &args, detail)? {
-        return git_output_env_inner(cwd, args, envs, false);
+    if allow_recovery && crate::git_fallback::recover(cwd, args, detail)? {
+        return run_git(cwd, args, envs, false, timeout);
     }
     bail!(
-        "git {} failed in {}: {}",
-        crate::auth_git::redact(&credentials, &display_args(&args)),
+        "git {} failed in {}: {}{}",
+        crate::auth_git::redact(&credentials, &display_args(args)),
         cwd.display(),
-        crate::auth_git::redact(&credentials, detail)
+        crate::auth_git::redact(&credentials, detail),
+        if needed_a_prompt(detail) {
+            "\nGit needed credentials it could not ask for; set them up with `knit auth`."
+        } else {
+            ""
+        }
     );
 }
 
-pub fn git_output_optional<I, S>(cwd: &Path, args: I) -> Result<Option<String>>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<OsStr>,
-{
-    let args = collect_args(args);
-    let mut command = Command::new("git");
-    let credentials = crate::auth_git::configure(cwd, &args, &mut command)?;
-    let output = command
-        .args(&args)
-        .current_dir(cwd)
-        .output()
-        .with_context(|| format!("failed to run git in {}", cwd.display()))?;
-
-    if output.status.success() {
-        let stdout =
-            crate::auth_git::redact(&credentials, String::from_utf8_lossy(&output.stdout).trim());
-        return Ok((!stdout.is_empty()).then_some(stdout));
-    }
-
-    Ok(None)
+fn prepare(
+    cwd: &Path,
+    args: &[OsString],
+    envs: &[(&str, &str)],
+) -> Result<(Command, Vec<crate::auth::ResolvedCredential>)> {
+    let mut command = git_command(cwd);
+    command.envs(envs.iter().copied());
+    let credentials = crate::auth_git::configure(cwd, args, &mut command)?;
+    crate::author::configure(args, &mut command)?;
+    command.args(args);
+    Ok((command, credentials))
 }
 
-fn git_success<I, S>(cwd: &Path, args: I) -> bool
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<OsStr>,
-{
-    let args = collect_args(args);
-    let mut command = Command::new("git");
-    if crate::auth_git::configure(cwd, &args, &mut command).is_err() {
-        return false;
+/// Runs the prepared child with stdin closed and both pipes drained on
+/// threads. Network commands never prompt and are killed, with their whole
+/// process group, when their time runs out.
+fn execute(
+    cwd: &Path,
+    args: &[OsString],
+    command: &mut Command,
+    credentials: &[crate::auth::ResolvedCredential],
+    timeout: Option<Duration>,
+) -> Result<std::process::Output> {
+    let network = network_operation(args);
+    if network.is_some() {
+        command.env("GIT_TERMINAL_PROMPT", "0");
     }
+    if crate::commands::land::git_progress::active(args) {
+        return crate::commands::land::git_progress::run(command, args, credentials)
+            .with_context(|| format!("failed to run git in {}", cwd.display()));
+    }
+    let limit = match (timeout, network) {
+        (Some(timeout), _) => Some((timeout, false)),
+        (None, Some(Network::Clone)) => Some((
+            crate::retry::git_network_timeout()? * CLONE_TIMEOUT_FACTOR,
+            true,
+        )),
+        (None, Some(Network::Other)) => Some((crate::retry::git_network_timeout()?, true)),
+        (None, None) => None,
+    };
     command
-        .args(&args)
-        .current_dir(cwd)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // In a terminal the child stays in Knit's process group, so ssh can still
+    // ask on the terminal and Ctrl-C reaches it.
+    #[cfg(unix)]
+    let detached = limit.is_some() && !at_a_terminal();
+    #[cfg(unix)]
+    if detached {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+        crate::commands::land::process::ensure_cancellation_handler()?;
+    }
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("failed to run git in {}", cwd.display()))?;
+    #[cfg(unix)]
+    let _interruptible =
+        detached.then(|| crate::commands::land::process::ActiveChild::register(child.id()));
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let status = match limit {
+        None => child.wait(),
+        Some((limit, from_environment)) => match wait_until(&mut child, Instant::now() + limit) {
+            Ok(Some(status)) => Ok(status),
+            Ok(None) => bail!(timeout_message(
+                cwd,
+                args,
+                credentials,
+                limit,
+                from_environment.then_some(network == Some(Network::Clone)),
+            )),
+            Err(error) => Err(error),
+        },
+    }
+    .with_context(|| format!("failed to wait for git in {}", cwd.display()))?;
+    Ok(std::process::Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
+}
+
+fn drain(pipe: Option<impl std::io::Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut buffer);
+        }
+        buffer
+    })
+}
+
+/// `None` when the deadline passed; the child's process group is killed by then.
+fn wait_until(
+    child: &mut std::process::Child,
+    deadline: Instant,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            kill_process_group(child);
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(unix)]
+fn at_a_terminal() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal() || std::io::stderr().is_terminal()
+}
+
+fn kill_process_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if !at_a_terminal() {
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// `clone` is `Some(is_clone)` when the limit came from the environment.
+fn timeout_message(
+    cwd: &Path,
+    args: &[OsString],
+    credentials: &[crate::auth::ResolvedCredential],
+    limit: Duration,
+    clone: Option<bool>,
+) -> String {
+    let variable = crate::retry::GIT_NETWORK_TIMEOUT;
+    let raise = match clone {
+        Some(true) => format!(
+            "; clones may run {CLONE_TIMEOUT_FACTOR} times {variable} seconds, raise it to wait longer"
+        ),
+        Some(false) => format!("; raise {variable} (seconds) to wait longer"),
+        None => String::new(),
+    };
+    format!(
+        "git {} in {} timed out after {}s waiting for {}{raise}",
+        crate::auth_git::redact(credentials, &display_args(args)),
+        cwd.display(),
+        limit.as_secs(),
+        crate::auth_git::redact(credentials, &remote_label(args)),
+    )
+}
+
+fn needed_a_prompt(detail: &str) -> bool {
+    let detail = detail.to_ascii_lowercase();
+    detail.contains("terminal prompts disabled")
+        || detail.contains("could not read username")
+        || detail.contains("could not read password")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Network {
+    Clone,
+    Other,
+}
+
+fn subcommand_index(args: &[OsString]) -> Option<usize> {
+    let mut index = 0;
+    loop {
+        let arg = args.get(index)?.to_str()?;
+        if !arg.starts_with('-') {
+            return Some(index);
+        }
+        index += if matches!(
+            arg,
+            "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+        ) {
+            2
+        } else {
+            1
+        };
+    }
+}
+
+fn network_operation(args: &[OsString]) -> Option<Network> {
+    let index = subcommand_index(args)?;
+    match args[index].to_str()? {
+        "clone" => Some(Network::Clone),
+        "fetch" | "pull" | "push" | "ls-remote" => Some(Network::Other),
+        "remote" if args.get(index + 1).is_some_and(|arg| arg == "update") => Some(Network::Other),
+        _ => None,
+    }
+}
+
+/// The remote a network command talks to, for the timeout message.
+fn remote_label(args: &[OsString]) -> String {
+    const VALUED: &[&str] = &[
+        "--depth",
+        "--deepen",
+        "--shallow-since",
+        "--shallow-exclude",
+        "--filter",
+        "--upload-pack",
+        "--receive-pack",
+        "--exec",
+        "--refmap",
+        "--negotiation-tip",
+        "--server-option",
+        "--push-option",
+        "--origin",
+        "--branch",
+        "--reference",
+        "--template",
+        "--separate-git-dir",
+        "--config",
+        "--jobs",
+        "-o",
+        "-b",
+        "-c",
+        "-j",
+    ];
+    let Some(index) = subcommand_index(args) else {
+        return "its remote".to_string();
+    };
+    if args[index] == "remote" {
+        return "its remotes".to_string();
+    }
+    let mut rest = args[index + 1..].iter();
+    while let Some(arg) = rest.next() {
+        let text = arg.to_string_lossy();
+        if text == "--" {
+            continue;
+        }
+        if text.starts_with('-') {
+            if VALUED.contains(&text.as_ref()) {
+                rest.next();
+            }
+            continue;
+        }
+        return text.into_owned();
+    }
+    "its default remote".to_string()
 }
 
 fn collect_args<I, S>(args: I) -> Vec<OsString>
@@ -777,4 +882,87 @@ fn display_args(args: &[OsString]) -> String {
         .map(|arg| arg.to_string_lossy())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Shields a test's git (or re-executed test) from the developer's or agent
+/// session's environment: injected config, system config, identity, editor.
+#[cfg(test)]
+pub(crate) fn hermetic_test_env(command: &mut Command) -> &mut Command {
+    for (key, _) in std::env::vars_os() {
+        let key = key.to_string_lossy();
+        if key.starts_with("GIT_AUTHOR_") || key.starts_with("GIT_COMMITTER_") {
+            command.env_remove(key.as_ref());
+        }
+    }
+    command
+        .env("GIT_CONFIG_COUNT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_EDITOR")
+        .env_remove("KNIT_BUNDLE")
+        .env_remove("KNIT_SESSION")
+        .env_remove("ELECTRON_RUN_AS_NODE")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_command_removes_repository_location_and_keeps_configuration() {
+        let mut command = git_command(Path::new("."));
+        command.env("GIT_CONFIG_COUNT", "1");
+        let envs: BTreeMap<_, _> = command.get_envs().collect();
+        for name in REPOSITORY_LOCATION_VARIABLES {
+            assert_eq!(envs.get(OsStr::new(name)), Some(&None), "{name}");
+        }
+        assert_eq!(
+            envs.get(OsStr::new("GIT_CONFIG_COUNT")),
+            Some(&Some(OsStr::new("1")))
+        );
+        for name in [
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_GLOBAL",
+        ] {
+            assert!(!envs.contains_key(OsStr::new(name)), "{name}");
+        }
+        assert_eq!(command.get_current_dir(), Some(Path::new(".")));
+    }
+
+    #[test]
+    fn network_commands_and_their_remotes_are_recognised() {
+        let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(network_operation(&args(&["-c", "a=b", "clone", "url"])) == Some(Network::Clone));
+        for command in [
+            &["fetch", "origin"][..],
+            &["push", "origin", "main"],
+            &["ls-remote", "origin", "HEAD"],
+            &["pull", "--ff-only"],
+            &["remote", "update"],
+        ] {
+            assert!(
+                network_operation(&args(command)) == Some(Network::Other),
+                "{command:?}"
+            );
+        }
+        assert!(network_operation(&args(&["remote", "get-url", "origin"])).is_none());
+        assert!(network_operation(&args(&["rev-parse", "HEAD"])).is_none());
+        assert_eq!(
+            remote_label(&args(&[
+                "push",
+                "--set-upstream",
+                "-o",
+                "ci.skip",
+                "upstream",
+                "b"
+            ])),
+            "upstream"
+        );
+        assert_eq!(
+            remote_label(&args(&["fetch", "--depth", "1"])),
+            "its default remote"
+        );
+    }
 }

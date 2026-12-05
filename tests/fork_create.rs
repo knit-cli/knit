@@ -571,12 +571,17 @@ fn timeout_is_bounded_and_never_writes_configuration() {
     let f = Fixture::new();
     f.settings(json!({"never_ready": true}));
     let before = (f.config(), f.project_bytes());
-    let start = std::time::Instant::now();
     let (_, stderr, ok) = f.split(&["fork", "library"], &[]);
     assert!(!ok);
     assert!(stderr.contains("timed out"), "{stderr}");
-    assert!(start.elapsed() < std::time::Duration::from_secs(10));
     assert_eq!(f.post_count(), 1);
+    let calls = f.calls();
+    let post = calls.iter().position(|c| c["method"] == "POST").unwrap();
+    let polls = calls[post + 1..]
+        .iter()
+        .filter(|c| c["method"] == "GET" && c["endpoint"] == "repos/contributor/library")
+        .count();
+    assert_eq!(polls, 60, "{calls:?}");
     assert_eq!((f.config(), f.project_bytes()), before);
 }
 

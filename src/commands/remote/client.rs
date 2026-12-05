@@ -882,7 +882,6 @@ pub(super) fn remote_token_env_name(name: &str) -> String {
 mod tests {
     use super::*;
     use std::fs;
-    use std::process::Command;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -895,16 +894,12 @@ mod tests {
     }
 
     fn run_git(cwd: &Path, args: &[&str]) {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(cwd)
-            .status()
-            .unwrap();
+        let status = crate::git::git_command(cwd).args(args).status().unwrap();
         assert!(status.success(), "git {args:?} failed in {}", cwd.display());
     }
 
     fn clone_repo(source: &Path, target: &Path, bare: bool) {
-        let output = Command::new("git")
+        let output = crate::git::git_command(Path::new("."))
             .args(["clone", "-q"])
             .args(bare.then_some("--bare"))
             .arg(source)

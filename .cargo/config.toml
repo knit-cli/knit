@@ -2,5 +2,12 @@
 # or parsing the whole clap command in a debug build needs more than the 2 MiB
 # a test thread gets by default, and on Windows that overflow aborts the test
 # binary, taking every test after it down too.
+#
+# Git reads GIT_CONFIG_COUNT/GIT_CONFIG_PARAMETERS ahead of global config, so an
+# agent session or CI setup that injects hooks this way would otherwise reach
+# every git the tests run, however isolated their global config is.
 [env]
 RUST_MIN_STACK = "16777216"
+GIT_CONFIG_COUNT = { value = "0", force = true }
+GIT_CONFIG_PARAMETERS = { value = "", force = true }
+GIT_CONFIG_NOSYSTEM = { value = "1", force = true }
