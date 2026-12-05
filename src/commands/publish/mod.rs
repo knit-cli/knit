@@ -386,18 +386,26 @@ pub fn create_publications_with_options(
         bail!(
             "PR publishing completed with failures:\n{}\n\n{}",
             failures.join("\n"),
-            retry_advice(sync && !failed_repos.is_empty())
+            retry_advice(
+                "re-run `knit publish create`",
+                sync && !failed_repos.is_empty()
+            )
         );
     }
 
     Ok(())
 }
 
-fn retry_advice(links_missing: bool) -> &'static str {
+fn retry_advice(rerun: &str, links_missing: bool) -> String {
+    let advice = format!(
+        "{rerun} to retry only these repos; repos that already have a review object are left alone"
+    );
     if links_missing {
-        "re-run `knit publish create` to retry only these repos; repos that already have a review object are left alone, and the cross-links to the retried repos are added to every review then."
+        format!(
+            "{advice}, and the cross-links to the retried repos are added to every review then."
+        )
     } else {
-        "re-run `knit publish create` to retry only these repos; repos that already have a review object are left alone."
+        format!("{advice}.")
     }
 }
 
@@ -581,15 +589,22 @@ pub fn create_publications_from_artifact_with_options(
         );
     }
 
+    // The reviews that were opened must reach the output even when others failed.
+    write_bundle_artifact_output(&bundle, out_path)?;
     if !failures.is_empty() {
+        let artifact_retry = match out_path {
+            Some(out) => format!(
+                "re-run the same command with `--from-artifact {}`",
+                out.display()
+            ),
+            None => "save the JSON printed above and re-run the same command with `--from-artifact` set to that file".to_string(),
+        };
         bail!(
             "PR publishing completed with failures:\n{}\n\n{}",
             failures.join("\n"),
-            retry_advice(sync && !failed_repos.is_empty())
+            retry_advice(&artifact_retry, sync && !failed_repos.is_empty())
         );
     }
-
-    write_bundle_artifact_output(&bundle, out_path)?;
     Ok(())
 }
 

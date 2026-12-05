@@ -1054,6 +1054,13 @@ if [ "$1" = "api" ]; then
           printf '[]\n'
         fi
       elif [ "$method" = "POST" ]; then
+        if [ -f "$GH_FAKE_DIR/create-fail-$pr_repo" ]; then
+          cat "$GH_FAKE_DIR/create-fail-$pr_repo" >&2
+          if [ -f "$GH_FAKE_DIR/create-fail-once-$pr_repo" ]; then
+            rm -f "$GH_FAKE_DIR/create-fail-once-$pr_repo" "$GH_FAKE_DIR/create-fail-$pr_repo"
+          fi
+          exit 1
+        fi
         if [ "$input" = "-" ]; then
           cat > "$GH_FAKE_DIR/api-$pr_repo.json"
           sed -n 's/.*"head":"\([^"]*\)".*/\1/p' "$GH_FAKE_DIR/api-$pr_repo.json" > "$GH_FAKE_DIR/api-$pr_repo.head"
