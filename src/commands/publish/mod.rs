@@ -1070,6 +1070,7 @@ mod tests {
             bundle_id: "rb-venue-capacity".to_string(),
             api_url: "https://sync.example.test".to_string(),
             artifact_hash: None,
+            content_hash: None,
             web_url: Some(url.to_string()),
         });
         bundle
@@ -1109,6 +1110,7 @@ mod tests {
             bundle_id: "rb-2".to_string(),
             api_url: "https://mirror.example.test".to_string(),
             artifact_hash: None,
+            content_hash: None,
             web_url: Some("https://a.example.test/bundles/2".to_string()),
         });
         // A duplicate of an existing URL, plus unusable values a server could
@@ -1118,6 +1120,7 @@ mod tests {
             bundle_id: "rb-3".to_string(),
             api_url: "https://dup.example.test".to_string(),
             artifact_hash: None,
+            content_hash: None,
             web_url: Some("https://b.example.test/bundles/1".to_string()),
         });
         bundle.sync_targets.push(BundleSyncTarget {
@@ -1125,6 +1128,7 @@ mod tests {
             bundle_id: "rb-4".to_string(),
             api_url: "https://ftp.example.test".to_string(),
             artifact_hash: None,
+            content_hash: None,
             web_url: Some("ftp://app.example.test/bundles/4".to_string()),
         });
         bundle.sync_targets.push(BundleSyncTarget {
@@ -1132,6 +1136,7 @@ mod tests {
             bundle_id: "rb-5".to_string(),
             api_url: "https://creds.example.test".to_string(),
             artifact_hash: None,
+            content_hash: None,
             web_url: Some("https://user:pass@app.example.test/bundles/5".to_string()),
         });
         bundle.sync_targets.push(BundleSyncTarget {
@@ -1139,6 +1144,7 @@ mod tests {
             bundle_id: "rb-6".to_string(),
             api_url: "https://junk.example.test".to_string(),
             artifact_hash: None,
+            content_hash: None,
             web_url: Some("not a url".to_string()),
         });
         bundle.sync_targets.push(BundleSyncTarget {
@@ -1146,6 +1152,7 @@ mod tests {
             bundle_id: "rb-7".to_string(),
             api_url: "https://bare.example.test".to_string(),
             artifact_hash: None,
+            content_hash: None,
             web_url: Some("https://".to_string()),
         });
         bundle.sync_targets.push(BundleSyncTarget {
@@ -1153,6 +1160,7 @@ mod tests {
             bundle_id: "rb-8".to_string(),
             api_url: "https://none.example.test".to_string(),
             artifact_hash: None,
+            content_hash: None,
             web_url: None,
         });
 

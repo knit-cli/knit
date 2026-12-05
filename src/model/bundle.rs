@@ -36,6 +36,10 @@ pub struct BundleSyncTarget {
     /// fetching the payload at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_hash: Option<String>,
+    /// Hash of this workspace's artifact, without its sync targets, when it
+    /// was last pushed as `artifact_hash`: an equal hash means nothing to push.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
     /// Canonical browser URL of this bundle on the host, as the server
     /// derived and reported it. The CLI never guesses it from `api_url`.
     /// Absent when the host did not report one (older servers).
@@ -180,6 +184,7 @@ impl ChangeGroup {
             bundle_id: bundle_id.to_string(),
             api_url: api_url.to_string(),
             artifact_hash: artifact_hash.map(ToString::to_string),
+            content_hash: None,
             web_url: web_url.map(ToString::to_string),
         };
         if let Some(existing) = self
@@ -187,8 +192,9 @@ impl ChangeGroup {
             .iter_mut()
             .find(|existing| existing.remote == remote)
         {
-            if target.artifact_hash.is_none() {
+            if target.artifact_hash.is_none() || target.artifact_hash == existing.artifact_hash {
                 target.artifact_hash = existing.artifact_hash.clone();
+                target.content_hash = existing.content_hash.clone();
             }
             if target.web_url.is_none() && !identity_changed {
                 target.web_url = existing.web_url.clone();
@@ -218,8 +224,9 @@ impl ChangeGroup {
     /// exactly and whose URL is still missing inherits; a newly reported URL
     /// is never replaced, and a changed identity never inherits the previous
     /// URL. Used where a pull replaces the local artifact with a remote copy
-    /// that predates the URL.
-    pub fn inherit_missing_sync_target_web_urls(&mut self, previous: &ChangeGroup) {
+    /// that predates the URL. Targets for remotes the incoming copy does not
+    /// name are kept as they were: pushed artifacts carry no sync targets.
+    pub fn inherit_local_sync_targets(&mut self, previous: &ChangeGroup) {
         for target in &mut self.sync_targets {
             if target.web_url.is_some() {
                 continue;
@@ -233,6 +240,15 @@ impl ChangeGroup {
                 continue;
             };
             target.web_url = known.web_url.clone();
+        }
+        for known in &previous.sync_targets {
+            if !self
+                .sync_targets
+                .iter()
+                .any(|target| target.remote == known.remote)
+            {
+                self.sync_targets.push(known.clone());
+            }
         }
     }
 }
@@ -1539,11 +1555,27 @@ mod sync_target_tests {
         // The pull's record call with no server-reported URL keeps nothing
         // (the incoming copy has no URL to retain), and the previous local
         // artifact fills the gap.
-        incoming.inherit_missing_sync_target_web_urls(&previous);
+        incoming.inherit_local_sync_targets(&previous);
         assert_eq!(
             incoming.sync_targets[0].web_url.as_deref(),
             Some("https://app.example.test/bundles/cached")
         );
+    }
+
+    #[test]
+    fn a_replacement_pull_keeps_targets_for_remotes_the_incoming_copy_does_not_name() {
+        let mut previous = local_with_cached_url("rb-1", "https://sync.example.test");
+        previous.record_sync_target_with_artifact(
+            "mirror",
+            "rb-9",
+            "https://mirror.example.test",
+            Some("hash-mirror"),
+        );
+        let mut incoming = incoming_remote_copy("rb-1", "https://sync.example.test");
+        incoming.inherit_local_sync_targets(&previous);
+        assert_eq!(incoming.sync_targets.len(), 2);
+        assert_eq!(incoming.synced_artifact_hash("hosted"), Some("hash-old"));
+        assert_eq!(incoming.synced_artifact_hash("mirror"), Some("hash-mirror"));
     }
 
     #[test]
@@ -1552,19 +1584,19 @@ mod sync_target_tests {
 
         // Different hosted bundle id: no inheritance.
         let mut incoming = incoming_remote_copy("rb-2", "https://sync.example.test");
-        incoming.inherit_missing_sync_target_web_urls(&previous);
+        incoming.inherit_local_sync_targets(&previous);
         assert_eq!(incoming.sync_targets[0].web_url, None);
 
         // Different API URL: a different hosted record the same way.
         let mut incoming = incoming_remote_copy("rb-1", "https://other.example.test");
-        incoming.inherit_missing_sync_target_web_urls(&previous);
+        incoming.inherit_local_sync_targets(&previous);
         assert_eq!(incoming.sync_targets[0].web_url, None);
 
         // A URL the incoming copy already carries is never replaced.
         let mut incoming = incoming_remote_copy("rb-1", "https://sync.example.test");
         incoming.sync_targets[0].web_url =
             Some("https://app.example.test/bundles/fresh".to_string());
-        incoming.inherit_missing_sync_target_web_urls(&previous);
+        incoming.inherit_local_sync_targets(&previous);
         assert_eq!(
             incoming.sync_targets[0].web_url.as_deref(),
             Some("https://app.example.test/bundles/fresh")

@@ -205,7 +205,7 @@ impl HandoffExport {
             if let Some(local) = &local {
                 // A previous acceptance may have learned the hosted URL;
                 // keep it when the incoming copy predates it.
-                localized.inherit_missing_sync_target_web_urls(local);
+                localized.inherit_local_sync_targets(local);
             }
             store::write_json(&path, &localized)?;
             drop(_lock);

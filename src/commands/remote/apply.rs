@@ -16,6 +16,8 @@ pub(super) struct SyncReceipt<'a> {
     pub(super) api_url: &'a str,
     pub(super) web_url: Option<&'a str>,
     pub(super) artifact_hash: Option<&'a str>,
+    /// [`pushed_content_hash`] of what was pushed as `artifact_hash`.
+    pub(super) content_hash: Option<&'a str>,
 }
 
 impl SyncReceipt<'_> {
@@ -29,15 +31,53 @@ impl SyncReceipt<'_> {
                     || target.api_url.trim_end_matches('/') != self.api_url.trim_end_matches('/'))
         }) {
             changed |= target.artifact_hash.take().is_some();
+            target.content_hash = None;
         }
-        bundle.record_sync_target_with_web_url(
+        changed |= bundle.record_sync_target_with_web_url(
             self.remote_name,
             self.remote_bundle_id,
             self.api_url,
             self.web_url,
             self.artifact_hash,
-        ) || changed
+        );
+        if let (Some(hash), Some(target)) = (
+            self.content_hash,
+            bundle
+                .sync_targets
+                .iter_mut()
+                .find(|target| target.remote == self.remote_name),
+        ) {
+            changed |= target.content_hash.as_deref() != Some(hash);
+            target.content_hash = Some(hash.to_string());
+        }
+        changed
     }
+}
+
+/// The artifact a push sends: the bundle without this workspace's sync
+/// targets, which only mean something here.
+pub(super) fn pushed_artifact(bundle: &ChangeGroup) -> ChangeGroup {
+    let mut shared = bundle.clone();
+    shared.sync_targets.clear();
+    shared
+}
+
+pub(super) fn pushed_content_hash(bundle: &ChangeGroup) -> Result<String> {
+    Ok(super::landing::document_hash(&serde_json::to_value(
+        pushed_artifact(bundle),
+    )?))
+}
+
+/// Whether `remote` already holds exactly what a push of `bundle` would send.
+pub(super) fn already_pushed(bundle: &ChangeGroup, remote: &str, api_url: &str) -> Result<bool> {
+    let Some(target) = bundle.sync_targets.iter().find(|target| {
+        target.remote == remote
+            && target.api_url.trim_end_matches('/') == api_url.trim_end_matches('/')
+            && target.artifact_hash.is_some()
+    }) else {
+        return Ok(false);
+    };
+    Ok(target.content_hash.as_deref() == Some(pushed_content_hash(bundle)?.as_str()))
 }
 
 /// Lock the bundle, re-read it, record `receipt` on that fresh copy and write

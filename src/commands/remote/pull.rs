@@ -1269,7 +1269,7 @@ pub fn pull_bundle_remote_state(
     );
     // The replaced artifact knew this remote already; keep its hosted URL
     // when the incoming copy predates it.
-    localized.inherit_missing_sync_target_web_urls(&local);
+    localized.inherit_local_sync_targets(&local);
     prepare_feature_branches(&localized)?;
     ensure_remote_bundle_fast_forward(&local, &localized)?;
     let mut active = ActiveBundle::unlocked(root.to_path_buf(), path, localized);
@@ -1966,7 +1966,7 @@ fn fetch_bundles_with_options(
                         );
                         // The replaced local artifact may know the hosted URL
                         // from before this copy left the remote.
-                        bundle.inherit_missing_sync_target_web_urls(&local);
+                        bundle.inherit_local_sync_targets(&local);
                         if crate::commands::bundle::bundle_state(&local)
                             == crate::commands::bundle::BundleStatus::Open
                             && crate::commands::bundle::bundle_state(&bundle)
@@ -2278,7 +2278,7 @@ fn pull_bundle_by_slug_classified(
                         remote_bundle.web_url.as_deref(),
                         Some(&artifact_hash),
                     );
-                    localized.inherit_missing_sync_target_web_urls(&local);
+                    localized.inherit_local_sync_targets(&local);
                     write_json(&path, &localized).map_err(other)?;
                     crate::human!(
                         "{} {} {}",

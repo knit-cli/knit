@@ -3,12 +3,13 @@ use crate::git::{
     current_branch, git_output, git_output_optional, ref_commit_sha, remote_ref_sha, rev_parse,
 };
 use crate::ids::short_sha;
-use crate::model::{BundleState, ChangeGroup, RepoEntry};
+use crate::model::{BundleState, ChangeGroup, KnitProject, RepoEntry};
 use crate::output as out;
 use crate::repo_selectors::resolve_repo_indexes;
 use crate::store::{load_active_bundle_for_update, save_active_bundle, ActiveBundle};
 use crate::tracking::latest_recorded_head_sha;
 use anyhow::{anyhow, bail, Context, Result};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -480,6 +481,55 @@ fn read_upstream(cwd: &Path) -> Option<String> {
     .ok()
 }
 
+/// The `knit/*` branch tips on the origin of each project source checkout,
+/// keyed by origin URL: one `git ls-remote` per repository instead of one per
+/// bundle and repository.
+#[derive(Default)]
+pub(crate) struct OriginHeads(BTreeMap<String, BTreeMap<String, String>>);
+
+impl OriginHeads {
+    /// A repository whose origin cannot be listed is left out; its bundles
+    /// ask origin themselves and report the failure there.
+    pub(crate) fn list(project: &KnitProject) -> Result<Self> {
+        let sources: Vec<PathBuf> = project
+            .repos
+            .iter()
+            .map(|repo| PathBuf::from(&repo.path))
+            .filter(|path| path.exists())
+            .collect();
+        let listed = crate::parallel::fan_out(
+            &sources,
+            crate::parallel::git_jobs()?,
+            |path| path.display().to_string(),
+            |path| {
+                let url = git_output(path, ["remote", "get-url", "origin"])?;
+                let listing = git_output(path, ["ls-remote", "origin", "refs/heads/knit/*"])?;
+                let heads = listing
+                    .lines()
+                    .filter_map(|line| {
+                        let mut parts = line.split_whitespace();
+                        let sha = parts.next()?;
+                        Some((parts.next()?.to_string(), sha.to_string()))
+                    })
+                    .collect();
+                Ok((url.trim().to_string(), heads))
+            },
+            |_, _| {},
+        );
+        Ok(Self(listed.into_iter().flatten().collect()))
+    }
+
+    /// `Some` with the tip of `reference` on `url` (`None` when absent) if
+    /// the listing covers it.
+    fn tip(&self, url: &str, reference: &str) -> Option<Option<String>> {
+        let name = reference.strip_prefix("refs/heads/knit/")?;
+        if name.contains('/') {
+            return None;
+        }
+        self.0.get(url).map(|heads| heads.get(reference).cloned())
+    }
+}
+
 /// Ensure an open bundle's feature branches are on git `origin` before its
 /// artifact is allowed onto a sync remote: "pushing a bundle" always means
 /// branches and artifact together. Branches that are missing or stale on origin are
@@ -489,10 +539,12 @@ fn read_upstream(cwd: &Path) -> Option<String> {
 /// branches were published before landing/archiving.
 ///
 /// Returns one human-readable line per branch that was actually pushed, in
-/// the same shape as `knit push` output, so callers can print them.
+/// the same shape as `knit push` output, so callers can print them. Branch
+/// tips found in `origin` are not asked for again.
 pub(crate) fn ensure_open_bundle_branches_on_origin(
     root: &Path,
     bundle: &ChangeGroup,
+    origin: Option<&OriginHeads>,
 ) -> Result<Vec<String>> {
     if !matches!(bundle.state, None | Some(BundleState::Open)) {
         return Ok(Vec::new());
@@ -526,12 +578,15 @@ pub(crate) fn ensure_open_bundle_branches_on_origin(
             // Artifact-only workspace (e.g. a pulled bundle without local
             // checkouts): nothing to push from, so verification-only against
             // the recorded remote URL.
-            let remote_sha = remote_ref_sha(root, remote_url, &reference).with_context(|| {
-                format!(
-                    "repo {}: git remote is unreachable, so feature branch {branch} cannot be verified on origin",
-                    repo.id
-                )
-            })?;
+            let remote_sha = match origin.and_then(|heads| heads.tip(remote_url, &reference)) {
+                Some(tip) => tip,
+                None => remote_ref_sha(root, remote_url, &reference).with_context(|| {
+                    format!(
+                        "repo {}: git remote is unreachable, so feature branch {branch} cannot be verified on origin",
+                        repo.id
+                    )
+                })?,
+            };
             verify_branch_at_recorded_head(bundle, repo, branch, remote_sha)?;
             continue;
         };
@@ -548,12 +603,15 @@ pub(crate) fn ensure_open_bundle_branches_on_origin(
         } else {
             "origin"
         };
-        let remote_sha = remote_ref_sha(&cwd, verify_remote, &reference).with_context(|| {
-            format!(
-                "repo {}: origin is unreachable, so feature branch {branch} cannot be verified",
-                repo.id
-            )
-        })?;
+        let remote_sha = match origin.and_then(|heads| heads.tip(remote_url, &reference)) {
+            Some(tip) => tip,
+            None => remote_ref_sha(&cwd, verify_remote, &reference).with_context(|| {
+                format!(
+                    "repo {}: origin is unreachable, so feature branch {branch} cannot be verified",
+                    repo.id
+                )
+            })?,
+        };
 
         let Some(local_tip) = local_tip else {
             // The checkout exists but the branch does not (yet): fall back to

@@ -1466,7 +1466,7 @@ fn hosted_url_is_learned_before_pr_create_and_final_artifact_records_publication
     );
     assert_eq!(bundle["publications"].as_array().unwrap().len(), 1);
 
-    // The final artifact sync carried both the publication and the URL.
+    // The final artifact sync carried the publication.
     let bodies = artifact_bodies(&fake_dir, "venue-capacity");
     let last = bodies.last().unwrap();
     assert_eq!(
@@ -1474,10 +1474,7 @@ fn hosted_url_is_learned_before_pr_create_and_final_artifact_records_publication
         1,
         "{last}"
     );
-    assert_eq!(
-        last["payload"]["syncTargets"][0]["webUrl"],
-        json!(hosted_url)
-    );
+    assert!(last["payload"].get("syncTargets").is_none(), "{last}");
 
     // The body-sync edit keeps the link on top of the user's prose.
     let edited = fs::read_to_string(fake_dir.join("edit-backend.md")).unwrap();

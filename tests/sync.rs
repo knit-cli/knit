@@ -1849,9 +1849,10 @@ fn sync_push_bundles_sweeps_open_and_archived_artifacts() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        pushed_body["payload"]["syncTargets"][0]["bundleId"],
-        "rb-alpha-work"
+    // Sync targets are this workspace's own record; the artifact leaves without them.
+    assert!(
+        pushed_body["payload"].get("syncTargets").is_none(),
+        "{pushed_body}"
     );
 
     // The open bundle's feature branch went to git origin with the artifact;
@@ -4150,13 +4151,9 @@ fn sync_push_sweep_records_and_retains_the_hosted_bundle_url() {
         serde_json::json!(hosted_url),
         "{sibling}"
     );
-    // The artifact body the server received already carries the URL.
+    // The server owns the URL; the artifact does not repeat it.
     let body = last_artifact_body(&fake_dir, "hosted-url-work");
-    assert_eq!(
-        body["payload"]["syncTargets"][0]["webUrl"],
-        serde_json::json!(hosted_url),
-        "{body}"
-    );
+    assert!(body["payload"].get("syncTargets").is_none(), "{body}");
 
     // An older server that stops reporting a URL must not erase the known
     // one on the next sweep.
@@ -5464,6 +5461,103 @@ fn push_exits_non_zero_when_the_artifact_is_refused_after_the_branches_moved() {
 
     fs::remove_file(fake_dir.join("fail-artifact-refused-copy")).unwrap();
     knit_with_env(&workspace, ["push"], &env);
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// `git` first on PATH that logs each invocation's arguments to `log`.
+#[cfg(unix)]
+fn logging_git(dir: &Path, log: &Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let real = run({
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "command -v git"]);
+        command
+    });
+    fs::create_dir_all(dir).unwrap();
+    let wrapper = dir.join("git");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexec {} \"$@\"\n",
+            shell_quote(log.to_str().unwrap()),
+            shell_quote(real.trim())
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&path)))
+        .unwrap()
+        .into_string()
+        .unwrap()
+}
+
+fn network_git_calls(log: &Path) -> Vec<String> {
+    fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| {
+            line.split_whitespace()
+                .take(4)
+                .any(|word| matches!(word, "ls-remote" | "fetch" | "push" | "clone"))
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sync_push_with_nothing_new_posts_no_artifact_and_asks_each_origin_once() {
+    const BUNDLES: usize = 4;
+    let root = unique_temp_dir();
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["init", "demo"]);
+    for label in ["backend", "frontend", "docs"] {
+        let (_remote, local, _) = init_remote_repo(&root, label);
+        knit(
+            &workspace,
+            ["project", "add", label, local.to_str().unwrap()],
+        );
+    }
+    let fake_dir = root.join("fake-remote");
+    let base_url = spawn_fake_remote_push_api(&fake_dir);
+    knit(&workspace, ["remote", "add", "hosted", &base_url]);
+    for index in 0..BUNDLES {
+        knit(&workspace, ["bundle", &format!("work {index}")]);
+    }
+    let env = [("KNIT_REMOTE_TOKEN", "test-token")];
+    knit_with_env(&workspace, ["sync", "push", "--bundles"], &env);
+
+    fs::remove_file(fake_dir.join("requests.log")).unwrap();
+    let git_log = root.join("git.log");
+    let path = logging_git(&root.join("bin"), &git_log);
+    let started = std::time::Instant::now();
+    let output = knit_with_env(
+        &workspace,
+        ["sync", "push", "--bundles"],
+        &[("KNIT_REMOTE_TOKEN", "test-token"), ("PATH", &path)],
+    );
+    let elapsed = started.elapsed();
+    let requests = recorded_requests(&fake_dir);
+    let artifact_posts = requests
+        .iter()
+        .filter(|line| line.starts_with("POST") && line.ends_with("/artifacts"))
+        .count();
+    let network = network_git_calls(&git_log);
+    eprintln!(
+        "no-op sync push of {BUNDLES} bundles: {} requests ({artifact_posts} artifact POSTs), {} network git calls, {} git calls, {elapsed:?}",
+        requests.len(),
+        network.len(),
+        fs::read_to_string(&git_log).unwrap_or_default().lines().count(),
+    );
+    assert_eq!(artifact_posts, 0, "{requests:#?}\n{output}");
+    assert!(network.len() <= 3, "{network:#?}");
+    assert!(
+        output.contains(&format!("pushed 0 bundle artifact(s), {BUNDLES} unchanged")),
+        "{output}"
+    );
 
     fs::remove_dir_all(root).unwrap();
 }

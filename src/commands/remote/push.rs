@@ -2,7 +2,10 @@
 //! local project and bundle artifact to a sync remote, including the implicit
 //! sync-on-push.
 
-use super::apply::{record_sync_target_for_active, record_sync_target_locked, SyncReceipt};
+use super::apply::{
+    already_pushed, pushed_artifact, pushed_content_hash, record_sync_target_for_active,
+    record_sync_target_locked, SyncReceipt,
+};
 use super::client::{
     configured_sync_remote_names, decode_response, effective_workspace_config,
     fetch_project_export, load_project_if_present, normalize_base_url, remote_token_env_name,
@@ -10,7 +13,7 @@ use super::client::{
     workspace_config, SyncClient,
 };
 use super::{RemoteArtifact, RemoteBundle, RemoteProject};
-use crate::commands::push::PushForce;
+use crate::commands::push::{OriginHeads, PushForce};
 use crate::ids::slugify;
 use crate::model::{ChangeGroup, KnitConfig, KnitProject, KnitRemote, ProjectRepoEntry};
 use crate::output as out;
@@ -690,9 +693,12 @@ fn push_active_bundle_to_remote_impl(
     // An open bundle's artifact must never reach a sync remote unless its
     // feature branches are on git origin: pushing a bundle means branches +
     // artifact, always. Terminal-state bundles are pushed artifact-only.
-    let branch_lines =
-        crate::commands::push::ensure_open_bundle_branches_on_origin(&active.root, &active.bundle)
-            .context("feature branches not pushed; artifact not synced")?;
+    let branch_lines = crate::commands::push::ensure_open_bundle_branches_on_origin(
+        &active.root,
+        &active.bundle,
+        None,
+    )
+    .context("feature branches not pushed; artifact not synced")?;
     for line in &branch_lines {
         crate::human!("{line}");
     }
@@ -732,10 +738,13 @@ fn push_active_bundle_to_remote_impl(
         api_url: &client.url,
         web_url: pushed_bundle.web_url.as_deref(),
         artifact_hash: None,
+        content_hash: None,
     };
     record_sync_target_for_active(active, &receipt)?;
+    let content_hash = pushed_content_hash(&active.bundle)?;
     let artifact = push_bundle_artifact(client, &pushed_bundle.id, &active.bundle, force)?;
     receipt.artifact_hash = Some(&artifact.artifact_hash);
+    receipt.content_hash = Some(&content_hash);
     record_sync_target_for_active(active, &receipt)?;
     // The artifact is already on the remote. A refused landing plan must not
     // report the whole sync as skipped or stop history from following it.
@@ -1471,7 +1480,7 @@ fn push_bundle_artifact_outcome(
         "schema_version": bundle.schema_version,
         "producer": "knit",
         "producer_version": env!("CARGO_PKG_VERSION"),
-        "payload": bundle
+        "payload": pushed_artifact(bundle)
     });
     apply_artifact_force_fields(&mut payload, force, lease.as_deref());
     let response = client.request_retrying(
@@ -1570,6 +1579,8 @@ pub fn push_all_bundles_to_remote(
     let mut project_slugs: BTreeMap<String, String> = BTreeMap::new();
     let mut pushed = 0usize;
     let mut busy = 0usize;
+    let mut unchanged = 0usize;
+    let mut origin_heads: BTreeMap<String, OriginHeads> = BTreeMap::new();
     let mut remote_ahead = Vec::new();
     let mut failures = Vec::new();
 
@@ -1609,10 +1620,32 @@ pub fn push_all_bundles_to_remote(
                 continue;
             }
         };
+        let Some(project_id) = bundle
+            .project_id
+            .clone()
+            .or_else(|| project.map(slugify))
+            .or_else(|| config.active_project.clone())
+        else {
+            failures.push(format!("{}: no project recorded on the bundle", bundle.id));
+            continue;
+        };
+        let heads = match bundle.state {
+            None | Some(crate::model::BundleState::Open) => {
+                if !origin_heads.contains_key(&project_id) {
+                    let listed = match load_project_if_present(&root, &project_id)? {
+                        Some(project) => OriginHeads::list(&project)?,
+                        None => OriginHeads::default(),
+                    };
+                    origin_heads.insert(project_id.clone(), listed);
+                }
+                origin_heads.get(&project_id)
+            }
+            _ => None,
+        };
         // Open bundles are gated on their feature branches being on git
         // origin; one that cannot satisfy that is warn-skipped so the rest of
         // the sweep continues. Terminal-state bundles sweep artifact-only.
-        match crate::commands::push::ensure_open_bundle_branches_on_origin(&root, &bundle) {
+        match crate::commands::push::ensure_open_bundle_branches_on_origin(&root, &bundle, heads) {
             Ok(lines) => {
                 for line in lines {
                     println!("{line}");
@@ -1626,15 +1659,18 @@ pub fn push_all_bundles_to_remote(
                 continue;
             }
         }
-        let Some(project_id) = bundle
-            .project_id
-            .clone()
-            .or_else(|| project.map(slugify))
-            .or_else(|| config.active_project.clone())
-        else {
-            failures.push(format!("{}: no project recorded on the bundle", bundle.id));
+        if !force.is_force() && already_pushed(&bundle, remote_name, &client.url)? {
+            unchanged += 1;
+            if let Err(error) = super::landing::push_plans_scoped(
+                Some(&project_id),
+                remote_name,
+                false,
+                Some(&bundle.id),
+            ) {
+                failures.push(format!("{} landing plans: {error:#}", bundle.id));
+            }
             continue;
-        };
+        }
         let project_slug = match project_slugs.get(&project_id) {
             Some(slug) => slug.clone(),
             None => {
@@ -1658,12 +1694,15 @@ pub fn push_all_bundles_to_remote(
                 api_url: &client.url,
                 web_url: remote_bundle.web_url.as_deref(),
                 artifact_hash: None,
+                content_hash: None,
             };
             record_sync_target_locked(&root, &bundle.id, &receipt)?;
             receipt.apply(&mut bundle);
+            let content_hash = pushed_content_hash(&bundle)?;
             let outcome = push_bundle_artifact_outcome(client, &remote_bundle.id, &bundle, force)?;
             if let ArtifactPushOutcome::Pushed(artifact) = &outcome {
                 receipt.artifact_hash = Some(&artifact.artifact_hash);
+                receipt.content_hash = Some(&content_hash);
                 record_sync_target_locked(&root, &bundle.id, &receipt)?;
             }
             Ok(outcome)
@@ -1702,7 +1741,7 @@ pub fn push_all_bundles_to_remote(
     }
     Ok(SweepSummary {
         pushed,
-        unchanged: 0,
+        unchanged,
         busy,
         failures,
     })
