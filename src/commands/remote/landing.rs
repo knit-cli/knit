@@ -1138,7 +1138,7 @@ pub(crate) fn claim_for_run(
     let token = text(&lease, "token")?.to_string();
     private_save(
         &file,
-        &json!({"id": id, "token": token, "action":payload["action"], "runIdentity":payload["runIdentity"]}),
+        &json!({"id": id, "token": token, "action":payload["action"], "runIdentity":payload["runIdentity"], "bundleSlug": payload["bundleSlug"], "environment": payload["environment"], "planHash": crate::commands::land::v2::canonical_hash(plan)}),
     )?;
     Ok(Some(LandingOwnership {
         root: root.into(),
@@ -1159,17 +1159,45 @@ pub(crate) fn claim_for_run(
 /// execution authority refuses to record, which strands the lock for every
 /// later landing. The run the lock belongs to continues instead.
 pub(crate) fn held_run_for_plan(root: &Path, plan: &Value) -> Result<Option<PathBuf>> {
-    let file = root
-        .join(".knit/landing-ownership")
-        .join(format!("{}.json", document_hash(plan)));
-    if !file.exists() {
-        return Ok(None);
+    let dir = root.join(".knit/landing-ownership");
+    let exact = dir.join(format!("{}.json", document_hash(plan)));
+    let plan_hash = crate::commands::land::v2::canonical_hash(plan);
+    if exact.exists() {
+        let held: Value = read_json(&exact)?;
+        return match held_run(root, &held, &plan_hash, None)? {
+            Some(path) => Ok(Some(path)),
+            None => bail!(
+                "An earlier landing of this plan still holds the landing lock, but its run journal is not in {}. Continue it where it ran with `knit land resume --run <run.json>`.",
+                root.join(".knit/land-runs").display()
+            ),
+        };
     }
-    let held: Value = read_json(&file)?;
+    // `knit land plan --force` renames the lock with the plan; the run it
+    // belongs to is still this bundle's landing of the same destination.
+    for file in json_files(&dir, ".json")? {
+        let Ok(held) = read_json::<Value>(&file) else {
+            continue;
+        };
+        let hash = held["planHash"].as_str().unwrap_or_default();
+        if let Some(path) = held_run(root, &held, hash, Some(plan))? {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+/// The run a held lock belongs to: the run it is bound to, or else the
+/// earliest unfinished run of `plan_hash`. With `same_landing`, only a run of
+/// that plan's bundle and destination counts.
+fn held_run(
+    root: &Path,
+    held: &Value,
+    plan_hash: &str,
+    same_landing: Option<&Value>,
+) -> Result<Option<PathBuf>> {
     let bound = held["boundRun"]
         .as_str()
         .or_else(|| held["runIdentity"].as_str());
-    let plan_hash = crate::commands::land::v2::canonical_hash(plan);
     let mut candidates = Vec::new();
     for path in json_files(&root.join(".knit/land-runs"), ".run.json")? {
         let Ok(run) = read_json::<Value>(&path) else {
@@ -1177,9 +1205,13 @@ pub(crate) fn held_run_for_plan(root: &Path, plan: &Value) -> Result<Option<Path
         };
         let belongs = match bound {
             Some(id) => run["id"] == id,
-            None => run["planHash"] == plan_hash.as_str(),
+            None => !plan_hash.is_empty() && run["planHash"] == plan_hash,
         };
-        if belongs {
+        let same = same_landing.is_none_or(|plan| {
+            run["bundleId"] == plan["bundleId"]
+                && environment_key(&run["plan"]) == environment_key(plan)
+        });
+        if belongs && same {
             let finished = run["steps"]
                 .as_array()
                 .is_some_and(|steps| steps.iter().all(|step| step["status"] == "succeeded"));
@@ -1190,13 +1222,7 @@ pub(crate) fn held_run_for_plan(root: &Path, plan: &Value) -> Result<Option<Path
     // Without a recorded binding, the earliest unfinished run is the one the
     // lock was taken for; later fresh runs of the same plan never bound it.
     candidates.sort();
-    match candidates.into_iter().next() {
-        Some((_, _, path)) => Ok(Some(path)),
-        None => bail!(
-            "An earlier landing of this plan still holds the landing lock, but its run journal is not in {}. Continue it where it ran with `knit land resume --run <run.json>`.",
-            root.join(".knit/land-runs").display()
-        ),
-    }
+    Ok(candidates.into_iter().next().map(|(_, _, path)| path))
 }
 
 /// Persist receipts even on failure. Release only after the executor confirms
@@ -1323,6 +1349,39 @@ mod tests {
         let (root, plan) = held_fixture(&[], Some(json!({"id": "lock", "token": "t"})));
         let error = held_run_for_plan(&root, &plan).unwrap_err().to_string();
         assert!(error.contains("knit land resume --run"), "{error}");
+    }
+
+    #[test]
+    fn a_regenerated_plan_still_finds_the_run_that_holds_its_lock() {
+        let (root, plan) = held_fixture(
+            &[("a", "failed", "2026-10-09T07:48:00Z")],
+            Some(json!({
+                "id": "lock",
+                "token": "t",
+                "action": "apply",
+                "bundleSlug": "demo",
+                "planHash": crate::commands::land::v2::canonical_hash(
+                    &json!({"id": "land-plan", "bundleId": "demo", "steps": []})
+                ),
+            })),
+        );
+        for id in ["a"] {
+            let path = root.join(format!(".knit/land-runs/land-demo-{id}.run.json"));
+            let mut run: Value = read_json(&path).unwrap();
+            run["bundleId"] = json!("demo");
+            run["plan"] = plan.clone();
+            fs::write(&path, run.to_string()).unwrap();
+        }
+        let regenerated =
+            json!({"id": "land-plan", "bundleId": "demo", "steps": [{"id": "deploy"}]});
+        let held = held_run_for_plan(&root, &regenerated).unwrap().unwrap();
+        assert!(held.ends_with("land-demo-a.run.json"));
+
+        let other_bundle = json!({"id": "land-plan", "bundleId": "other", "steps": []});
+        assert_eq!(held_run_for_plan(&root, &other_bundle).unwrap(), None);
+        let other_lane =
+            json!({"id": "land-plan", "bundleId": "demo", "lane": "staging", "steps": []});
+        assert_eq!(held_run_for_plan(&root, &other_lane).unwrap(), None);
     }
 
     fn temp() -> PathBuf {

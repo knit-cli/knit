@@ -9,7 +9,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
@@ -1090,9 +1090,19 @@ fn paused_gate_uploads_quiescent_receipt_releases_and_reclaims_hosted_ownership(
     fs::remove_dir_all(root).unwrap();
 }
 
-#[test]
-fn first_run_of_an_unsynced_plan_claims_ownership_so_a_failure_resumes() {
-    let _execution = EXECUTION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+/// A first landing of an unsynced plan that failed under hosted ownership
+/// in its one deploy step, `command`.
+struct FailedLanding {
+    server: Server,
+    dir: PathBuf,
+    workspace: PathBuf,
+    service: PathBuf,
+    plan_path: PathBuf,
+    run_path: PathBuf,
+    failed: Value,
+}
+
+fn failed_unsynced_landing(command: Value) -> FailedLanding {
     let server = Server::new();
     let allocated = unique_temp_dir();
     let nonce = std::time::SystemTime::now()
@@ -1135,7 +1145,7 @@ fn first_run_of_an_unsynced_plan_claims_ownership_so_a_failure_resumes() {
     project["repos"] = json!([{"id":"service","path":service,"baseBranch":"main"}]);
     project["landing"] = json!({"merge":{"enabled":false},"onFailure":"stop","steps":[{
         "id":"deploy","type":"run","repoId":"service","effect":"read_only",
-        "command":["git","rev-parse","--verify","refs/tags/ready"]
+        "command":command
     }]});
     write(&project_path, &project);
     {
@@ -1174,6 +1184,29 @@ fn first_run_of_an_unsynced_plan_claims_ownership_so_a_failure_resumes() {
         .find(|p| p.to_string_lossy().ends_with(".run.json"))
         .unwrap();
     let failed: Value = serde_json::from_slice(&fs::read(&run_path).unwrap()).unwrap();
+    FailedLanding {
+        server,
+        dir,
+        workspace,
+        service,
+        plan_path,
+        run_path,
+        failed,
+    }
+}
+
+#[test]
+fn first_run_of_an_unsynced_plan_claims_ownership_so_a_failure_resumes() {
+    let _execution = EXECUTION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let FailedLanding {
+        server,
+        dir,
+        workspace,
+        service,
+        run_path,
+        failed,
+        ..
+    } = failed_unsynced_landing(json!(["git", "rev-parse", "--verify", "refs/tags/ready"]));
     assert_eq!(failed["status"], "failed");
     {
         let state = server.state.lock().unwrap();
@@ -1205,5 +1238,58 @@ fn first_run_of_an_unsynced_plan_claims_ownership_so_a_failure_resumes() {
         .iter()
         .all(|upload| upload["owned"] == true));
     drop(state);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn a_regenerated_plan_continues_the_run_that_holds_its_landing_lock() {
+    let _execution = EXECUTION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let FailedLanding {
+        server,
+        dir,
+        workspace,
+        plan_path,
+        run_path,
+        failed,
+        ..
+    } = failed_unsynced_landing(json!([
+        "sh",
+        "-c",
+        "test -f \"$KNIT_ROOT/crashed\" || { touch \"$KNIT_ROOT/crashed\"; kill -9 $PPID; }"
+    ]));
+    assert_eq!(
+        fs::read_dir(workspace.join(".knit/landing-ownership"))
+            .unwrap()
+            .count(),
+        1,
+        "the killed landing keeps its hosted ownership"
+    );
+    let mut plan: Value = serde_json::from_slice(&fs::read(&plan_path).unwrap()).unwrap();
+    plan["steps"][0]["timeoutSeconds"] = json!(60);
+    write(&plan_path, &plan);
+
+    let applied = knit(
+        &workspace,
+        [
+            "land",
+            "apply",
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--keep-worktrees",
+            "--no-tag",
+        ],
+    );
+    let resumed: Value = serde_json::from_slice(&fs::read(&run_path).unwrap()).unwrap();
+    assert_eq!(resumed["id"], failed["id"], "{applied}");
+    assert_eq!(resumed["planHash"], failed["planHash"]);
+    assert_eq!(resumed["status"], "succeeded");
+    let runs = fs::read_dir(workspace.join(".knit/land-runs"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().to_string_lossy().ends_with(".run.json"))
+        .count();
+    assert_eq!(runs, 1);
+    assert!(server.state.lock().unwrap()["ownership"].is_null());
     fs::remove_dir_all(dir).unwrap();
 }

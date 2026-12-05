@@ -1269,7 +1269,17 @@ fn latest_run_path(active: &ActiveBundle) -> Result<Option<PathBuf>> {
         .collect::<Vec<_>>();
     paths.sort_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
     for path in paths.into_iter().rev() {
-        let run: serde_json::Value = read_json(&path)?;
+        let run: serde_json::Value = match read_json(&path) {
+            Ok(run) => run,
+            Err(error) => {
+                eprintln!(
+                    "{} skipped {}: it is not a readable landing run ({error:#}).",
+                    out::warn("Warning:"),
+                    path.display()
+                );
+                continue;
+            }
+        };
         if run["bundleId"] == active.bundle.id {
             return Ok(Some(path));
         }
@@ -1469,6 +1479,7 @@ mod tests {
         write_test_run(&run_dir.join("001.run.json"), "other");
         write_test_run(&run_dir.join("002.run.json"), "target");
         write_test_run(&run_dir.join("003.run.json"), "other");
+        std::fs::write(run_dir.join("004.run.json"), "{ not json").unwrap();
 
         let path = latest_run_path(&active).unwrap().unwrap();
         assert_eq!(

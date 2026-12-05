@@ -2950,14 +2950,30 @@ fn apply_marks(run: &mut Value, plan: &Value, marks: &[String]) -> Result<()> {
         }
         record["quiesced"] = json!(true);
         record["operatorMark"] = json!({"state": state, "at": at});
-        for attempt in record["attempts"].as_array_mut().into_iter().flatten() {
-            if attempt["status"] == "running" {
-                attempt["status"] = json!("reconciled");
-                attempt["reconciliation"] = json!({"operatorMark": state, "at": at});
+    }
+    Ok(())
+}
+
+/// Holding the landing locks proves that the previous owner and every
+/// process group it started are gone, so an attempt it left `running` was
+/// interrupted. Restorations keep theirs for their own reconciliation probe.
+fn interrupt_dead_attempts(run: &mut Value) -> bool {
+    let mut changed = false;
+    for step in run["steps"].as_array_mut().into_iter().flatten() {
+        let attempts = step.get_mut("attempts").and_then(Value::as_array_mut);
+        for attempt in attempts.into_iter().flatten() {
+            if attempt["status"] == "running"
+                && !matches!(
+                    attempt["phase"].as_str(),
+                    Some("restore" | "verify-restored")
+                )
+            {
+                attempt["status"] = json!("interrupted");
+                changed = true;
             }
         }
     }
-    Ok(())
+    changed
 }
 
 fn forward_step(
@@ -4388,6 +4404,11 @@ fn execute_run(
         .unwrap_or(current);
     let scope = landing_scope(plan, &workspace);
     let _locks = lock_resources(plan, &roots, &scope)?;
+    if let Some(run) = existing.as_mut().filter(|_| !recovering) {
+        if interrupt_dead_attempts(run) {
+            durable(run_out, run)?;
+        }
+    }
     if let Some(run) = existing.as_mut().filter(|_| !marks.is_empty()) {
         apply_marks(run, plan, marks)?;
         durable(run_out, run)?;
@@ -4734,6 +4755,33 @@ pub(crate) fn local_apply(
 ) -> Result<()> {
     let plan: Value = read_json(plan_path)?;
     super::verify_expected_hash(&plan, expected_plan_hash)?;
+    let held = match run_path {
+        None if !recovering => {
+            crate::commands::remote::landing::held_run_for_plan(&active.root, &plan)?
+        }
+        _ => None,
+    };
+    if let Some(path) = &held {
+        let run: Value = read_json(path)?;
+        if run["planHash"] != canonical_hash(&plan).as_str() {
+            eprintln!(
+                "Continuing the earlier landing run {} with the plan it started from: it still holds this bundle's landing lock, and the plan was regenerated since.",
+                crate::output::path(path.display())
+            );
+            let stored = immutable_plan_path(&active.root, &run)?;
+            return local_apply(
+                active,
+                &stored,
+                Some(path),
+                false,
+                options,
+                skip_checks,
+                json_output,
+                None,
+                no_cache,
+            );
+        }
+    }
     let project = super::generate::local_project(active)?;
     let mut roots: Roots = active
         .bundle
@@ -4818,12 +4866,6 @@ pub(crate) fn local_apply(
     if options.is_some_and(|o| o.tag.is_some()) && plan["terminal"] == false {
         bail!("tag requires a terminal destination");
     }
-    let held = match run_path {
-        None if !recovering => {
-            crate::commands::remote::landing::held_run_for_plan(&active.root, &plan)?
-        }
-        _ => None,
-    };
     if let Some(path) = &held {
         eprintln!(
             "Continuing the earlier landing run {}: it still holds this plan's landing lock.",
