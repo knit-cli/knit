@@ -42,9 +42,11 @@ esac
 # Resolve insteadOf exactly as the actual Git transport does.
 url=$("$real_git" "${prefix[@]}" ls-remote --get-url "$url")
 
-n=$(cat "$root/git-seq" 2>/dev/null || printf 0)
-n=$((n + 1))
-printf '%s\n' "$n" > "$root/git-seq"
+# Clones run in parallel: claim the next call number atomically.
+n=1
+while ! (set -C; : > "$root/git-seq-$n") 2>/dev/null; do
+  n=$((n + 1))
+done
 d="$root/git-call-$n"
 mkdir -p "$d"
 printf '%s\n' "$@" > "$d/args"

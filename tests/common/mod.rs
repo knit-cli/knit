@@ -2021,11 +2021,7 @@ fn handle_fake_remote_bundle_request(
             }
         }
         ("GET", ["api", "v1", "bundles", bundle_id]) => {
-            let record = dir.join("artifact-fetches.txt");
-            let mut fetched = fs::read_to_string(&record).unwrap_or_default();
-            fetched.push_str(bundle_id);
-            fetched.push('\n');
-            fs::write(&record, fetched).unwrap();
+            append_line_locked(&dir.join("artifact-fetches.txt"), bundle_id).unwrap();
             match fs::read_to_string(dir.join(format!("bundle-{bundle_id}.json"))) {
                 Ok(body) => (200, body),
                 Err(_) => (
@@ -2527,16 +2523,21 @@ fn handle_fake_remote_push_request(
 }
 
 fn record_request(dir: &Path, method: &str, path: &str) -> std::io::Result<()> {
+    append_line_locked(&dir.join("requests.log"), &format!("{method} /{path}"))
+}
+
+/// Append one line to a log several stub request threads write at once.
+fn append_line_locked(path: &Path, line: &str) -> std::io::Result<()> {
     use std::io::Write;
-    static REQUEST_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = REQUEST_LOG_LOCK
+    static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOG_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut log = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join("requests.log"))?;
-    writeln!(log, "{method} /{path}")
+        .open(path)?;
+    writeln!(log, "{line}")
 }
 
 /// The requests a fake sync remote received, as `METHOD /path` lines.

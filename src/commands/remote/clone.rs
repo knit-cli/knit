@@ -9,8 +9,8 @@ use super::client::{
 };
 use super::credentials::NO_ACCESS_HINT;
 use super::{
-    print_json_error_envelope, RemoteErrorKind, RemoteExportRepository, RemoteProjectExport,
-    RemoteViews,
+    print_json_error_envelope, RemoteErrorKind, RemoteExportBundle, RemoteExportRepository,
+    RemoteProjectExport, RemoteViews,
 };
 use crate::commands::agents::{
     print_bundle_worktree_agents_summary, write_bundle_worktree_agents_md,
@@ -105,6 +105,9 @@ struct CloneDocumentBundles {
 pub(super) struct DroppedBundle {
     pub(super) id: String,
     pub(super) missing_repos: Vec<String>,
+    /// Why the bundle's artifact could not be fetched, when that dropped it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -679,10 +682,11 @@ pub(super) fn clone_fetched_export(
     let out_of_scope: BTreeSet<&str> = repos_out_of_scope.iter().map(String::as_str).collect();
     let (out_of_scope_bundles, dropped_bundles): (Vec<DroppedBundle>, Vec<DroppedBundle>) =
         dropped_bundles.into_iter().partition(|dropped| {
-            dropped
-                .missing_repos
-                .iter()
-                .all(|repo| out_of_scope.contains(repo.as_str()))
+            dropped.error.is_none()
+                && dropped
+                    .missing_repos
+                    .iter()
+                    .all(|repo| out_of_scope.contains(repo.as_str()))
         });
     for bundle in &bundles {
         write_json(&bundle_path(&target_root, &bundle.id), bundle)?;
@@ -855,12 +859,20 @@ pub(super) fn clone_fetched_export(
         );
     }
     for dropped in &dropped_bundles {
-        crate::human!(
-            "{} dropped bundle {}: repo {} not cloned",
-            out::warn("Dropped:"),
-            out::repo(&dropped.id),
-            dropped.missing_repos.join(", ")
-        );
+        match &dropped.error {
+            Some(error) => crate::human!(
+                "{} dropped bundle {}: its artifact could not be fetched: {error}. Run `knit bundle pull {}` in the new workspace to try again.",
+                out::warn("Dropped:"),
+                out::repo(&dropped.id),
+                dropped.id
+            ),
+            None => crate::human!(
+                "{} dropped bundle {}: repo {} not cloned",
+                out::warn("Dropped:"),
+                out::repo(&dropped.id),
+                dropped.missing_repos.join(", ")
+            ),
+        }
     }
     if let Some(warning) = &activation_warning {
         crate::human!("{} {}", out::warn("Bundle not activated:"), warning.message);
@@ -1965,11 +1977,34 @@ pub(super) fn clone_export_repositories(
     let mut paths = BTreeMap::new();
 
     for repository in repositories {
-        let (local_id, repo_path) = clone_one_export_repository(target_root, repository)?;
-        paths.insert(local_id, repo_path);
+        let cloned = clone_one_export_repository(target_root, repository)?;
+        cloned.report();
+        paths.insert(cloned.local_id, cloned.path);
     }
 
     Ok(paths)
+}
+
+pub(super) struct ClonedRepository {
+    local_id: String,
+    pub(super) path: PathBuf,
+    adopted: bool,
+}
+
+impl ClonedRepository {
+    pub(super) fn report(&self) {
+        let what = if self.adopted {
+            out::muted("using existing checkout")
+        } else {
+            out::movement("cloned")
+        };
+        crate::human!(
+            "{}: {} {}",
+            out::repo(&self.local_id),
+            what,
+            out::path(self.path.display())
+        );
+    }
 }
 
 /// Clone (or adopt) one exported repository. Authentication comes from the
@@ -1979,7 +2014,7 @@ pub(super) fn clone_export_repositories(
 pub(super) fn clone_one_export_repository(
     target_root: &Path,
     repository: &RemoteExportRepository,
-) -> Result<(String, PathBuf)> {
+) -> Result<ClonedRepository> {
     let local_id = export_repo_local_id(repository);
     let remote_url = repository
         .remote_url
@@ -1999,13 +2034,11 @@ pub(super) fn clone_one_export_repository(
                 repo_path.display()
             );
         }
-        crate::human!(
-            "{}: {} {}",
-            out::repo(&local_id),
-            out::muted("using existing checkout"),
-            out::path(repo_path.display())
-        );
-        return Ok((local_id, repo_path));
+        return Ok(ClonedRepository {
+            local_id,
+            path: repo_path,
+            adopted: true,
+        });
     }
 
     let clone_args = [
@@ -2036,13 +2069,6 @@ pub(super) fn clone_one_export_repository(
         };
         return Err(error.context(format!("{local_id}: failed to clone {remote_url}")));
     }
-    crate::human!(
-        "{}: {} {}",
-        out::repo(&local_id),
-        out::movement("cloned"),
-        out::path(repo_path.display())
-    );
-
     checkout_export_base_branch(&repo_path, repository)?;
     if let Err(error) = checkout_forks().apply(&local_id, &repo_path) {
         // Leaving the checkout would make the next run adopt it without a
@@ -2050,7 +2076,11 @@ pub(super) fn clone_one_export_repository(
         let _ = fs::remove_dir_all(&repo_path);
         return Err(error.context(format!("{local_id}: failed to set up pushing")));
     }
-    Ok((local_id, repo_path))
+    Ok(ClonedRepository {
+        local_id,
+        path: repo_path,
+        adopted: false,
+    })
 }
 
 /// Clone every exported repository, skipping (and recording) any that fail so an
@@ -2063,10 +2093,32 @@ fn clone_export_repositories_collecting(
 ) -> (BTreeMap<String, PathBuf>, Vec<(String, String)>) {
     let mut paths = BTreeMap::new();
     let mut failed = Vec::new();
-    for repository in repositories {
-        match clone_one_export_repository(target_root, repository) {
-            Ok((local_id, repo_path)) => {
-                paths.insert(local_id, repo_path);
+    let jobs = match crate::parallel::git_jobs() {
+        Ok(jobs) => jobs,
+        Err(error) => {
+            let message = format!("{error:#}");
+            let failed = repositories
+                .iter()
+                .map(|repository| (export_repo_local_id(repository), message.clone()))
+                .collect();
+            return (paths, failed);
+        }
+    };
+    let results = crate::parallel::fan_out(
+        repositories,
+        jobs,
+        export_repo_local_id,
+        |repository| clone_one_export_repository(target_root, repository),
+        |_, result| {
+            if let Ok(cloned) = result {
+                cloned.report();
+            }
+        },
+    );
+    for (repository, result) in repositories.iter().zip(results) {
+        match result {
+            Ok(cloned) => {
+                paths.insert(cloned.local_id, cloned.path);
             }
             Err(error) => failed.push((export_repo_local_id(repository), format!("{error:#}"))),
         }
@@ -2205,8 +2257,9 @@ fn detected_default_branch(repo_path: &Path) -> Option<String> {
 /// loss instead of silently presenting a partial import.
 ///
 /// The export carries no payloads, so each bundle's artifact is fetched on its
-/// own, one after another: a clone must never ask the server to build the whole
-/// project's artifacts at once.
+/// own, at most three at a time: a clone must never ask the server to build the
+/// whole project's artifacts at once. A bundle whose artifact cannot be fetched
+/// is dropped with the error.
 fn localized_export_bundles(
     export: &RemoteProjectExport,
     project: &KnitProject,
@@ -2214,22 +2267,38 @@ fn localized_export_bundles(
 ) -> Result<(Vec<ChangeGroup>, Vec<DroppedBundle>)> {
     let mut localized = Vec::new();
     let mut dropped = Vec::new();
-
-    for bundle in export
+    let exported: Vec<&RemoteExportBundle> = export
         .bundles
         .iter()
-        .filter(|bundle| bundle.lifecycle_state != "deleted")
-    {
-        if bundle.current_artifact.is_none() {
-            continue;
-        }
-        let (mut payload, artifact_hash) = resolve_export_bundle_payload(client, bundle)?;
+        .filter(|bundle| bundle.lifecycle_state != "deleted" && bundle.current_artifact.is_some())
+        .collect();
+    let payloads = crate::parallel::fan_out(
+        &exported,
+        3,
+        |bundle| bundle.slug.clone(),
+        |bundle| resolve_export_bundle_payload(client, bundle),
+        |_, _| {},
+    );
+
+    for (bundle, payload) in exported.into_iter().zip(payloads) {
+        let (mut payload, artifact_hash) = match payload {
+            Ok(payload) => payload,
+            Err(error) => {
+                dropped.push(DroppedBundle {
+                    id: bundle.slug.clone(),
+                    missing_repos: Vec::new(),
+                    error: Some(format!("{error:#}")),
+                });
+                continue;
+            }
+        };
         super::client::adopt_remote_lifecycle(&mut payload, &bundle.lifecycle_state);
         let missing_repos = missing_bundle_repos(&payload, project);
         if !missing_repos.is_empty() {
             dropped.push(DroppedBundle {
                 id: bundle.slug.clone(),
                 missing_repos,
+                error: None,
             });
             continue;
         }
@@ -2759,10 +2828,12 @@ mod tests {
                 dropped: vec![DroppedBundle {
                     id: "feature-c".to_string(),
                     missing_repos: vec!["frontend".to_string()],
+                    error: None,
                 }],
                 out_of_scope: vec![DroppedBundle {
                     id: "feature-d".to_string(),
                     missing_repos: vec!["docs".to_string()],
+                    error: None,
                 }],
             },
             active_bundle: Some("feature-a".to_string()),

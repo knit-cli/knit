@@ -254,8 +254,9 @@ pub(super) fn ensure_bundle_repositories(
                     repo.id
                 )
             })?;
-        let (_, path) = clone::clone_one_export_repository(root, record)?;
-        let mut entry = clone::project_repo_entry_from_export(record, &path);
+        let checkout = clone::clone_one_export_repository(root, record)?;
+        checkout.report();
+        let mut entry = clone::project_repo_entry_from_export(record, &checkout.path);
         if let Some(existing) = project.repos.iter().find(|r| r.id == repo.id) {
             if !existing.base_branch.trim().is_empty() {
                 entry.base_branch = existing.base_branch.clone();
