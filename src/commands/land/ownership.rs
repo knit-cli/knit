@@ -2,10 +2,13 @@
 //! process that exited can be proven safe to take over.
 //!
 //! A lock outlives its process only when that process was killed before it
-//! could release it. The process being gone is not enough to take the lock:
-//! a deploy it started may still be running. Every managed step command runs
-//! in its own process group, so the owner records each group it starts; a
-//! lock is reclaimable once the owner and every recorded group are gone.
+//! could release it. The owner holds an OS file lock on its `.alive` file for
+//! as long as it lives, so "is the owner alive" is "can that file be locked",
+//! on every platform and whatever happened to its pid. The owner being gone
+//! is not enough to take the lock: a deploy it started may still be running.
+//! Every managed step command runs in its own process group, so the owner
+//! records each group it starts; a lock is reclaimable once the owner and
+//! every recorded group are gone.
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -53,12 +56,23 @@ fn with_records(f: impl Fn(&mut Record)) -> Result<()> {
 /// record, so it must be dropped after the locks that name it.
 pub(crate) struct Owner {
     path: PathBuf,
+    alive: fs::File,
 }
 
 impl Owner {
     pub(crate) fn begin(dir: &Path) -> Result<Self> {
         fs::create_dir_all(dir)?;
         let path = dir.join(format!("owner-{}.json", unique_suffix()));
+        let alive_path = path.with_extension("alive");
+        let alive = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&alive_path)
+            .with_context(|| format!("failed to create {}", alive_path.display()))?;
+        alive
+            .try_lock()
+            .with_context(|| format!("failed to lock {}", alive_path.display()))?;
         let record = Record {
             path: path.clone(),
             groups: Vec::new(),
@@ -69,7 +83,7 @@ impl Owner {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(record);
-        Ok(Self { path })
+        Ok(Self { path, alive })
     }
 
     pub(crate) fn file_name(&self) -> String {
@@ -88,6 +102,28 @@ impl Drop for Owner {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|record| record.path != self.path);
         let _ = fs::remove_file(&self.path);
+        // Removed while still locked, so nobody can find it unlocked.
+        let _ = fs::remove_file(self.path.with_extension("alive"));
+        let _ = self.alive.unlock();
+    }
+}
+
+/// Whether the owner whose record is `record` still runs: it holds the OS
+/// lock on the record's `.alive` file until it exits, however it exits.
+fn owner_alive(record: &Path) -> bool {
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(record.with_extension("alive"))
+    else {
+        return false;
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(_) => true,
     }
 }
 
@@ -112,6 +148,9 @@ pub(super) fn quiesced(group: u32) -> Result<()> {
     with_records(|record| record.groups.retain(|g| *g != group))
 }
 
+/// Marks locks whose owner holds an OS lock on its `.alive` file.
+pub(crate) const LIVENESS: &str = "owner-file-lock";
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Holder {
     /// The owning process is still running.
@@ -132,12 +171,9 @@ pub(crate) fn assess(lock: &Path) -> Holder {
     };
     let text = text.trim();
     if let Ok(pid) = text.parse::<u32>() {
-        if process_alive(pid) {
-            return Holder::Running { pid };
-        }
         return Holder::Unverified {
             pid: Some(pid),
-            reason: "it was taken by an earlier Knit release that did not record the step processes it started".into(),
+            reason: "it was taken by an earlier Knit release, which recorded neither whether it still runs nor the step processes it started".into(),
         };
     }
     let Ok(lock_value) = serde_json::from_str::<Value>(text) else {
@@ -152,12 +188,18 @@ pub(crate) fn assess(lock: &Path) -> Holder {
             reason: "the lock does not name its owner".into(),
         };
     };
-    if process_alive(pid) {
-        return Holder::Running { pid };
-    }
     let owner = lock_value["owner"]
         .as_str()
         .and_then(|name| lock.parent().map(|dir| dir.join(name)));
+    if lock_value["liveness"] != LIVENESS {
+        return Holder::Unverified {
+            pid: Some(pid),
+            reason: "it was taken by an earlier Knit release, which did not record whether it still runs".into(),
+        };
+    }
+    if owner.as_deref().is_some_and(owner_alive) {
+        return Holder::Running { pid };
+    }
     let Some(record) = owner
         .as_deref()
         .and_then(|path| fs::read_to_string(path).ok())
@@ -213,42 +255,26 @@ pub(crate) fn sweep_owner_records(dir: &Path) {
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        if !name.starts_with("owner-") || named.iter().any(|n| n == name) {
+        if !name.starts_with("owner-")
+            || !name.ends_with(".json")
+            || named.iter().any(|n| n == name)
+            || owner_alive(&path)
+        {
             continue;
         }
-        let pid = fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .and_then(|value| value["pid"].as_u64());
-        if pid.is_some_and(|pid| !process_alive(pid as u32)) {
-            let _ = fs::remove_file(&path);
-        }
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("alive"));
     }
 }
 
 #[cfg(unix)]
-fn signal_zero(target: i32) -> bool {
-    // EPERM means the target exists but belongs to someone else.
-    let result = unsafe { libc::kill(target, 0) };
+fn group_alive(group: u32) -> bool {
+    // EPERM means the group exists but belongs to someone else.
+    let result = unsafe { libc::kill(-(group as i32), 0) };
     result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-#[cfg(unix)]
-fn process_alive(pid: u32) -> bool {
-    pid == std::process::id() || signal_zero(pid as i32)
-}
-
-#[cfg(unix)]
-fn group_alive(group: u32) -> bool {
-    signal_zero(-(group as i32))
-}
-
-// Liveness is not checked off Unix, so a held lock always counts as running.
-#[cfg(not(unix))]
-fn process_alive(_pid: u32) -> bool {
-    true
-}
-
+// Process groups cannot be checked off Unix, so a recorded one counts as running.
 #[cfg(not(unix))]
 fn group_alive(_group: u32) -> bool {
     true
@@ -299,13 +325,41 @@ mod tests {
     fn lock_for(dir: &Path, pid: u32, owner: &str, record: Value) -> PathBuf {
         fs::write(dir.join(owner), record.to_string()).unwrap();
         let lock = dir.join("resource.lock");
-        fs::write(&lock, json!({"pid": pid, "owner": owner}).to_string()).unwrap();
+        fs::write(
+            &lock,
+            json!({"pid": pid, "owner": owner, "liveness": LIVENESS}).to_string(),
+        )
+        .unwrap();
         lock
     }
 
     #[test]
-    fn a_lock_of_a_running_process_is_held() {
+    fn a_lock_of_a_running_owner_is_held() {
         let dir = dir();
+        let owner = Owner::begin(&dir).unwrap();
+        let lock = dir.join("resource.lock");
+        fs::write(
+            &lock,
+            json!({"pid": 7, "owner": owner.file_name(), "liveness": LIVENESS}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(assess(&lock), Holder::Running { pid: 7 });
+        drop(owner);
+        assert_eq!(
+            assess(&lock),
+            Holder::Unverified {
+                pid: Some(7),
+                reason: "its owner record is missing".into()
+            }
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_reused_pid_does_not_keep_a_dead_owners_lock() {
+        let dir = dir();
+        // The pid now belongs to a live process (this one), but the owner
+        // that took the lock holds nothing any more.
         let lock = lock_for(
             &dir,
             std::process::id(),
@@ -314,7 +368,7 @@ mod tests {
         );
         assert_eq!(
             assess(&lock),
-            Holder::Running {
+            Holder::Exited {
                 pid: std::process::id()
             }
         );

@@ -1051,6 +1051,7 @@ pub(crate) fn claim_for_run(
     root: &Path,
     plan: &Value,
     prior_run: Option<&Value>,
+    run_path: &Path,
     recovering: bool,
 ) -> Result<Option<LandingOwnership>> {
     let _lock = crate::store::acquire_named_lock(root, "landing-sync")?;
@@ -1106,19 +1107,12 @@ pub(crate) fn claim_for_run(
             // The retained token proves continuity of exclusion. First bind
             // this durable journal to that ownership, then request its new
             // intent. Never attest quiescence based merely on a dead parent.
-            let quiescent = run["steps"].as_array().is_some_and(|steps| {
-                steps.iter().all(|step| {
-                    step["status"] != "running"
-                        && (step["attribution"] != "uncertain" || step["quiesced"] == true)
-                        && !step["attempts"].as_array().is_some_and(|attempts| {
-                            attempts
-                                .iter()
-                                .any(|attempt| attempt["status"] == "running")
-                        })
-                })
-            });
-            if !quiescent {
-                bail!("Interrupted landing ownership remains held: reconcile outstanding processes and record quiescence before changing execution intent");
+            if !crate::commands::land::v2::run_is_quiescent(run) {
+                bail!(
+                    "Interrupted landing ownership remains held: a step of run {} may still be running or needs a decision.\n{}",
+                    run["id"],
+                    crate::commands::land::v2::next_line(run, run_path)
+                );
             }
             let _: Value = request_json(
                 &remote,

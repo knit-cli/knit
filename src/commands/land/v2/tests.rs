@@ -1039,6 +1039,10 @@ fn saved_plan_and_run_match_published_json_schemas() {
 fn destination_aliases_share_project_ownership_even_with_distinct_checkouts() {
     let mut first = Fixture::new();
     let mut second = Fixture::new();
+    // Both plans belong to the same workspace, which shares ownership.
+    fs::remove_dir_all(&second.dir).unwrap();
+    second.dir = first.dir.join("second");
+    fs::create_dir_all(&second.dir).unwrap();
     let mut step =
         python("import pathlib,time; pathlib.Path('started').write_text('yes'); time.sleep(1)");
     step["id"] = json!("verify");

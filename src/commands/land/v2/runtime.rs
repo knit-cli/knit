@@ -63,7 +63,7 @@ fn held_error(path: &Path, holder: &Holder) -> String {
             path.display()
         ),
         Holder::Unverified { pid, reason } => format!(
-            "landing resource is owned by {}, which exited, but Knit cannot verify that nothing it started is still running: {reason}. Once you have checked, release its locks with `knit land unlock --confirm-quiescent` ({})",
+            "landing resource is owned by {}, and Knit cannot verify that nothing it started is still running: {reason}. Once you have checked, release its locks with `knit land unlock --confirm-quiescent` ({})",
             pid.map_or_else(|| "a process".to_string(), |pid| format!("process {pid}")),
             path.display()
         ),
@@ -77,7 +77,7 @@ fn held_error(path: &Path, holder: &Holder) -> String {
 struct Lock(PathBuf);
 impl Lock {
     fn acquire(key: &str, owner: &Owner) -> Result<Self> {
-        let name = format!("{}.lock", canonical_hash(&json!(key)));
+        let name = lock_name(key);
         let legacy = legacy_ownership_dir().join(&name);
         if legacy.exists() {
             bail!(owned_error(&legacy));
@@ -85,7 +85,7 @@ impl Lock {
         let dir = ownership_dir()?;
         fs::create_dir_all(&dir)?;
         let path = dir.join(name);
-        let contents = json!({"pid": std::process::id(), "key": key, "owner": owner.file_name()});
+        let contents = json!({"pid": std::process::id(), "key": key, "owner": owner.file_name(), "liveness": super::super::ownership::LIVENESS});
         let mut f = match create_lock(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -134,17 +134,32 @@ struct Ownership {
 /// held by a running process is never touched.
 pub fn unlock(confirm_quiescent: bool) -> Result<()> {
     let dir = ownership_dir()?;
-    let mut locks: Vec<PathBuf> = [dir.clone(), legacy_ownership_dir()]
+    let entries: Vec<PathBuf> = [dir.clone(), legacy_ownership_dir()]
         .iter()
         .filter_map(|dir| fs::read_dir(dir).ok())
         .flatten()
         .flatten()
         .map(|entry| entry.path())
+        .collect();
+    let mut locks: Vec<PathBuf> = entries
+        .iter()
         .filter(|path| path.extension().is_some_and(|ext| ext == "lock"))
+        .cloned()
         .collect();
     locks.sort();
+    let mut generations: Vec<(PathBuf, Value)> = entries
+        .iter()
+        .filter(|path| path.to_string_lossy().ends_with(".generation.json"))
+        .filter_map(|path| Some((path.clone(), read_json::<Value>(path).ok()?)))
+        .filter(|(_, record)| record["quiescent"] == false)
+        .collect();
+    generations.sort_by(|a, b| a.0.cmp(&b.0));
+    if locks.is_empty() && generations.is_empty() {
+        println!("No landing locks are held, and no landing run has unresolved effects.");
+        return Ok(());
+    }
+    release_generations(&generations, confirm_quiescent)?;
     if locks.is_empty() {
-        println!("No landing locks are held.");
         return Ok(());
     }
     println!("Landing locks in {}:", dir.display());
@@ -179,7 +194,7 @@ pub fn unlock(confirm_quiescent: bool) -> Result<()> {
             Holder::Unverified { pid, reason } => {
                 let owner =
                     pid.map_or_else(|| "its owner".to_string(), |pid| format!("process {pid}"));
-                println!("unverified {key}: {owner} exited; {reason}");
+                println!("unverified {key}: {owner}; {reason}");
                 false
             }
         };
@@ -203,6 +218,51 @@ pub fn unlock(confirm_quiescent: bool) -> Result<()> {
         })
     {
         println!("Once you have checked that nothing those processes started is still running, run `knit land unlock --confirm-quiescent`.");
+    }
+    Ok(())
+}
+
+/// Report landing runs whose effects are unresolved. A run file decides its
+/// own state, so only records whose run cannot be found are released, and
+/// only when the operator confirms nothing they started still runs.
+fn release_generations(generations: &[(PathBuf, Value)], confirm_quiescent: bool) -> Result<()> {
+    if generations.is_empty() {
+        return Ok(());
+    }
+    println!("Landing runs with unresolved effects:");
+    let mut waiting = false;
+    for (path, record) in generations {
+        let id = record["runId"].as_str().unwrap_or("an earlier run");
+        let run_path = record["runPath"].as_str().map(PathBuf::from);
+        if let Some(run) = run_path
+            .as_deref()
+            .and_then(|run_path| read_json::<Value>(run_path).ok())
+        {
+            let run_path = run_path.unwrap_or_default();
+            println!(
+                "unresolved run {id} in {}: {}",
+                record["workspace"].as_str().unwrap_or_default(),
+                next_line(&run, &run_path)
+            );
+            continue;
+        }
+        let what = match &run_path {
+            Some(run_path) => format!("its run file {} is gone", run_path.display()),
+            None => {
+                "it was recorded by an earlier Knit release that did not say where it ran".into()
+            }
+        };
+        if confirm_quiescent {
+            fs::remove_file(path)
+                .with_context(|| format!("failed to remove {}", path.display()))?;
+            println!("released  run {id}: {what} (confirmed quiescent)");
+        } else {
+            println!("unresolved run {id}: {what}");
+            waiting = true;
+        }
+    }
+    if waiting {
+        println!("If those runs are finished elsewhere, or nothing they started is still running, release them with `knit land unlock --confirm-quiescent`.");
     }
     Ok(())
 }
@@ -1375,13 +1435,18 @@ fn gate_merge_target(
     bail!("{}: await_update requires atomic head-conditional merge support; supported routes are GitHub and GitLab API merge/squash, not this {} route", repo.id, forge.id())
 }
 
-fn provider_step(
+/// The forge, its target and the bundle a review step of `step`'s repository
+/// is read and merged through.
+fn review_context(
     step: &Value,
     plan: &Value,
-    bundle: &Value,
     roots: &Roots,
     journal: &Journal,
-) -> Result<Value> {
+) -> Result<(
+    crate::model::ChangeGroup,
+    Box<dyn crate::providers::Forge>,
+    crate::providers::PrTarget,
+)> {
     let typed: crate::model::ChangeGroup =
         serde_json::from_value(journal.bundle.lock().unwrap().clone())?;
     let id = step["repoId"].as_str().context("repoId required")?;
@@ -1409,6 +1474,244 @@ fn provider_step(
             identity.sha = pin;
         }
     }
+    Ok((typed, forge, target))
+}
+
+/// Run one merge call. The step is uncertain only while the call is in
+/// flight; once it returns, whatever it returned, nothing of it still runs.
+fn merge_call<T>(journal: &Journal, id: &str, call: impl FnOnce() -> Result<T>) -> Result<T> {
+    journal.edit_step(id, |s| {
+        s["attribution"] = json!("uncertain");
+        s["intentAt"] = json!(now_iso());
+        s["quiesced"] = json!(false);
+    })?;
+    let result = call();
+    journal.edit_step(id, |s| s["quiesced"] = json!(true))?;
+    result
+}
+
+enum Probed {
+    Applied(Value),
+    Absent,
+    Operator(String),
+}
+
+/// Ask where an uncertain step's effect stands. Merges read the review or the
+/// target branch; commands run their declared probe.
+fn probe(
+    step: &Value,
+    plan: &Value,
+    bundle: &Value,
+    roots: &Roots,
+    journal: &Journal,
+    record: &Value,
+) -> Result<Probed> {
+    let id = step["id"].as_str().unwrap();
+    match step["type"].as_str() {
+        Some("merge_pr") => probe_review_merge(step, plan, roots, journal, record),
+        Some("merge_branch") => probe_branch_merge(step, plan, bundle, roots, journal, record),
+        _ => {
+            let probe = recovery(step)
+                .get("probe")
+                .cloned()
+                .context("step declares no probe")?;
+            let receipt =
+                run_command(step, &probe, roots, journal, "probe", record.get("capture"))?;
+            require_success(&receipt)?;
+            let observed: Value = serde_json::from_str(receipt["stdout"].as_str().unwrap_or(""))
+                .with_context(|| format!("{id}: probe output is not JSON"))?;
+            if observed["quiesced"] != true {
+                bail!("{id}: its probe has not confirmed quiescence; resume again once what the step started has finished");
+            }
+            journal.edit_step(id, |s| s["quiesced"] = json!(true))?;
+            Ok(match observed["status"].as_str() {
+                Some("applied") => {
+                    let mut output = observed.clone();
+                    output["attribution"] = json!("performed");
+                    Probed::Applied(output)
+                }
+                Some("absent") => Probed::Absent,
+                other => Probed::Operator(format!(
+                    "its probe reported {}",
+                    other.unwrap_or("no status")
+                )),
+            })
+        }
+    }
+}
+
+fn probe_review_merge(
+    step: &Value,
+    plan: &Value,
+    roots: &Roots,
+    journal: &Journal,
+    record: &Value,
+) -> Result<Probed> {
+    let (typed, forge, mut target) = review_context(step, plan, roots, journal)?;
+    let id = step["repoId"].as_str().context("repoId required")?;
+    let publication =
+        crate::providers::publication_for_repo(&typed, id).context("missing review")?;
+    let before = &record["reviewBefore"];
+    restore_review_receipt_target(&mut target, before)?;
+    let pr = forge.view(&target, &publication.url)?;
+    let desired = before["targetBranch"]
+        .as_str()
+        .unwrap_or(&publication.base_branch);
+    let pin = before["source"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| effective_pin(plan, journal, id));
+    if super::super::state_is_merged(&pr) {
+        let head = pr.head_ref_oid.as_deref();
+        let base = pr
+            .base_ref_name
+            .as_deref()
+            .unwrap_or(&publication.base_branch);
+        if pin.is_some() && head != pin.as_deref() {
+            return Ok(Probed::Operator(format!(
+                "review {} was merged at {}, not at the pinned head {}",
+                publication.url,
+                head.unwrap_or("an unknown head"),
+                pin.as_deref().unwrap_or_default()
+            )));
+        }
+        if base != desired {
+            return Ok(Probed::Operator(format!(
+                "review {} was merged into {base}, not {desired}",
+                publication.url
+            )));
+        }
+        return Ok(Probed::Applied(
+            json!({"attribution":"performed","publicationUrl":publication.url,"source":pin,"targetBranch":desired}),
+        ));
+    }
+    if pr.state.as_deref() == Some("OPEN") {
+        return Ok(Probed::Absent);
+    }
+    Ok(Probed::Operator(format!(
+        "review {} is closed without being merged",
+        publication.url
+    )))
+}
+
+fn probe_branch_merge(
+    step: &Value,
+    plan: &Value,
+    bundle: &Value,
+    roots: &Roots,
+    journal: &Journal,
+    record: &Value,
+) -> Result<Probed> {
+    let id = step["repoId"].as_str().context("repoId required")?;
+    let (Some(root), Some(before), Some(branch)) = (
+        roots.get(id),
+        record["before"]["revision"].as_str(),
+        record["before"]["targetBranch"].as_str(),
+    ) else {
+        return Ok(Probed::Operator(
+            "the target branch it merged into cannot be read from this machine".into(),
+        ));
+    };
+    let Some((source_branch, head)) = super::mergeability::merge_source(plan, bundle, id) else {
+        bail!("{id}: pinned source SHA required");
+    };
+    let typed: crate::model::ChangeGroup =
+        serde_json::from_value(journal.bundle.lock().unwrap().clone())?;
+    let repo = typed
+        .repos
+        .iter()
+        .find(|r| r.id == id)
+        .context("unknown repo")?;
+    let remote = crate::commands::merge::destination_remote(repo);
+    let Some(tip) = crate::git::remote_ref_sha(root, remote, &format!("refs/heads/{branch}"))?
+    else {
+        return Ok(Probed::Operator(format!(
+            "target branch {branch} is missing from {remote}"
+        )));
+    };
+    let output = |attribution: &str, revision: &str| json!({"attribution":attribution,"source":head,"sourceBranch":source_branch,"revision":revision,"targetBranch":branch});
+    if tip == before {
+        if crate::git::is_ancestor(root, &head, before) {
+            return Ok(Probed::Applied(output("already_satisfied", before)));
+        }
+        return Ok(Probed::Absent);
+    }
+    git(root, &["fetch", "--no-tags", remote, &tip])?;
+    if !crate::git::is_ancestor(root, &head, &tip) {
+        return Ok(Probed::Absent);
+    }
+    // The merge result is the first commit on the target's first-parent line
+    // that is the source or has it as a parent.
+    let lines = git(
+        root,
+        &[
+            "rev-list",
+            "--reverse",
+            "--first-parent",
+            "--parents",
+            &format!("{before}..{tip}"),
+        ],
+    )?;
+    let revision = lines
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .find(|ids| ids.iter().any(|id| *id == head))
+        .and_then(|ids| ids.first().map(|id| id.to_string()))
+        .unwrap_or(tip);
+    Ok(Probed::Applied(output("performed", &revision)))
+}
+
+/// Complete the receipt of a step whose effect is known to have happened.
+fn finish_done(
+    step: &Value,
+    plan: &Value,
+    bundle: &Value,
+    roots: &Roots,
+    journal: &Journal,
+    record: &Value,
+) -> Result<()> {
+    if record["status"] == "succeeded" {
+        return Ok(());
+    }
+    let id = step["id"].as_str().unwrap();
+    let mut output = record["output"].clone();
+    if step["type"] == "merge_branch" && !output["revision"].is_string() {
+        // An operator said the merge happened; find the commit it made.
+        match probe_branch_merge(step, plan, bundle, roots, journal, record)? {
+            Probed::Applied(found) => output = found,
+            Probed::Absent => bail!(
+                "{id}: step was marked applied, but {} does not contain its source; resume with `--mark {id}=absent` instead",
+                output["targetBranch"].as_str().unwrap_or("the target branch")
+            ),
+            Probed::Operator(reason) => bail!("{id}: {reason}"),
+        }
+    }
+    pin_merge_result(step, bundle, roots, &mut output)?;
+    journal.edit_step(id, |s| {
+        s["status"] = json!("succeeded");
+        s["output"] = output;
+        s["quiesced"] = json!(true);
+        s["finishedAt"] = json!(now_iso());
+        if let Some(record) = s.as_object_mut() {
+            record.remove("error");
+        }
+    })
+}
+
+fn provider_step(
+    step: &Value,
+    plan: &Value,
+    bundle: &Value,
+    roots: &Roots,
+    journal: &Journal,
+) -> Result<Value> {
+    let (typed, forge, mut target) = review_context(step, plan, roots, journal)?;
+    let id = step["repoId"].as_str().context("repoId required")?;
+    let repo = typed
+        .repos
+        .iter()
+        .find(|r| r.id == id)
+        .context("unknown repo")?;
     let sid = step["id"].as_str().unwrap();
     if matches!(step["type"].as_str(), Some("merge_pr" | "merge_branch")) {
         let branch = step["targetBranch"]
@@ -1493,30 +1796,32 @@ fn provider_step(
             let mut bound = repo.clone();
             bound.path = root.to_string_lossy().into();
             let workspace = journal.path.parent().context("run parent required")?;
-            let outcome = if super::branch_checkout::enabled(step) {
-                super::branch_checkout::merge(
-                    root,
-                    &super::branch_checkout::routed_step(step, plan, bundle),
-                    &head,
-                    source_branch.as_deref(),
-                    expected_sha,
-                )?
-            } else {
-                crate::commands::merge::merge_branch_into_target(
-                    workspace,
-                    &bound,
-                    &head,
-                    source_branch.as_deref(),
-                    branch,
-                    true,
-                    expected_sha,
-                )?
-            };
+            let outcome = merge_call(journal, sid, || {
+                if super::branch_checkout::enabled(step) {
+                    super::branch_checkout::merge(
+                        root,
+                        &super::branch_checkout::routed_step(step, plan, bundle),
+                        &head,
+                        source_branch.as_deref(),
+                        expected_sha,
+                    )
+                } else {
+                    crate::commands::merge::merge_branch_into_target(
+                        workspace,
+                        &bound,
+                        &head,
+                        source_branch.as_deref(),
+                        branch,
+                        true,
+                        expected_sha,
+                    )
+                }
+            })?;
             return Ok(
                 json!({"attribution":if outcome.merged {"performed"}else{"already_satisfied"},"source":head,"sourceBranch":source_branch,"revision":outcome.after_sha,"targetBranch":branch}),
             );
         }
-        let status = forge.merge_branch(&target, branch, &head)?;
+        let status = merge_call(journal, sid, || forge.merge_branch(&target, branch, &head))?;
         return Ok(
             json!({"attribution":if matches!(status,crate::providers::BranchMergeStatus::Merged){"performed"}else{"already_satisfied"},"source":head,"sourceBranch":source_branch,"targetBranch":branch}),
         );
@@ -1574,16 +1879,8 @@ fn provider_step(
         journal.edit_step(sid, |s| s["reviewBefore"] = json!({"publicationUrl":pub_.url,"state":pr.state,"source":pr.head_ref_oid,"targetBranch":desired}))?;
     }
     let gated = super::gates::gated_repos(plan).contains(id);
-    let no_merge_effect = |error: anyhow::Error| -> anyhow::Error {
-        if gated {
-            super::mergeability::KnownNoEffect(format!("{error:#}")).into()
-        } else {
-            error
-        }
-    };
-    let pr = crate::providers::settle_mergeability(forge.as_ref(), &target, &pub_.url, id, pr)
-        .map_err(no_merge_effect)?;
-    super::super::ensure_open_and_ready(id, &pr).map_err(no_merge_effect)?;
+    let pr = crate::providers::settle_mergeability(forge.as_ref(), &target, &pub_.url, id, pr)?;
+    super::super::ensure_open_and_ready(id, &pr)?;
     let effective = effective_pin(plan, journal, id);
     if super::gates::gated_repos(plan).contains(id)
         && effective
@@ -1596,15 +1893,13 @@ fn provider_step(
         .into());
     }
     if step["waitForChecks"].as_bool().unwrap_or(true) {
-        forge
-            .wait_for_checks(
-                &target,
-                &pub_.url,
-                step["requiredChecksOnly"].as_bool().unwrap_or(true),
-                step["timeoutSeconds"].as_u64().unwrap_or(1800),
-                step["intervalSeconds"].as_u64().unwrap_or(10),
-            )
-            .map_err(no_merge_effect)?;
+        forge.wait_for_checks(
+            &target,
+            &pub_.url,
+            step["requiredChecksOnly"].as_bool().unwrap_or(true),
+            step["timeoutSeconds"].as_u64().unwrap_or(1800),
+            step["intervalSeconds"].as_u64().unwrap_or(10),
+        )?;
     }
     if super::gates::gated_repos(plan).contains(id) {
         let mut checked = plan.clone();
@@ -1640,18 +1935,14 @@ fn provider_step(
             &active,
             &strings(&plan["requireChecks"]),
             journal.snapshot()["checksSkipped"] == true,
-        )
-        .map_err(no_merge_effect)?;
+        )?;
     }
     if gated {
-        let refreshed = forge
-            .view(&target, &pub_.url)
-            .and_then(|pr| {
-                crate::providers::settle_mergeability(forge.as_ref(), &target, &pub_.url, id, pr)
-            })
-            .map_err(no_merge_effect)?;
+        let refreshed = forge.view(&target, &pub_.url).and_then(|pr| {
+            crate::providers::settle_mergeability(forge.as_ref(), &target, &pub_.url, id, pr)
+        })?;
         gated_review_identity(plan, repo, pub_, &refreshed, Some(&journal.snapshot()))?;
-        super::super::ensure_open_and_ready(id, &refreshed).map_err(no_merge_effect)?;
+        super::super::ensure_open_and_ready(id, &refreshed)?;
         if refreshed.head_ref_oid.as_deref() != effective.as_deref() {
             return Err(super::mergeability::KnownNoEffect(format!(
                 "{id}: live review head changed after checks"
@@ -1661,13 +1952,15 @@ fn provider_step(
     }
     let pin = effective.as_deref().or(pr.head_ref_oid.as_deref());
     journal.edit_step(sid,|s|s["reviewBefore"]=json!({"publicationUrl":pub_.url,"state":pr.state,"source":pin,"targetBranch":desired}))?;
-    forge.merge(
-        &target,
-        &pub_.url,
-        step["method"].as_str().unwrap_or("merge"),
-        step["deleteBranch"].as_bool().unwrap_or(false),
-        pin,
-    )?;
+    merge_call(journal, sid, || {
+        forge.merge(
+            &target,
+            &pub_.url,
+            step["method"].as_str().unwrap_or("merge"),
+            step["deleteBranch"].as_bool().unwrap_or(false),
+            pin,
+        )
+    })?;
     // Persist accepted effect before making any further provider call.
     let output = json!({"attribution":"performed","publicationUrl":pub_.url,"source":pin,"targetBranch":desired});
     journal.edit_step(sid, |s| {
@@ -2366,6 +2659,169 @@ fn manual_checkpoint(step: &Value) -> Result<Value> {
     )
 }
 
+/// What a later run does with a step an earlier run left unfinished.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Decision {
+    Done,
+    Retry,
+    Probe,
+    NeedsOperator(String),
+}
+
+fn is_merge(step: &Value) -> bool {
+    matches!(step["type"].as_str(), Some("merge_pr" | "merge_branch"))
+}
+
+pub(crate) fn reconcile(step: &Value, record: &Value) -> Decision {
+    if record["status"] == "succeeded" {
+        return Decision::Done;
+    }
+    if let Some(reason) = record["needsDecision"].as_str() {
+        return Decision::NeedsOperator(reason.to_owned());
+    }
+    match record["attribution"].as_str() {
+        None => Decision::Retry,
+        Some("performed" | "already_satisfied") if record["output"].is_object() => Decision::Done,
+        Some("performed" | "already_satisfied") => Decision::Retry,
+        Some(_) if is_merge(step) => {
+            if step["type"] == "merge_branch" && !record["before"]["revision"].is_string() {
+                Decision::NeedsOperator(
+                    "the branch merge was started, but the target tip before it was not recorded, so Knit cannot compare"
+                        .into(),
+                )
+            } else {
+                Decision::Probe
+            }
+        }
+        // The command returned, so it is not running any more: run it again,
+        // as a fresh apply would.
+        Some(_) if record["quiesced"] == true => Decision::Retry,
+        Some(_) if recovery(step).get("probe").is_some() => Decision::Probe,
+        Some(_) => Decision::NeedsOperator(
+            "it was still running when Knit stopped, and the step declares no probe that could tell what it changed"
+                .into(),
+        ),
+    }
+}
+
+/// True when nothing an earlier run started can still be running and every
+/// step can be decided by Knit or has been decided by an operator.
+pub(crate) fn run_is_quiescent(run: &Value) -> bool {
+    let planned = run["plan"]["steps"].as_array().cloned().unwrap_or_default();
+    run["steps"].as_array().into_iter().flatten().all(|record| {
+        let step = planned
+            .iter()
+            .find(|step| step["id"] == record["id"])
+            .unwrap_or(record);
+        !matches!(reconcile(step, record), Decision::NeedsOperator(_))
+            && !matches!(
+                record["recovery"]["status"].as_str(),
+                Some("running" | "uncertain")
+            )
+            && !record["attempts"]
+                .as_array()
+                .is_some_and(|attempts| attempts.iter().any(|a| a["status"] == "running"))
+    })
+}
+
+fn bundle_command(run: &Value) -> String {
+    match run["bundleId"].as_str() {
+        Some(bundle) => format!("knit --bundle {bundle} land"),
+        None => "knit land".into(),
+    }
+}
+
+fn mark_advice(run: &Value, run_path: &Path, id: &str, reason: &str) -> String {
+    let resume = format!(
+        "{} resume --run {} --mark {id}",
+        bundle_command(run),
+        run_path.display()
+    );
+    format!(
+        "Knit cannot tell whether step {id} took effect: {reason}. Check it, then run `{resume}=applied` if it did, or `{resume}=absent` if it did not"
+    )
+}
+
+/// The one command that continues `run`, or why nothing does.
+pub(crate) fn next_line(run: &Value, run_path: &Path) -> String {
+    let land = bundle_command(run);
+    let path = run_path.display();
+    let planned = run["plan"]["steps"].as_array().cloned().unwrap_or_default();
+    for record in run["steps"].as_array().into_iter().flatten() {
+        let step = planned
+            .iter()
+            .find(|step| step["id"] == record["id"])
+            .unwrap_or(record);
+        if let (Decision::NeedsOperator(reason), Some(id)) =
+            (reconcile(step, record), record["id"].as_str())
+        {
+            return format!("Next: {}.", mark_advice(run, run_path, id, &reason));
+        }
+    }
+    if run["recoveryStartedAt"].is_string() {
+        if run["recoveryStatus"] == "restored" {
+            return format!("Next: nothing continues this run: it was recovered. Start a new landing with `{land} apply`.");
+        }
+        return format!("Next: `{land} recover --run {path} --apply` retries the unfinished recovery; forward resume is blocked once recovery has started.");
+    }
+    format!("Next: `{land} resume --run {path}` continues this landing.")
+}
+
+/// Record an operator's answer for steps Knit cannot decide.
+fn apply_marks(run: &mut Value, plan: &Value, marks: &[String]) -> Result<()> {
+    let (steps, _) = compile(plan)?;
+    for mark in marks {
+        let (id, state) = mark
+            .split_once('=')
+            .filter(|(_, state)| matches!(*state, "applied" | "absent"))
+            .with_context(|| format!("--mark {mark}: write it as STEP=applied or STEP=absent"))?;
+        let step = steps
+            .iter()
+            .find(|s| s["id"] == id)
+            .with_context(|| format!("--mark {mark}: this run's plan has no step {id}"))?;
+        let record = run["steps"]
+            .as_array_mut()
+            .and_then(|records| records.iter_mut().find(|s| s["id"] == id))
+            .with_context(|| format!("--mark {mark}: this run has no step {id}"))?;
+        if record["status"] == "succeeded" {
+            bail!("--mark {mark}: step {id} already succeeded, so there is nothing to decide");
+        }
+        let at = now_iso();
+        if state == "applied" {
+            let output = match step["type"].as_str() {
+                Some("merge_pr") if record["reviewBefore"]["targetBranch"].is_string() => {
+                    let before = &record["reviewBefore"];
+                    json!({"attribution":"performed","publicationUrl":before["publicationUrl"],"source":before["source"],"targetBranch":before["targetBranch"]})
+                }
+                Some("merge_branch") if record["before"]["revision"].is_string() => {
+                    json!({"attribution":"performed","targetBranch":record["before"]["targetBranch"]})
+                }
+                Some("merge_pr" | "merge_branch") => bail!(
+                    "--mark {mark}: step {id} never started its merge, so it cannot have merged; resume without --mark"
+                ),
+                _ => json!({"attribution":"performed","operatorMark":true}),
+            };
+            record["attribution"] = json!("performed");
+            record["output"] = output;
+        } else if let Some(fields) = record.as_object_mut() {
+            fields.remove("attribution");
+            fields.remove("output");
+        }
+        if let Some(fields) = record.as_object_mut() {
+            fields.remove("needsDecision");
+        }
+        record["quiesced"] = json!(true);
+        record["operatorMark"] = json!({"state": state, "at": at});
+        for attempt in record["attempts"].as_array_mut().into_iter().flatten() {
+            if attempt["status"] == "running" {
+                attempt["status"] = json!("reconciled");
+                attempt["reconciliation"] = json!({"operatorMark": state, "at": at});
+            }
+        }
+    }
+    Ok(())
+}
+
 fn forward_step(
     step: &Value,
     plan: &Value,
@@ -2393,45 +2849,39 @@ fn forward_step_inner(
     }
     let id = step["id"].as_str().unwrap();
     let r = recovery(step);
-    let old = journal.step(id);
-    if old["status"] == "succeeded" {
-        return Ok(());
-    }
-    if old["attribution"] == "performed"
-        && matches!(step["type"].as_str(), Some("merge_pr" | "merge_branch"))
-    {
-        let mut output = old["output"].clone();
-        pin_merge_result(step, bundle, roots, &mut output)?;
-        journal.edit_step(id, |s| {
-            s["status"] = json!("succeeded");
-            s["output"] = output;
-        })?;
-        return Ok(());
-    }
-    if old["attribution"] == "uncertain" {
-        if let Some(probe) = r.get("probe") {
-            let receipt = run_command(step, probe, roots, journal, "probe", old.get("capture"))?;
-            require_success(&receipt)?;
-            let observed: Value = serde_json::from_str(receipt["stdout"].as_str().unwrap_or(""))?;
-            if observed["quiesced"] != true {
-                bail!("{id}: probe has not confirmed quiescence");
+    let mut old = journal.step(id);
+    match reconcile(step, &old) {
+        Decision::Done => return finish_done(step, plan, bundle, roots, journal, &old),
+        Decision::Retry => {}
+        Decision::Probe => match probe(step, plan, bundle, roots, journal, &old)? {
+            Probed::Applied(output) => {
+                journal.edit_step(id, |s| {
+                    s["attribution"] = output["attribution"].clone();
+                    s["output"] = output;
+                    s["quiesced"] = json!(true);
+                })?;
+                return finish_done(step, plan, bundle, roots, journal, &journal.step(id));
             }
-            journal.edit_step(id, |s| s["quiesced"] = json!(true))?;
-            match observed["status"].as_str() {
-                Some("applied") => {
-                    journal.edit_step(id, |s| {
-                        s["status"] = json!("succeeded");
-                        s["attribution"] = json!("performed");
-                        s["output"] = observed.clone();
-                    })?;
-                    return Ok(());
-                }
-                Some("absent") => (),
-                _ => bail!("{id}: uncertain effect requires recovery or manual reconciliation"),
+            Probed::Absent => {}
+            Probed::Operator(reason) => {
+                journal.edit_step(id, |s| s["needsDecision"] = json!(reason))?;
+                bail!("{id}: Knit cannot tell whether it took effect: {reason}")
             }
-        } else {
-            bail!("{id}: uncertain effect cannot be retried without an authoritative probe");
+        },
+        Decision::NeedsOperator(reason) => {
+            bail!("{id}: Knit cannot tell whether it took effect: {reason}")
         }
+    }
+    if old["attribution"].is_string() {
+        // The earlier attempt stays in `attempts`; this one starts clean.
+        journal.edit_step(id, |s| {
+            if let Some(record) = s.as_object_mut() {
+                record.remove("attribution");
+                record.remove("output");
+            }
+            s["quiesced"] = json!(true);
+        })?;
+        old = journal.step(id);
     }
     if super::gates::is_gate(step) {
         return gate(step, plan, bundle, roots, journal);
@@ -2536,15 +2986,19 @@ fn forward_step_inner(
     if super::super::process::cancellation_requested() {
         bail!("landing cancelled before forward effect");
     }
-    journal.edit_step(id, |s| {
-        s["attribution"] = json!(if effect(step) == "read_only" {
-            "already_satisfied"
-        } else {
-            "uncertain"
-        });
-        s["intentAt"] = json!(now_iso());
-        s["quiesced"] = json!(false);
-    })?;
+    // Merge steps record their intent immediately before the merge call: all
+    // they do before it only reads.
+    if !is_merge(step) {
+        journal.edit_step(id, |s| {
+            s["attribution"] = json!(if effect(step) == "read_only" {
+                "already_satisfied"
+            } else {
+                "uncertain"
+            });
+            s["intentAt"] = json!(now_iso());
+            s["quiesced"] = json!(false);
+        })?;
+    }
     let result = if step["type"] == "manual" {
         manual_checkpoint(step)
     } else if matches!(step["type"].as_str(), Some("run" | "deploy"))
@@ -2559,13 +3013,16 @@ fn forward_step_inner(
             "forward",
             capture.as_ref(),
             command_roots.as_ref(),
-        )?;
+        );
         journal.edit_step(id, |s| {
-            s["stdout"] = receipt["stdout"].clone();
-            s["stderr"] = receipt["stderr"].clone();
-            s["exitCode"] = receipt["exitCode"].clone();
+            if let Ok(receipt) = &receipt {
+                s["stdout"] = receipt["stdout"].clone();
+                s["stderr"] = receipt["stderr"].clone();
+                s["exitCode"] = receipt["exitCode"].clone();
+            }
             s["quiesced"] = json!(true);
         })?;
+        let receipt = receipt?;
         require_success(&receipt).map(|()|json!({"attribution":if effect(step)=="read_only" || receipt["output"]["attribution"]=="already_satisfied" {"already_satisfied"}else{"performed"},"receipt":receipt["output"]}))
     } else {
         provider_step(step, plan, bundle, roots, journal)
@@ -2592,6 +3049,7 @@ fn forward_step_inner(
             let known_no_effect = e
                 .downcast_ref::<super::mergeability::KnownNoEffect>()
                 .is_some();
+            // Every call this step made has returned, so nothing of it runs.
             journal.edit_step(id, |s| {
                 s["status"] = json!("failed");
                 s["error"] = json!(format!("{e:#}"));
@@ -2600,8 +3058,8 @@ fn forward_step_inner(
                     if let Some(record) = s.as_object_mut() {
                         record.remove("attribution");
                     }
-                    s["quiesced"] = json!(true);
                 }
+                s["quiesced"] = json!(true);
             })?;
             Err(e)
         }
@@ -2738,7 +3196,70 @@ fn forward(plan: &Value, bundle: &Value, roots: &Roots, journal: &Journal) -> Re
     Ok(())
 }
 
+/// Steps recovery would have to undo whose effect nobody can decide yet.
+fn undecidable_for_recovery(plan: &Value, run: &Value) -> Result<Vec<(String, String)>> {
+    let (steps, _) = compile(plan)?;
+    let mut found = Vec::new();
+    for step in &steps {
+        let Some(record) = run["steps"]
+            .as_array()
+            .and_then(|a| a.iter().find(|s| s["id"] == step["id"]))
+        else {
+            continue;
+        };
+        if record["attribution"] != "uncertain"
+            || effect(step) == "read_only"
+            || record["recovery"]["status"] == "succeeded"
+        {
+            continue;
+        }
+        if let Decision::NeedsOperator(reason) = reconcile(step, record) {
+            found.push((step["id"].as_str().unwrap_or_default().to_owned(), reason));
+        }
+    }
+    Ok(found)
+}
+
 fn compensation(plan: &Value, bundle: &Value, roots: &Roots, journal: &Journal) -> Result<()> {
+    if journal.snapshot()["recoveryStartedAt"].is_null() {
+        // Settle uncertain merges first: reading a review or a branch changes
+        // nothing, and recovery must not start on an effect it cannot decide.
+        let (steps, _) = compile(plan)?;
+        for step in steps.iter().filter(|step| is_merge(step)) {
+            let id = step["id"].as_str().unwrap();
+            let record = journal.step(id);
+            if record["attribution"] != "uncertain" || reconcile(step, &record) != Decision::Probe {
+                continue;
+            }
+            match probe(step, plan, bundle, roots, journal, &record)? {
+                Probed::Applied(output) => journal.edit_step(id, |s| {
+                    s["attribution"] = output["attribution"].clone();
+                    s["output"] = output;
+                    s["quiesced"] = json!(true);
+                })?,
+                Probed::Absent => journal.edit_step(id, |s| {
+                    if let Some(record) = s.as_object_mut() {
+                        record.remove("attribution");
+                    }
+                    s["quiesced"] = json!(true);
+                })?,
+                Probed::Operator(reason) => {
+                    journal.edit_step(id, |s| s["needsDecision"] = json!(reason))?
+                }
+            }
+        }
+        let undecided = undecidable_for_recovery(plan, &journal.snapshot())?;
+        if !undecided.is_empty() {
+            bail!(
+                "Recovery did not start, and nothing was changed: Knit cannot decide what {}",
+                undecided
+                    .iter()
+                    .map(|(id, reason)| format!("{id} did: {reason}"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+        }
+    }
     journal.edit(|r| {
         if r.get("recoveryStartedAt").is_none() {
             r["recoveryStartedAt"] = json!(now_iso());
@@ -2802,26 +3323,60 @@ fn compensation(plan: &Value, bundle: &Value, roots: &Roots, journal: &Journal) 
             continue;
         }
         let attempt = (|| -> Result<()> {
-            if record["attribution"] == "uncertain" && record["quiesced"] != true {
-                let probe = r.get("probe").context(
-                    "crash effect requires an authoritative probe and verified quiescence",
-                )?;
-                let receipt =
-                    run_command(step, probe, roots, journal, "probe", record.get("capture"))?;
-                require_success(&receipt)?;
-                let observed: Value =
-                    serde_json::from_str(receipt["stdout"].as_str().unwrap_or(""))?;
-                if observed["quiesced"] != true {
-                    bail!("probe has not confirmed quiescence");
-                }
-                journal.edit_step(id, |s| s["quiesced"] = json!(true))?;
-                match observed["status"].as_str() {
-                    Some("absent") => {
-                        journal.edit_step(id, |s| s["attribution"] = json!("already_satisfied"))?;
-                        return Ok(());
+            let mut record = record.clone();
+            if record["attribution"] == "uncertain" {
+                match reconcile(step, &record) {
+                    Decision::Probe if !is_merge(step) => {
+                        let probe = r.get("probe").context("step declares no probe")?;
+                        let receipt = run_command(
+                            step,
+                            probe,
+                            roots,
+                            journal,
+                            "probe",
+                            record.get("capture"),
+                        )?;
+                        require_success(&receipt)?;
+                        let observed: Value =
+                            serde_json::from_str(receipt["stdout"].as_str().unwrap_or(""))?;
+                        if observed["quiesced"] != true {
+                            bail!("probe has not confirmed quiescence");
+                        }
+                        journal.edit_step(id, |s| s["quiesced"] = json!(true))?;
+                        match observed["status"].as_str() {
+                            Some("absent") => {
+                                journal.edit_step(id, |s| {
+                                    s["attribution"] = json!("already_satisfied")
+                                })?;
+                                return Ok(());
+                            }
+                            Some("applied" | "partial") => (),
+                            _ => bail!("probe cannot attribute effect"),
+                        }
                     }
-                    Some("applied" | "partial") => (),
-                    _ => bail!("probe cannot attribute effect"),
+                    Decision::Probe => match probe(step, plan, bundle, roots, journal, &record)? {
+                        Probed::Applied(output) => {
+                            journal.edit_step(id, |s| {
+                                s["attribution"] = output["attribution"].clone();
+                                s["output"] = output;
+                                s["quiesced"] = json!(true);
+                            })?;
+                            record = journal.step(id);
+                        }
+                        Probed::Absent => {
+                            journal.edit_step(id, |s| {
+                                s["attribution"] = json!("already_satisfied");
+                                s["quiesced"] = json!(true);
+                            })?;
+                            return Ok(());
+                        }
+                        Probed::Operator(reason) => {
+                            journal.edit_step(id, |s| s["needsDecision"] = json!(reason))?;
+                            bail!("{reason}")
+                        }
+                    },
+                    Decision::NeedsOperator(reason) => bail!("{reason}"),
+                    Decision::Done | Decision::Retry => {}
                 }
             }
             match r["mode"].as_str() {
@@ -2986,13 +3541,96 @@ fn compensation(plan: &Value, bundle: &Value, roots: &Roots, journal: &Journal) 
     Ok(())
 }
 
-fn lock_resources(plan: &Value, roots: &Roots) -> Result<Ownership> {
+/// The exclusion domain of a landing: its project in this workspace, or its
+/// bundle when the plan has no project.
+fn landing_scope(plan: &Value, workspace: &Path) -> String {
+    let workspace = dunce::canonicalize(workspace).unwrap_or_else(|_| workspace.into());
+    match plan["sourceProjectId"].as_str() {
+        Some(project) => format!("{}#project:{project}", workspace.display()),
+        None => format!(
+            "{}#bundle:{}",
+            workspace.display(),
+            plan["bundleId"].as_str().unwrap_or_default()
+        ),
+    }
+}
+
+/// The domain earlier releases used, shared by every workspace on the machine.
+fn legacy_scope(plan: &Value) -> &str {
+    plan["sourceProjectId"].as_str().unwrap_or("local")
+}
+
+fn lock_name(key: &str) -> String {
+    format!("{}.lock", canonical_hash(&json!(key)))
+}
+
+fn generation_name(scope: &str) -> String {
+    format!("{}.generation.json", canonical_hash(&json!(scope)))
+}
+
+/// Generation records earlier releases wrote for this plan's domain.
+fn legacy_generations(plan: &Value) -> Result<Vec<PathBuf>> {
+    let name = generation_name(legacy_scope(plan));
+    Ok(vec![
+        ownership_dir()?.join(&name),
+        legacy_ownership_dir().join(name),
+    ])
+}
+
+/// Why a new landing cannot start while `record` is unresolved, ending with
+/// the command that resolves it.
+fn unresolved_generation(file: &Path, record: &Value, workspace: &Path) -> String {
+    let id = record["runId"].as_str().unwrap_or("an earlier run");
+    if let Some(run_path) = record["runPath"].as_str().map(PathBuf::from) {
+        let place = record["workspace"].as_str().unwrap_or_default();
+        return match read_json::<Value>(&run_path) {
+            Ok(run) => format!(
+                "Landing run {id} in {place} has unresolved effects ({}); finish it before another landing of the same scope starts. Run this in {place}:\n{}",
+                run_path.display(),
+                next_line(&run, &run_path)
+            ),
+            Err(_) => format!(
+                "Landing run {id} has unresolved effects, but its run file {} cannot be read.\nNext: once you have checked that nothing it started is still running, release it with `knit land unlock --confirm-quiescent`.",
+                run_path.display()
+            ),
+        };
+    }
+    let found = fs::read_dir(workspace.join(".knit/land-runs"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| read_json::<Value>(path).is_ok_and(|run| run["id"] == id));
+    match found.and_then(|path| read_json::<Value>(&path).ok().map(|run| (path, run))) {
+        Some((path, run)) => format!(
+            "Landing run {id}, started by an earlier Knit release, has unresolved effects ({}).\n{}",
+            file.display(),
+            next_line(&run, &path)
+        ),
+        None => format!(
+            "Landing run {id}, started by an earlier Knit release in a workspace it did not record, has unresolved effects ({}), and its run file is not in this workspace.\nNext: resume it with `knit land resume` in the workspace where it ran; if that is gone, check that nothing it started is still running and release it with `knit land unlock --confirm-quiescent`.",
+            file.display()
+        ),
+    }
+}
+
+fn lock_resources(plan: &Value, roots: &Roots, scope: &str) -> Result<Ownership> {
     // Aliased lanes and target branches can deploy the same service. Until a
     // recipe proves disjoint resources, ownership is conservatively project-wide.
-    let mut keys = BTreeSet::from([format!(
-        "project:{}",
-        plan["sourceProjectId"].as_str().unwrap_or("local")
-    )]);
+    let mut keys = BTreeSet::from([format!("project:{scope}")]);
+    // A landing an earlier release still runs, or left behind, holds the
+    // domain under its old name.
+    let legacy = lock_name(&format!("project:{}", legacy_scope(plan)));
+    if legacy_ownership_dir().join(&legacy).exists() {
+        bail!(owned_error(&legacy_ownership_dir().join(&legacy)));
+    }
+    let earlier = ownership_dir()?.join(&legacy);
+    if earlier.exists() {
+        let holder = super::super::ownership::assess(&earlier);
+        if !matches!(holder, Holder::Exited { .. }) {
+            bail!(held_error(&earlier, &holder));
+        }
+    }
     for root in roots.values() {
         keys.insert(format!("checkout:{}", root.canonicalize()?.display()));
     }
@@ -3277,6 +3915,59 @@ pub fn apply_with_checks(
 fn execute(
     plan_path: &Path,
     plan: &Value,
+    bundle: Value,
+    project: Option<&Value>,
+    roots: Roots,
+    run_out: &Path,
+    out: &Path,
+    resume: bool,
+    recovering: bool,
+    json_output: bool,
+    local: Option<(
+        &mut crate::store::ActiveBundle,
+        Option<&super::super::FinishLandOptions<'_>>,
+    )>,
+    skip_checks: bool,
+    no_cache: bool,
+) -> Result<()> {
+    let artifact = local.is_none();
+    execute_run(
+        plan_path,
+        plan,
+        bundle,
+        project,
+        roots,
+        run_out,
+        out,
+        resume,
+        recovering,
+        json_output,
+        local,
+        skip_checks,
+        no_cache,
+    )
+    .map_err(|error| {
+        let message = format!("{error:#}");
+        if message.contains("\nNext: ") {
+            return error;
+        }
+        let next = match read_json::<Value>(run_out) {
+            Ok(run) if artifact => format!(
+                "Next: run the same `knit land apply` again with --resume and --run-out {} to continue run {}.",
+                run_out.display(),
+                run["id"]
+            ),
+            Ok(run) => next_line(&run, run_out),
+            Err(_) => "Next: no landing run was started, so nothing needs continuing; fix the problem above and run the same command again.".into(),
+        };
+        anyhow::anyhow!("{message}\n{next}")
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_run(
+    plan_path: &Path,
+    plan: &Value,
     mut bundle: Value,
     project: Option<&Value>,
     roots: Roots,
@@ -3293,11 +3984,11 @@ fn execute(
     no_cache: bool,
 ) -> Result<()> {
     terminal_preflight(plan, local.is_some())?;
-    let (acknowledge, note) = local
+    let (acknowledge, note, marks) = local
         .as_ref()
         .and_then(|(_, options)| *options)
-        .map(|options| (options.acknowledge, options.note))
-        .unwrap_or((&[], None));
+        .map(|options| (options.acknowledge, options.note, options.mark))
+        .unwrap_or((&[], None, &[]));
     if note.is_some_and(|note| note.len() > 4096) {
         bail!("acknowledgement note exceeds 4096 bytes");
     }
@@ -3319,11 +4010,14 @@ fn execute(
     if !resume && run_out.exists() {
         bail!("run output already exists; use --resume or a new path");
     }
-    let existing = if resume {
+    let mut existing = if resume {
         Some(read_json::<Value>(run_out)?)
     } else {
         None
     };
+    if !marks.is_empty() && existing.is_none() {
+        bail!("--mark answers for a step of an existing run; name it with --run");
+    }
     if let Some(run) = &existing {
         verify_run(run, plan)?;
         if !recovering && run["recoveryStartedAt"].is_string() {
@@ -3483,16 +4177,13 @@ fn execute(
         // succeeded) is reconciled by the executor from its recorded revision
         // rather than replayed against the tip its own merge moved.
         let done = |id: &str| {
+            let step = steps.iter().find(|s| s["id"] == id);
             existing
                 .as_ref()
                 .and_then(|r| r["steps"].as_array())
                 .and_then(|a| a.iter().find(|s| s["id"] == id))
-                .is_some_and(|s| {
-                    s["status"] == "succeeded"
-                        || (matches!(s["type"].as_str(), Some("merge_pr" | "merge_branch"))
-                            && s["attribution"] == "performed"
-                            && s["output"]["revision"].is_string())
-                })
+                .zip(step)
+                .is_some_and(|(record, step)| reconcile(step, record) == Decision::Done)
         };
         let (checks, errors) = super::mergeability::mergeability_checks(
             &execution_plan,
@@ -3543,7 +4234,6 @@ fn execute(
             existing.as_ref(),
         )?;
     }
-    let _locks = lock_resources(plan, &roots)?;
     let current = std::env::current_dir()?;
     let plan_directory = absolute(plan_path)?
         .parent()
@@ -3552,17 +4242,18 @@ fn execute(
     let workspace = crate::store::find_knit_root(&plan_directory)
         .or_else(|| crate::store::find_knit_root(&current))
         .unwrap_or(current);
-    let generation_name = format!(
-        "{}.generation.json",
-        canonical_hash(&json!(plan["sourceProjectId"].as_str().unwrap_or("local")))
-    );
-    let generation = ownership_dir()?.join(&generation_name);
-    let recorded_generation = [
-        generation.clone(),
-        legacy_ownership_dir().join(&generation_name),
-    ]
-    .into_iter()
-    .find(|path| path.exists());
+    let scope = landing_scope(plan, &workspace);
+    let _locks = lock_resources(plan, &roots, &scope)?;
+    if let Some(run) = existing.as_mut().filter(|_| !marks.is_empty()) {
+        apply_marks(run, plan, marks)?;
+        durable(run_out, run)?;
+    }
+    let generation = ownership_dir()?.join(generation_name(&scope));
+    let legacy_generations = legacy_generations(plan)?;
+    let recorded_generation = std::iter::once(&generation)
+        .chain(&legacy_generations)
+        .find(|path| path.exists())
+        .cloned();
     let local_sync = local.as_ref().and_then(|(active, options)| {
         options.map(|options| {
             (
@@ -3582,12 +4273,18 @@ fn execute(
         &workspace,
         plan,
         existing.as_ref(),
+        run_out,
         recovering,
     )?;
-    if let (None, None, Some(recorded)) = (&claim, &existing, &recorded_generation) {
-        let latest: Value = read_json(recorded)?;
-        if latest["quiescent"] == false {
-            bail!("previous landing generation has unresolved effects; resume or recover it before starting another run");
+    if claim.is_none() && existing.is_none() {
+        for recorded in std::iter::once(&generation)
+            .chain(&legacy_generations)
+            .filter(|path| path.exists())
+        {
+            let latest: Value = read_json(recorded)?;
+            if latest["quiescent"] == false {
+                bail!(unresolved_generation(recorded, &latest, &workspace));
+            }
         }
     }
     if claim.is_none() {
@@ -3639,10 +4336,11 @@ fn execute(
             })?;
         }
     }
-    durable(
-        &generation,
-        &json!({"runId":journal.snapshot()["id"],"planHash":canonical_hash(plan),"quiescent":false}),
-    )?;
+    let generation_record = |run: &Value, quiescent: bool| {
+        json!({"runId":run["id"],"planHash":canonical_hash(plan),"quiescent":quiescent,
+            "runPath":journal.path,"workspace":workspace,"bundleId":plan["bundleId"],"scope":scope})
+    };
+    durable(&generation, &generation_record(&journal.snapshot(), false))?;
     super::super::process::begin_execution()?;
     let result = if recovering {
         compensation(&execution_plan, &bundle, &roots, &journal)
@@ -3700,24 +4398,17 @@ fn execute(
     })?;
     durable(out, &journal.bundle.lock().unwrap().clone())?;
     let snapshot = journal.snapshot();
-    let quiescent = snapshot["steps"].as_array().unwrap().iter().all(|s| {
-        s["status"] != "running"
-            && (s["attribution"] != "uncertain" || s["quiesced"] == true)
-            && !matches!(
-                s["recovery"]["status"].as_str(),
-                Some("running" | "uncertain")
-            )
-            && !s["attempts"].as_array().is_some_and(|a| {
-                a.iter().any(|a| {
-                    matches!(a["phase"].as_str(), Some("restore" | "verify-restored"))
-                        && a["status"] == "running"
-                })
-            })
-    });
-    durable(
-        &generation,
-        &json!({"runId":snapshot["id"],"planHash":canonical_hash(plan),"quiescent":quiescent}),
-    )?;
+    let quiescent = run_is_quiescent(&snapshot);
+    durable(&generation, &generation_record(&snapshot, quiescent))?;
+    if quiescent {
+        // This run, started by an earlier release, is resolved now.
+        for legacy in &legacy_generations {
+            if read_json::<Value>(legacy).is_ok_and(|latest| latest["runId"] == snapshot["id"]) {
+                fs::remove_file(legacy)
+                    .with_context(|| format!("failed to remove {}", legacy.display()))?;
+            }
+        }
+    }
     if quiescent {
         // Still inside this project's landing ownership, so no other run of
         // the project is executing in the checkouts being removed.
@@ -3818,9 +4509,26 @@ pub fn recover(
         .unwrap_or_else(|| run["plan"].clone());
     verify_run(&run, &plan)?;
     if !apply {
+        let mut coverage = validation(&plan, None, None)["recovery"].clone();
+        let undecided = undecidable_for_recovery(&plan, &run)?;
+        if !undecided.is_empty() {
+            coverage["automatic"] = json!(false);
+            let listed = coverage["manualSteps"]
+                .as_array_mut()
+                .context("recovery coverage lists no manual steps")?;
+            for (id, _) in &undecided {
+                if !listed.iter().any(|step| step == id) {
+                    listed.push(json!(id));
+                }
+            }
+            coverage["needsDecision"] = json!(undecided
+                .iter()
+                .map(|(id, reason)| json!({"step": id, "reason": mark_advice(&run, run_path, id, reason)}))
+                .collect::<Vec<_>>());
+        }
         println!(
             "{}",
-            json!({"planHash":run["planHash"],"recovery":validation(&plan,None,None)["recovery"],"steps":run["steps"]})
+            json!({"planHash":run["planHash"],"recovery":coverage,"steps":run["steps"]})
         );
         return Ok(());
     }

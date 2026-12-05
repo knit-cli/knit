@@ -957,6 +957,7 @@ pub fn run(cli: Cli) -> Result<()> {
                 Some(LandCommand::Resume {
                     acknowledge,
                     note,
+                    mark,
                     json,
                     run,
                     remote,
@@ -983,6 +984,7 @@ pub fn run(cli: Cli) -> Result<()> {
                         no_tag,
                         &acknowledge,
                         note.as_deref(),
+                        &mark,
                         json,
                     )
                 }
