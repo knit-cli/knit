@@ -681,89 +681,108 @@ fn preflight(
                     executable(step, probe, &cwd(step, probe, roots)?)?;
                 }
             }
-        } else if matches!(step["type"].as_str(), Some("merge_pr" | "wait_checks")) {
-            let typed: crate::model::ChangeGroup = serde_json::from_value(bundle.clone())?;
-            let id = step["repoId"].as_str().context("repoId required")?;
-            let repo = typed
-                .repos
-                .iter()
-                .find(|r| r.id == id)
-                .context("unknown repo")?;
-            let forge = crate::providers::for_repo(repo)?;
-            let mut target = provider_target(
-                roots,
-                forge.as_ref(),
-                repo,
-                crate::providers::publication_for_repo(&typed, &repo.id)
-                    .map(|p| p.base_branch.as_str())
-                    .unwrap_or(&repo.base_branch),
-            )?;
-            gate_merge_target(plan, step, repo, forge.as_ref(), &mut target)?;
-            restore_gated_target_base(plan, existing, id, &mut target);
-            if super::gates::gated_repos(plan).contains(id) {
-                // Before acceptance the gate owns SHA validation. Contribution
-                // adapters still validate repository, branch and base identity.
-                let accepted = existing.and_then(|run| accepted_gate_pin(run, id));
-                target.verify_head = accepted.is_some();
-                if let (Some(identity), Some(pin)) = (target.contribution.as_mut(), accepted) {
-                    identity.sha = pin;
-                }
-            }
-            // Maintainers may rebase or squash the branch before they merge it.
-            // Knit merges nothing here, so only the review's identity must match.
-            if super::gates::upstream_merge(step) {
-                target.verify_head = false;
-            }
-            if existing.is_some_and(|run| {
-                run["steps"].as_array().into_iter().flatten().any(|s| {
-                    s["type"] == "await_update" && s["repoId"] == id && s["status"] == "succeeded"
-                })
-            }) {
-                let root = roots.get(id).context("update gate needs a checkout")?;
-                let local = update_git(root, &["rev-parse", "HEAD"])?;
-                let pin = plan["bundleHeads"][id]
-                    .as_str()
-                    .context("accepted update pin required")?;
-                update_changes(root, local.trim(), pin)
-                    .context("local checkout changed after the update gate accepted its head")?;
-            }
-            let pub_ = crate::providers::publication_for_repo(&typed, id)
-                .context("missing publication")?;
-            let pr = forge.view(&target, &pub_.url)?;
-            gated_review_identity(plan, repo, pub_, &pr, existing)?;
-            if super::gates::upstream_merge(step) {
-                if !super::super::state_is_merged(&pr) && pr.state.as_deref() != Some("OPEN") {
-                    bail!("{id}: PR #{} was closed without being merged", pr.number);
-                }
-            } else if !super::super::state_is_merged(&pr) {
-                let pr = crate::providers::settle_mergeability(
-                    forge.as_ref(),
-                    &target,
-                    &pub_.url,
-                    id,
-                    pr.clone(),
-                )?;
-                super::super::ensure_open_and_ready(id, &pr)?;
-            }
-            // A gated repository's head legitimately moves when its update
-            // lands; the gate verifies it and the merge is pinned to it.
-            if let Some(pin) = plan["bundleHeads"][id].as_str().filter(|_| {
-                !super::gates::upstream_merge(step)
-                    && (!super::gates::gated_repos(plan).contains(id)
-                        || existing.is_some_and(|run| {
-                            run["steps"].as_array().is_some_and(|steps| {
-                                steps.iter().any(|s| {
-                                    s["type"] == "await_update"
-                                        && s["repoId"] == id
-                                        && s["status"] == "succeeded"
-                                })
-                            })
-                        }))
-            }) {
-                if pr.head_ref_oid.as_deref().is_some_and(|head| head != pin) {
-                    bail!("{id}: live review head differs from reviewed plan");
-                }
-            }
+        }
+    }
+    let reviews: Vec<&Value> = steps
+        .iter()
+        .filter(|step| matches!(step["type"].as_str(), Some("merge_pr" | "wait_checks")))
+        .collect();
+    super::super::in_order(&reviews, crate::parallel::forge_jobs()?, |step| {
+        preflight_review(step, plan, bundle, roots, existing)
+    })
+    .into_iter()
+    .collect()
+}
+
+/// The live review reads of one merge or check-wait step's preflight.
+fn preflight_review(
+    step: &Value,
+    plan: &Value,
+    bundle: &Value,
+    roots: &Roots,
+    existing: Option<&Value>,
+) -> Result<()> {
+    let typed: crate::model::ChangeGroup = serde_json::from_value(bundle.clone())?;
+    let id = step["repoId"].as_str().context("repoId required")?;
+    let repo = typed
+        .repos
+        .iter()
+        .find(|r| r.id == id)
+        .context("unknown repo")?;
+    let forge = crate::providers::for_repo(repo)?;
+    let mut target = provider_target(
+        roots,
+        forge.as_ref(),
+        repo,
+        crate::providers::publication_for_repo(&typed, &repo.id)
+            .map(|p| p.base_branch.as_str())
+            .unwrap_or(&repo.base_branch),
+    )?;
+    gate_merge_target(plan, step, repo, forge.as_ref(), &mut target)?;
+    restore_gated_target_base(plan, existing, id, &mut target);
+    if super::gates::gated_repos(plan).contains(id) {
+        // Before acceptance the gate owns SHA validation. Contribution
+        // adapters still validate repository, branch and base identity.
+        let accepted = existing.and_then(|run| accepted_gate_pin(run, id));
+        target.verify_head = accepted.is_some();
+        if let (Some(identity), Some(pin)) = (target.contribution.as_mut(), accepted) {
+            identity.sha = pin;
+        }
+    }
+    // Maintainers may rebase or squash the branch before they merge it.
+    // Knit merges nothing here, so only the review's identity must match.
+    if super::gates::upstream_merge(step) {
+        target.verify_head = false;
+    }
+    if existing.is_some_and(|run| {
+        run["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|s| s["type"] == "await_update" && s["repoId"] == id && s["status"] == "succeeded")
+    }) {
+        let root = roots.get(id).context("update gate needs a checkout")?;
+        let local = update_git(root, &["rev-parse", "HEAD"])?;
+        let pin = plan["bundleHeads"][id]
+            .as_str()
+            .context("accepted update pin required")?;
+        update_changes(root, local.trim(), pin)
+            .context("local checkout changed after the update gate accepted its head")?;
+    }
+    let pub_ = crate::providers::publication_for_repo(&typed, id).context("missing publication")?;
+    let pr = forge.view(&target, &pub_.url)?;
+    gated_review_identity(plan, repo, pub_, &pr, existing)?;
+    if super::gates::upstream_merge(step) {
+        if !super::super::state_is_merged(&pr) && pr.state.as_deref() != Some("OPEN") {
+            bail!("{id}: PR #{} was closed without being merged", pr.number);
+        }
+    } else if !super::super::state_is_merged(&pr) {
+        let pr = crate::providers::settle_mergeability(
+            forge.as_ref(),
+            &target,
+            &pub_.url,
+            id,
+            pr.clone(),
+        )?;
+        super::super::ensure_open_and_ready(id, &pr)?;
+    }
+    // A gated repository's head legitimately moves when its update
+    // lands; the gate verifies it and the merge is pinned to it.
+    if let Some(pin) = plan["bundleHeads"][id].as_str().filter(|_| {
+        !super::gates::upstream_merge(step)
+            && (!super::gates::gated_repos(plan).contains(id)
+                || existing.is_some_and(|run| {
+                    run["steps"].as_array().is_some_and(|steps| {
+                        steps.iter().any(|s| {
+                            s["type"] == "await_update"
+                                && s["repoId"] == id
+                                && s["status"] == "succeeded"
+                        })
+                    })
+                }))
+    }) {
+        if pr.head_ref_oid.as_deref().is_some_and(|head| head != pin) {
+            bail!("{id}: live review head differs from reviewed plan");
         }
     }
     Ok(())

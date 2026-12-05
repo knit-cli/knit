@@ -1318,6 +1318,26 @@ fn safe_timestamp() -> String {
         .replace([':', '.'], "")
 }
 
+/// Run `work` over `jobs`, at most `limit` at a time, and return the results
+/// in job order.
+pub(crate) fn in_order<T: Sync, R: Send>(
+    jobs: &[T],
+    limit: usize,
+    work: impl Fn(&T) -> R + Send + Sync,
+) -> Vec<R> {
+    let indexed: Vec<(usize, &T)> = jobs.iter().enumerate().collect();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut results: Vec<(usize, R)> = std::thread::scope(|scope| {
+        crate::parallel::spawn_bounded(scope, &indexed, limit, move |&(index, job)| {
+            // The receiver outlives every worker; a send cannot fail.
+            let _ = sender.send((index, work(job)));
+        });
+        receiver.iter().collect()
+    });
+    results.sort_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::execute::{ensure_needs_succeeded, step_waves};

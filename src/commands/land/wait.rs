@@ -311,16 +311,19 @@ pub(super) fn wait_until_ready(
         gates::plural(reviews.len(), "review", "reviews"),
         format_interval(interval)
     );
+    let limit = crate::parallel::forge_jobs()?;
     let started = Instant::now();
     let mut shown: BTreeMap<String, String> = BTreeMap::new();
     let mut failed: BTreeMap<String, u32> = BTreeMap::new();
     loop {
         let mut waiting: Vec<String> = Vec::new();
         let mut blocked: Vec<String> = Vec::new();
-        for (repo, url) in &reviews {
-            let reading = assess_landing_readiness(active, repo, url);
-            // A read cut short by the interrupt is not a finding.
-            interrupted()?;
+        let readings = super::in_order(&reviews, limit, |(repo, url)| {
+            assess_landing_readiness(active, repo, url)
+        });
+        // A read cut short by the interrupt is not a finding.
+        interrupted()?;
+        for ((repo, _), reading) in reviews.iter().zip(readings) {
             let failed_in_a_row = failed.entry(repo.id.clone()).or_insert(0);
             if reading.state == "?" {
                 *failed_in_a_row += 1;

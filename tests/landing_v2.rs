@@ -2115,7 +2115,24 @@ fail_counted() {
 }
 if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
   repo="${3#https://github.com/acme/}"
-  fail_counted "view-fails-${repo%%/*}"
+  repo="${repo%%/*}"
+  # With `view-barrier`, a repo's first view waits up to 10 s for another
+  # repo's view to be reading too, and records in `first-views.txt` whether
+  # one was.
+  if [ -f "$GH_FAKE_DIR/view-barrier" ] && [ ! -f "$GH_FAKE_DIR/viewing-$repo" ]; then
+    : > "$GH_FAKE_DIR/viewing-$repo"
+    waited=0
+    while [ "$(ls "$GH_FAKE_DIR" | grep -c '^viewing-')" -lt 2 ] && [ "$waited" -lt 200 ]; do
+      sleep 0.05
+      waited=$((waited + 1))
+    done
+    if [ "$waited" -lt 200 ]; then
+      printf '%s overlapped\n' "$repo" >> "$GH_FAKE_DIR/first-views.txt"
+    else
+      printf '%s alone\n' "$repo" >> "$GH_FAKE_DIR/first-views.txt"
+    fi
+  fi
+  fail_counted "view-fails-$repo"
 fi
 if [ "$1" = "pr" ] && [ "$2" = "checks" ]; then
   repo="${3#https://github.com/acme/}"
@@ -2411,6 +2428,30 @@ fn a_verbose_step_keeps_the_run_file_small_and_logs_all_its_output() {
         .unwrap()
         .join(attempt["logs"]["stdout"].as_str().unwrap());
     assert_eq!(fs::metadata(&log).unwrap().len(), 2_000_003);
+}
+
+#[test]
+#[cfg(unix)]
+fn the_preflight_reads_reviews_in_parallel() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) = ready_two_repo_bundle(&root);
+    fs::write(fake_gh_dir.join("view-barrier"), "").unwrap();
+    let landed = knit_with_fake_gh(
+        &workspace,
+        ["land", "apply", "--no-remote"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    assert!(landed.contains("removed"), "{landed}");
+    let first_views = fs::read_to_string(fake_gh_dir.join("first-views.txt")).unwrap();
+    let mut first_views: Vec<&str> = first_views.lines().collect();
+    first_views.sort();
+    assert_eq!(
+        first_views,
+        ["backend overlapped", "frontend overlapped"],
+        "{landed}"
+    );
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// A deployment that kills Knit while it runs: the run is left exactly as
