@@ -851,8 +851,9 @@ fn push_active_bundle_to_remote_impl(
 /// `syncRemotes`, then legacy `sync_remote`, then the sole configured remote.
 /// With no remote configured this is a silent no-op. The `push_sync` config
 /// disables implicit sync, but explicit `--remote` still forces it. `--no-remote`
-/// always skips. Sync failures are reported as warnings and never fail the git
-/// push that already succeeded. A forced git push (`knit push --force*`)
+/// always skips. A failed sync to a configured remote is a warning: the git
+/// work that already succeeded stands. A remote named with `--remote` was asked
+/// for, so its failure is returned. A forced git push (`knit push --force*`)
 /// carries the same force mode into this artifact sync so branches and ledger
 /// move together.
 pub fn maybe_sync_bundle_to_remote(
@@ -861,7 +862,26 @@ pub fn maybe_sync_bundle_to_remote(
     no_remote: bool,
     force: PushForce,
 ) -> Result<()> {
-    maybe_sync_bundle_to_remote_with_history(active, remote_overrides, no_remote, force, true)
+    let failures =
+        sync_bundle_to_remote_inner(active, remote_overrides, no_remote, force, true, true)?
+            .failures;
+    for (remote_name, error) in &failures {
+        println!(
+            "{} {error}",
+            out::warn(format!("remote sync skipped ({remote_name}):"))
+        );
+    }
+    if !remote_overrides.is_empty() && !failures.is_empty() {
+        bail!(
+            "bundle not synced to {}",
+            failures
+                .iter()
+                .map(|(remote_name, _)| remote_name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    Ok(())
 }
 
 /// The sync remotes `maybe_sync_bundle_to_remote` pushes to; empty when it would skip.
@@ -878,24 +898,13 @@ pub fn planned_sync_remote_names(remote_overrides: &[String], no_remote: bool) -
     resolve_sync_remote_names(&config, remote_overrides)
 }
 
-pub fn maybe_sync_bundle_to_remote_with_history(
-    active: &mut ActiveBundle,
-    remote_overrides: &[String],
-    no_remote: bool,
-    force: PushForce,
-    history: bool,
-) -> Result<()> {
-    sync_bundle_to_remote_inner(active, remote_overrides, no_remote, force, history, true)?;
-    Ok(())
-}
-
 /// The artifact half of `knit push`: the same sync as
-/// [`maybe_sync_bundle_to_remote_with_history`], but the `push_sync` config
-/// never turns it off. `knit push` moves the branches *and* the hosted copy
-/// every time — a workspace that opted out of sync-on-push would otherwise
-/// leave the bundle page every review links to silently stale. `--no-remote`
-/// stays the explicit opt-out for one invocation, and the note about
-/// `push_sync` only appears when a sync actually ran.
+/// [`maybe_sync_bundle_to_remote`], but the `push_sync` config never turns it
+/// off and a failure fails the command. `knit push` moves the branches *and*
+/// the hosted copy every time — a workspace that opted out of sync-on-push
+/// would otherwise leave the bundle page every review links to silently
+/// stale. `--no-remote` stays the explicit opt-out for one invocation, and the
+/// note about `push_sync` only appears when a sync actually ran.
 pub fn sync_bundle_to_remote_after_push(
     active: &mut ActiveBundle,
     remote_overrides: &[String],
@@ -908,9 +917,9 @@ pub fn sync_bundle_to_remote_after_push(
             .map(|(_, config)| !config.push_sync)
             .unwrap_or(false)
     };
-    let synced =
+    let report =
         sync_bundle_to_remote_inner(active, remote_overrides, no_remote, force, history, false)?;
-    if push_sync_off && synced > 0 {
+    if push_sync_off && report.synced > 0 {
         crate::human!(
             "{}",
             out::muted(
@@ -918,11 +927,27 @@ pub fn sync_bundle_to_remote_after_push(
             )
         );
     }
+    if !report.failures.is_empty() {
+        let lines = report
+            .failures
+            .iter()
+            .map(|(remote_name, error)| {
+                format!("branches pushed; bundle not synced to {remote_name}: {error}.")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        bail!("{lines}\nRun `knit push` again, or `knit sync push --bundles`.");
+    }
     Ok(())
 }
 
-/// Sync the resolved bundle to its sync remotes; returns how many remotes
-/// actually received the artifact.
+struct SyncReport {
+    synced: usize,
+    /// `(remote, reason)` for every remote that did not receive the artifact.
+    failures: Vec<(String, String)>,
+}
+
+/// Sync the resolved bundle to its sync remotes and report which received it.
 fn sync_bundle_to_remote_inner(
     active: &mut ActiveBundle,
     remote_overrides: &[String],
@@ -930,52 +955,43 @@ fn sync_bundle_to_remote_inner(
     force: PushForce,
     history: bool,
     respect_push_sync: bool,
-) -> Result<usize> {
+) -> Result<SyncReport> {
+    let mut report = SyncReport {
+        synced: 0,
+        failures: Vec::new(),
+    };
     if no_remote {
-        return Ok(0);
+        return Ok(report);
     }
     let Ok((_, config)) = effective_workspace_config() else {
-        return Ok(0);
+        return Ok(report);
     };
     if respect_push_sync && !config.push_sync && remote_overrides.is_empty() {
-        return Ok(0);
+        return Ok(report);
     }
     let remote_names = resolve_sync_remote_names(&config, remote_overrides);
-    if remote_names.is_empty() {
-        return Ok(0);
-    }
     let explicit = !remote_overrides.is_empty();
     let multiple = remote_names.len() > 1;
-    let mut synced = 0usize;
 
     for remote_name in remote_names {
         if let Err(error) = resolve_remote(&config, &remote_name) {
-            // An explicitly requested remote that does not exist is an error; an
-            // implicit configured remote is skipped as best-effort sync.
+            // An explicitly requested remote that does not exist is an error
+            // before anything is pushed.
             if explicit {
                 return Err(error);
             }
-            println!(
-                "{} {error:#}",
-                out::warn(format!("remote sync skipped ({remote_name}):"))
-            );
+            report.failures.push((remote_name, format!("{error:#}")));
             continue;
         }
         if multiple {
             println!("{} {}", out::heading("Remote:"), out::repo(&remote_name));
         }
-        if let Err(error) =
-            push_active_bundle_to_remote_impl(&remote_name, None, active, force, true, history)
-        {
-            println!(
-                "{} {error:#}",
-                out::warn(format!("remote sync skipped ({remote_name}):"))
-            );
-        } else {
-            synced += 1;
+        match push_active_bundle_to_remote_impl(&remote_name, None, active, force, true, history) {
+            Ok(()) => report.synced += 1,
+            Err(error) => report.failures.push((remote_name, format!("{error:#}"))),
         }
     }
-    Ok(synced)
+    Ok(report)
 }
 
 /// Push the resolved bundle artifact to the sync remotes when push-sync is enabled.

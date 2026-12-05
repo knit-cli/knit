@@ -576,7 +576,7 @@ fn push_force_with_lease_checks_push_url_without_a_receipt() {
 }
 
 #[test]
-fn push_skips_missing_implicit_sync_remote_after_git_branch_push() {
+fn push_fails_when_the_configured_sync_remote_is_missing_after_the_branch_push() {
     let root = unique_temp_dir();
     let (remote, backend, _collaborator) = init_remote_repo(&root, "backend");
     let workspace = root.join("workspace");
@@ -604,9 +604,13 @@ fn push_skips_missing_implicit_sync_remote_after_git_branch_push() {
     )
     .unwrap();
 
-    let push = knit(&workspace, ["push", "backend"]);
+    let push = knit_fails(&workspace, ["push", "backend"]);
     assert!(push.contains("backend"), "{push}");
-    assert!(push.contains("remote sync skipped (remote):"), "{push}");
+    assert!(
+        push.contains("branches pushed; bundle not synced to remote:"),
+        "{push}"
+    );
+    assert!(push.contains("knit sync push --bundles"), "{push}");
     assert_eq!(
         git(&remote, ["rev-parse", "refs/heads/knit/stale-remote"]),
         sha
@@ -5416,6 +5420,50 @@ fn sync_pull_sweep_goes_on_past_a_bundle_it_cannot_fetch() {
         output.contains("bundle-2: failed to fetch bundle"),
         "{output}"
     );
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn push_exits_non_zero_when_the_artifact_is_refused_after_the_branches_moved() {
+    let root = unique_temp_dir();
+    let (remote, backend, _collaborator) = init_remote_repo(&root, "backend");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["init", "demo"]);
+    knit(
+        &workspace,
+        ["project", "add", "backend", backend.to_str().unwrap()],
+    );
+    let fake_dir = root.join("fake-remote");
+    let base_url = spawn_fake_remote_push_api(&fake_dir);
+    knit(&workspace, ["remote", "add", "stub", &base_url]);
+    let env = [("KNIT_REMOTE_TOKEN", "test-token")];
+    knit(&workspace, ["bundle", "refused copy", "--repo", "backend"]);
+    let feature = workspace.join(".knit/worktrees/refused-copy/backend");
+    append_line(&feature.join("app.txt"), "pushed work");
+    knit(&workspace, ["commit", "--all", "-m", "Pushed work"]);
+    fs::write(fake_dir.join("fail-artifact-refused-copy"), "422").unwrap();
+
+    let push = expect_failure(knit_command(&workspace, ["push"], &env));
+    assert!(
+        push.contains("branches pushed; bundle not synced to stub: Sync remote returned HTTP 422"),
+        "{push}"
+    );
+    assert!(
+        push.contains("Run `knit push` again, or `knit sync push --bundles`."),
+        "{push}"
+    );
+    assert_eq!(
+        git(&remote, ["rev-parse", "refs/heads/knit/refused-copy"]),
+        git(&feature, ["rev-parse", "HEAD"])
+    );
+
+    let skipped = knit_with_env(&workspace, ["push", "--no-remote"], &env);
+    assert!(!skipped.contains("not synced"), "{skipped}");
+
+    fs::remove_file(fake_dir.join("fail-artifact-refused-copy")).unwrap();
+    knit_with_env(&workspace, ["push"], &env);
 
     fs::remove_dir_all(root).unwrap();
 }
