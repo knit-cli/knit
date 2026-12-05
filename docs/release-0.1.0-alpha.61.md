@@ -128,6 +128,30 @@ repository rejected every plan as "stale project fingerprint".
 keeps the revert reviews that exist, adopts one the host opened before the
 reply was lost, and opens only the missing ones.
 
+## Syncing with a remote
+
+**Changed:** `knit push` exits non-zero when the branches were pushed but the
+bundle did not reach the sync remote, and says so; `--no-remote` is still the
+way to push branches only. Before, it printed "remote sync skipped" and
+exited 0.
+
+A sweep (`knit sync push`, `knit sync pull --bundles`) no longer writes back a
+copy of a bundle it read before its network work, which erased commits made
+in that bundle meanwhile. It skips a bundle another command is working on,
+goes on past a bundle that fails, lists the failures and exits non-zero.
+
+A push that changes nothing sends nothing: bundles whose content was already
+pushed are skipped, pushed artifacts no longer carry the previous push's
+receipt, and each repository's origin is asked once for all bundle branches.
+On a workspace with 3 repositories and 20 open bundles, a no-op `knit sync
+push --bundles` went from 44 requests and 60 `ls-remote` calls to 2 and 3, and
+a no-op `knit pull --bundles` from 21 requests and 60 fetches to 2 and 3.
+
+Each sync remote keeps one connection pool, and reads and artifact uploads
+are retried when the remote is busy or restarting. `knit clone` clones
+repositories in parallel, and a bundle whose artifact cannot be fetched is
+reported with `knit bundle pull <slug>` instead of ending the clone.
+
 ## Doctor
 
 `knit doctor` now reports a worktree that lost its git directory, worktree

@@ -199,10 +199,15 @@ fn preflight(
             exclusions.push(tip);
         }
     }
-    let mut args = vec!["rev-list".to_owned(), head, "--not".to_owned()];
+    let mut args = vec![
+        "rev-list".to_owned(),
+        AUTHOR_FORMAT.to_owned(),
+        head,
+        "--not".to_owned(),
+    ];
     args.extend(exclusions);
     args.push("--".into());
-    let commits = git_output(cwd, args)?;
+    let commits = commit_authors(&git_output(cwd, args)?);
     if commits.is_empty() {
         return Ok(());
     }
@@ -215,16 +220,14 @@ fn preflight(
         .as_deref()
         == Some("true");
     let mut failures = Vec::new();
-    for sha in commits.lines() {
-        let author = crate::git::commit_author(cwd, sha)?;
+    for (sha, author_name, author_email) in &commits {
         let mut reasons = Vec::new();
         if configured
             .as_ref()
-            .is_some_and(|(name, email)| author.name != *name || author.email != *email)
+            .is_some_and(|(name, email)| author_name != name || author_email != email)
         {
             reasons.push(format!(
-                "author {} <{}> differs from git-config identity",
-                author.name, author.email
+                "author {author_name} <{author_email}> differs from git-config identity"
             ));
         }
         if signed {
@@ -251,11 +254,27 @@ fn preflight(
 /// Only inspect the commits selected by the rewrite range.
 pub(crate) fn needs_reauthor(cwd: &Path, base: &str, head: &str) -> Result<bool> {
     let (name, email) = identity(cwd)?;
-    for sha in git_output(cwd, ["rev-list", &format!("{base}..{head}")])?.lines() {
-        let author = crate::git::commit_author(cwd, sha)?;
-        if author.name != name || author.email != email {
-            return Ok(true);
-        }
+    let listing = git_output(cwd, ["rev-list", AUTHOR_FORMAT, &format!("{base}..{head}")])?;
+    Ok(commit_authors(&listing)
+        .iter()
+        .any(|(_, author_name, author_email)| *author_name != name || *author_email != email))
+}
+
+const AUTHOR_FORMAT: &str = "--format=%an%x1f%ae";
+
+/// `(sha, author name, author email)` for each commit of a `rev-list` run with [`AUTHOR_FORMAT`].
+fn commit_authors(listing: &str) -> Vec<(String, String, String)> {
+    let mut commits = Vec::new();
+    let mut lines = listing.lines();
+    while let Some(line) = lines.next() {
+        let Some(sha) = line.strip_prefix("commit ") else {
+            continue;
+        };
+        let (name, email) = lines
+            .next()
+            .and_then(|author| author.split_once('\x1f'))
+            .unwrap_or_default();
+        commits.push((sha.to_string(), name.to_string(), email.to_string()));
     }
-    Ok(false)
+    commits
 }
