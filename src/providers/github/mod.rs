@@ -342,6 +342,7 @@ impl Forge for GitHub {
         &self,
         target: &PrTarget,
         selector: &str,
+        _branch: &str,
         title: &str,
         body: &str,
     ) -> Result<String> {

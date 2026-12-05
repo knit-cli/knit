@@ -1247,7 +1247,7 @@ fn resolve_land_run_path(active: &ActiveBundle, path: Option<&Path>) -> Result<O
     latest_run_path(active)
 }
 
-fn latest_run_path(active: &ActiveBundle) -> Result<Option<PathBuf>> {
+pub(crate) fn latest_run_path(active: &ActiveBundle) -> Result<Option<PathBuf>> {
     let dir = active.root.join(".knit/land-runs");
     if !dir.exists() {
         return Ok(None);
