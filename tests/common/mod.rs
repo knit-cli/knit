@@ -250,8 +250,9 @@ fn copy_tree(from: &Path, to: &Path) {
         let target = to.join(entry.file_name());
         if entry.file_type().unwrap().is_dir() {
             copy_tree(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), &target).unwrap();
+        } else if let Err(error) = fs::copy(entry.path(), &target) {
+            // A lock file git removed between the listing and the copy.
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
         }
     }
 }
@@ -594,7 +595,13 @@ pub fn hermetic(program: impl AsRef<std::ffi::OsStr>) -> Command {
         .env("KNIT_HOME", isolated_knit_home())
         .env("GIT_CONFIG_GLOBAL", isolated_git_config_global())
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_COUNT", "0")
+        // Replaces any injected config. Background maintenance would create
+        // and remove files in a fixture while a test copies or inspects it.
+        .env("GIT_CONFIG_COUNT", "2")
+        .env("GIT_CONFIG_KEY_0", "maintenance.auto")
+        .env("GIT_CONFIG_VALUE_0", "false")
+        .env("GIT_CONFIG_KEY_1", "gc.auto")
+        .env("GIT_CONFIG_VALUE_1", "0")
         .env("KNIT_RETRY_BASE_MS", "0")
         .env_remove("GIT_CONFIG_PARAMETERS")
         .env_remove("GIT_EDITOR")
@@ -1529,6 +1536,10 @@ set -eu
 repo="$(basename "$PWD")"
 if [ "$1" = "api" ]; then
   endpoint="$4"
+  # Git for Windows' sh expands the braces of an argument a native program passes it.
+  case "$endpoint" in
+    repos/owner/repo/*) endpoint="repos/{owner}/{repo}/${endpoint#repos/owner/repo/}" ;;
+  esac
   case "$endpoint" in
     version) printf '{"version":"1.21.0"}\n' ;;
     "repos/{owner}/{repo}/pulls/main/"*)

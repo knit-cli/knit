@@ -1323,7 +1323,12 @@ fn clean_archived_prunes_stale_registrations_and_sweeps_container_leftovers() {
     let cleaned = knit(&workspace, ["clean", "--archived", "--worktrees"]);
     assert!(cleaned.contains("worktree already missing"));
     assert!(cleaned.contains("leftover directory kept"), "{cleaned}");
-    assert!(cleaned.contains(&notes.display().to_string()), "{cleaned}");
+    // Windows mixes both separators in a joined path.
+    let slashes = |text: &str| text.replace('\\', "/");
+    assert!(
+        slashes(&cleaned).contains(&slashes(&notes.display().to_string())),
+        "{cleaned}"
+    );
     assert!(cleaned.contains("(1 file, 9 B)"), "{cleaned}");
     assert!(
         cleaned.contains("knit clean --archived --worktrees --leftovers"),
@@ -1391,7 +1396,12 @@ fn clean_archived_leftovers_never_touch_real_checkouts() {
 
     let cleaned = knit_fails(&workspace, ["clean", "--archived", "--worktrees"]);
     assert!(lost.join("build.log").exists(), "{cleaned}");
-    assert!(cleaned.contains(&lost.display().to_string()), "{cleaned}");
+    // Windows mixes both separators in a joined path.
+    let slashes = |text: &str| text.replace('\\', "/");
+    assert!(
+        slashes(&cleaned).contains(&slashes(&lost.display().to_string())),
+        "{cleaned}"
+    );
     assert!(cleaned.contains("(2 files, 15 B)"), "{cleaned}");
     assert!(
         cleaned.contains("knit clean --archived --worktrees --leftovers"),

@@ -444,9 +444,24 @@ fn describe_lock_holder(path: &Path) -> String {
 }
 
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    let text =
-        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let text = through_a_replace(|| fs::read_to_string(path))
+        .with_context(|| format!("failed to read {}", path.display()))?;
     serde_json::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))
+}
+
+/// Windows denies access to a file for a moment while another process renames
+/// a new version over it; try again instead of failing the command.
+fn through_a_replace<T>(mut action: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut attempts = if cfg!(windows) { 50 } else { 1 };
+    loop {
+        match action() {
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied && attempts > 1 => {
+                attempts -= 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Write JSON atomically, so a reader never sees a torn artifact.
@@ -496,7 +511,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8], mode: WriteMode) -> Result
         let _ = fs::remove_file(&temp_path);
         return Err(error).with_context(|| format!("failed to write {}", temp_path.display()));
     }
-    match fs::rename(&temp_path, path) {
+    match through_a_replace(|| fs::rename(&temp_path, path)) {
         Ok(()) => {}
         // Windows refuses to rename over an existing file; fall back to
         // replace-then-rename, accepting the tiny non-atomic window there.

@@ -1086,7 +1086,10 @@ mod tests {
             .err()
             .unwrap()
             .to_string();
-        assert!(error.contains(&format!("(pid {})", std::process::id())));
+        // Windows cannot read a locked file, so the holder is not named there.
+        if cfg!(unix) {
+            assert!(error.contains(&format!("(pid {})", std::process::id())));
+        }
         assert!(!error.contains("Remove"));
         drop(lock);
         assert_eq!(count(&f), 1);
