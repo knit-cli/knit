@@ -1428,6 +1428,29 @@ fn status_names_a_leftover_directory_and_still_exits_zero() {
 }
 
 #[test]
+fn status_names_the_command_that_removes_a_finished_bundles_leftover() {
+    let harness = plain_git_harness();
+    add_project_checkout(&harness, "app", "https://github.com/org/app.git");
+    harness.knit(&harness.workspace, &["bundle", "leftover", "--offline"]);
+    harness.knit(
+        &harness.workspace,
+        &["bundle", "archive", "leftover", "--keep-worktrees"],
+    );
+    let worktree = harness.workspace.join(".knit/worktrees/leftover/app");
+    fs::remove_file(worktree.join(".git")).unwrap();
+
+    let output = harness.knit_status(&["auth", "status"], None);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(".knit/worktrees/leftover/app")
+            && stderr.contains("`knit clean --archived --worktrees --leftovers` removes it"),
+        "{stderr}"
+    );
+    fs::remove_dir_all(harness.root).unwrap();
+}
+
+#[test]
 fn status_with_an_empty_registry_spawns_no_git_process() {
     let harness = plain_git_harness();
     add_project_checkout(&harness, "app", "https://github.com/org/app.git");

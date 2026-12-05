@@ -487,11 +487,11 @@ pub struct Checkout {
 }
 
 /// The project's live checkouts, plus bundle worktree directories that are no
-/// longer Git checkouts (name, path).
+/// longer Git checkouts (name, path, whether their bundle is still open).
 #[derive(Debug, Default)]
 pub struct CheckoutInventory {
     pub checkouts: Vec<Checkout>,
-    pub leftovers: Vec<(String, PathBuf)>,
+    pub leftovers: Vec<(String, PathBuf, bool)>,
 }
 
 /// The project's source checkouts plus the worktrees of its open bundles.
@@ -555,7 +555,7 @@ pub fn live_checkouts(root: &Path, project: &KnitProject) -> CheckoutInventory {
                     kind: CheckoutKind::Worktree,
                 }),
                 Some(_) => {}
-                None => inventory.leftovers.push((name, path)),
+                None => inventory.leftovers.push((name, path, open)),
             }
         }
     }

@@ -534,7 +534,7 @@ pub fn run(command: AuthCommand) -> Result<()> {
 pub(crate) struct RefreshReport {
     pub(crate) active: usize,
     pub(crate) cleared: usize,
-    pub(crate) leftovers: Vec<(String, std::path::PathBuf)>,
+    pub(crate) leftovers: Vec<(String, std::path::PathBuf, bool)>,
     pub(crate) failed: Vec<(String, String)>,
 }
 
@@ -572,9 +572,14 @@ pub(crate) fn refresh_plain_git_helper(root: &Path, project: &KnitProject) -> Re
             .failed
             .push(("saved credentials".into(), format!("{error:#}"))),
     }
-    for (name, path) in &report.leftovers {
+    for (name, path, open) in &report.leftovers {
+        let advice = if *open {
+            "Delete it once nothing in it is needed."
+        } else {
+            "Once nothing in it is needed, `knit clean --archived --worktrees --leftovers` removes it."
+        };
         eprintln!(
-            "{} {} ({name}) is a leftover directory, not a Git checkout; Knit skipped it. Delete it once nothing in it is needed.",
+            "{} {} ({name}) is a leftover directory, not a Git checkout; Knit skipped it. {advice}",
             crate::output::warn("Warning:"),
             path.strip_prefix(root).unwrap_or(path).display()
         );
