@@ -17,14 +17,17 @@
 //! Removal uses `git worktree remove` without `--force` unless the caller asks
 //! for it, so a checkout holding untracked files is kept and reported.
 
+use super::graph::{canonical_hash, compile, strings};
+use super::{gates::*, journal::*, merge::*, runtime::*};
 use crate::commands::bundle::BundleStatus;
 use crate::model::ChangeGroup;
 use crate::output as out;
 use crate::store::read_json;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -386,6 +389,231 @@ pub(crate) fn clean(root: &Path, force: bool) -> Result<()> {
         anyhow::bail!("{refused} landing checkout(s) could not be removed");
     }
     Ok(())
+}
+
+/// Isolated commands use immutable revisions. Explicit branch commands use
+/// the registered checkout and record its observed HEAD without pinning it.
+pub(super) fn pinned_roots(
+    step: &Value,
+    roots: &Roots,
+    journal: &Journal,
+    phase: &str,
+) -> Result<Roots> {
+    let id = step["id"].as_str().unwrap();
+    let _pin_guard = journal.pins.lock().unwrap();
+    let record = journal.step(id);
+    let snapshot = journal.snapshot();
+    let (steps, _) = compile(&snapshot["plan"])?;
+    fn visit(id: &str, steps: &[Value], all: &mut BTreeSet<String>) {
+        if !all.insert(id.into()) {
+            return;
+        }
+        if let Some(s) = steps.iter().find(|s| s["id"] == id) {
+            for n in strings(&s["needs"]) {
+                visit(&n, steps, all);
+            }
+        }
+    }
+    let mut ancestors = BTreeSet::new();
+    for n in strings(&step["needs"]) {
+        visit(&n, &steps, &mut ancestors);
+    }
+    let mut revisions = record["sourceRevisions"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    if revisions.is_empty() {
+        for ancestor in ancestors {
+            let producer = steps.iter().find(|s| s["id"] == ancestor).unwrap();
+            if matches!(producer["type"].as_str(), Some("merge_pr" | "merge_branch")) {
+                // Sequence ordering alone does not make another repository
+                // an input to a command running in its own branch checkout.
+                if super::branch_checkout::enabled(step)
+                    && producer["repoId"] != step["repoId"]
+                    && !strings(&step["sourceRepos"])
+                        .iter()
+                        .any(|r| producer["repoId"] == *r)
+                {
+                    continue;
+                }
+                let prior = journal.step(&ancestor);
+                let revision = prior["output"]["revision"].as_str().context(
+                    "required merge did not produce a pinned revision; supply repo roots",
+                )?;
+                revisions.insert(producer["repoId"].as_str().unwrap().into(), json!(revision));
+            }
+        }
+        if let Some(branch) = step["checkout"]["branch"].as_str() {
+            let repo = step["repoId"]
+                .as_str()
+                .context("checkout repoId required")?;
+            if !revisions.contains_key(repo) {
+                let root = roots.get(repo).context("checkout binding missing")?;
+                let routed = super::branch_checkout::routed_step(
+                    step,
+                    &snapshot["plan"],
+                    &snapshot["sourceBundle"],
+                );
+                let remote = routed["checkout"]["remote"].as_str().unwrap_or("origin");
+                git(root, &["fetch", "--no-tags", remote, branch])?;
+                revisions.insert(repo.into(), json!(git(root, &["rev-parse", "FETCH_HEAD"])?));
+            }
+        }
+        if let Some(repo) = step["repoId"].as_str() {
+            if !revisions.contains_key(repo) {
+                // A new command follows an accepted gate rather than another
+                // step's older pin. Its own receipt and authored/merge sources
+                // have already taken precedence above.
+                let accepted = accepted_gate_pin(&snapshot, repo);
+                let previous = snapshot["steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find_map(|s| s["sourceRevisions"][repo].as_str());
+                let fallback = effective_pin(&snapshot["plan"], journal, repo);
+                if let Some(rev) = accepted.as_deref().or(previous).or(fallback.as_deref()) {
+                    revisions.insert(repo.into(), json!(rev));
+                }
+            }
+        }
+        if let Some(repo) = step["repoId"].as_str() {
+            if !revisions.contains_key(repo) {
+                if let Some(branch) = snapshot["plan"]["recipeBases"][repo].as_str() {
+                    let root = roots.get(repo).context("consumer binding required")?;
+                    git(
+                        root,
+                        &[
+                            "fetch",
+                            "--no-tags",
+                            super::mergeability::recorded_remote(
+                                &snapshot["plan"]["repositoryIdentities"][&repo],
+                                Some(branch),
+                                false,
+                            ),
+                            branch,
+                        ],
+                    )?;
+                    revisions.insert(repo.into(), json!(git(root, &["rev-parse", "FETCH_HEAD"])?));
+                }
+            }
+        }
+        for repo in strings(&step["sourceRepos"]) {
+            if revisions.contains_key(&repo) {
+                continue;
+            }
+            let root = roots.get(&repo).context("sourceRepos binding missing")?;
+            let previous = snapshot["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|s| s["sourceRevisions"][&repo].as_str());
+            let accepted = effective_pin(&snapshot["plan"], journal, &repo);
+            let gated = accepted_gate_pin(&snapshot, &repo);
+            let revision = if let Some(rev) = gated.as_deref().or(previous).or(accepted.as_deref())
+            {
+                rev.to_owned()
+            } else {
+                let branch = snapshot["plan"]["recipeBases"][&repo]
+                    .as_str()
+                    .context("sourceRepos requires an immutable source or project base")?;
+                git(
+                    root,
+                    &[
+                        "fetch",
+                        "--no-tags",
+                        super::mergeability::recorded_remote(
+                            &snapshot["plan"]["repositoryIdentities"][&repo],
+                            Some(branch),
+                            false,
+                        ),
+                        branch,
+                    ],
+                )?;
+                git(root, &["rev-parse", "FETCH_HEAD"])?
+            };
+            revisions.insert(repo, json!(revision));
+        }
+        journal.edit_step(id, |s| s["sourceRevisions"] = json!(revisions))?;
+    }
+    let branch_repo = if super::branch_checkout::enabled(step) {
+        let repo = step["repoId"]
+            .as_str()
+            .context("branch checkout repo required")?;
+        let root = roots.get(repo).context("branch checkout binding missing")?;
+        // Forks and portable plans fetch the checkout branch from the remote
+        // recorded for the repository, so the reuse probe and the command
+        // checkout must read the same routed remote.
+        let routed =
+            super::branch_checkout::routed_step(step, &snapshot["plan"], &snapshot["sourceBundle"]);
+        let cache_probe = phase == "forward"
+            && record["status"] == "pending"
+            && step["cache"] == "unchanged"
+            && !journal.no_cache;
+        let revision = if cache_probe {
+            super::branch_checkout::inspect(root, &routed["checkout"])?
+        } else {
+            super::branch_checkout::command_revision(
+                root,
+                &routed,
+                phase,
+                record["sourceRevisions"][repo].as_str(),
+            )?
+        };
+        revisions.insert(repo.into(), json!(revision));
+        journal.edit_step(id, |s| s["sourceRevisions"] = json!(revisions))?;
+        Some(repo)
+    } else {
+        None
+    };
+    let mut bound = roots.clone();
+    for (repo, rev) in revisions {
+        if branch_repo == Some(repo.as_str()) {
+            continue;
+        }
+        let root = roots
+            .get(&repo)
+            .context("pinned checkout binding missing")?;
+        let rev = rev.as_str().context("revision must be string")?;
+        // Keep the checkout directory short: this path sits deep under the
+        // workspace, and a full 64-character hash pushes it past Windows'
+        // 260-character limit (`fatal: '$GIT_DIR' too big`). Twelve hex
+        // characters still separate every repo and revision in one run.
+        let checkout = super::checkouts::dir_for(&journal.path)
+            .join(&canonical_hash(&json!([repo, rev]))[..12]);
+        if !checkout.exists() {
+            if git(root, &["cat-file", "-e", &format!("{rev}^{{commit}}")]).is_err() {
+                let identity = super::mergeability::repo_identity(&snapshot["sourceBundle"], &repo);
+                let identity = if identity.is_null() {
+                    &snapshot["plan"]["repositoryIdentities"][&repo]
+                } else {
+                    identity
+                };
+                let feature_checkout = step["repoId"] == repo
+                    && step["checkout"]["branch"].is_string()
+                    && step["checkout"]["branch"] == identity["featureBranch"];
+                let source = snapshot["plan"]["bundleHeads"][&repo].as_str() == Some(rev)
+                    || feature_checkout;
+                let remote = super::mergeability::recorded_remote(identity, None, source);
+                git(root, &["fetch", "--no-tags", remote, rev])?;
+            }
+            fs::create_dir_all(checkout.parent().unwrap())?;
+            git(
+                root,
+                &[
+                    "worktree",
+                    "add",
+                    "--detach",
+                    checkout.to_str().context("checkout path invalid")?,
+                    rev,
+                ],
+            )?;
+        }
+        if git(&checkout, &["rev-parse", "HEAD"])? != rev {
+            bail!("pinned checkout changed outside the runner");
+        }
+        bound.insert(repo, dunce::canonicalize(checkout)?);
+    }
+    Ok(bound)
 }
 
 #[cfg(test)]

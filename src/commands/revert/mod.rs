@@ -125,6 +125,7 @@ pub fn revert_target(target: &str, apply: bool, land: bool) -> Result<()> {
             false,
             &[],
             None,
+            &[],
             false,
         ),
         None => crate::commands::land::land_default_destination(),

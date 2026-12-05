@@ -352,6 +352,7 @@ pub fn apply_land_plan(
                 no_tag,
                 acknowledge: &[],
                 note: None,
+                mark: &[],
             }),
             skip_checks,
             json_output,
@@ -415,6 +416,7 @@ pub fn apply_land_plan(
             no_tag,
             acknowledge: &[],
             note: None,
+            mark: &[],
         },
     )
 }
@@ -442,6 +444,8 @@ struct FinishLandOptions<'a> {
     /// optional note recorded on each acknowledgement.
     acknowledge: &'a [String],
     note: Option<&'a str>,
+    /// Operator answers for steps Knit cannot decide, as `STEP=applied|absent`.
+    mark: &'a [String],
 }
 
 /// Everything that happens after the last step succeeds.
@@ -801,6 +805,7 @@ pub fn resume_land_run(
     no_tag: bool,
     acknowledge: &[String],
     note: Option<&str>,
+    mark: &[String],
     json_output: bool,
 ) -> Result<()> {
     if json_output {
@@ -812,11 +817,13 @@ pub fn resume_land_run(
     let raw: serde_json::Value = read_json(&path)?;
     if raw["schemaVersion"] == "0.2" {
         let plan_path = v2::immutable_plan_path(&active.root, &raw)?;
+        // An answer recorded after recovery started continues that recovery.
+        let recovering = !mark.is_empty() && raw["recoveryStartedAt"].is_string();
         return v2::local_apply(
             &mut active,
             &plan_path,
             Some(&path),
-            false,
+            recovering,
             Some(&FinishLandOptions {
                 remote,
                 no_remote,
@@ -825,6 +832,7 @@ pub fn resume_land_run(
                 no_tag,
                 acknowledge,
                 note,
+                mark,
             }),
             skip_checks,
             json_output,
@@ -832,8 +840,8 @@ pub fn resume_land_run(
             false,
         );
     }
-    if !acknowledge.is_empty() || note.is_some() || json_output {
-        bail!("gate acknowledgements and JSON resume require a schema 0.2 run");
+    if !acknowledge.is_empty() || note.is_some() || json_output || !mark.is_empty() {
+        bail!("gate acknowledgements, --mark and JSON resume require a schema 0.2 run");
     }
     ensure_no_executor04_semantics_on_legacy(&raw)?;
     let mut run: LandRun = read_json(&path)?;
@@ -869,6 +877,7 @@ pub fn resume_land_run(
                 no_tag,
                 acknowledge: &[],
                 note: None,
+                mark: &[],
             },
         );
     }
@@ -894,6 +903,7 @@ pub fn resume_land_run(
             no_tag,
             acknowledge: &[],
             note: None,
+            mark: &[],
         },
     )
 }
@@ -1259,7 +1269,17 @@ pub(crate) fn latest_run_path(active: &ActiveBundle) -> Result<Option<PathBuf>> 
         .collect::<Vec<_>>();
     paths.sort_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
     for path in paths.into_iter().rev() {
-        let run: serde_json::Value = read_json(&path)?;
+        let run: serde_json::Value = match read_json(&path) {
+            Ok(run) => run,
+            Err(error) => {
+                eprintln!(
+                    "{} skipped {}: it is not a readable landing run ({error:#}).",
+                    out::warn("Warning:"),
+                    path.display()
+                );
+                continue;
+            }
+        };
         if run["bundleId"] == active.bundle.id {
             return Ok(Some(path));
         }
@@ -1306,6 +1326,26 @@ fn safe_timestamp() -> String {
         .trim_end_matches('Z')
         .replace('T', "-")
         .replace([':', '.'], "")
+}
+
+/// Run `work` over `jobs`, at most `limit` at a time, and return the results
+/// in job order.
+pub(crate) fn in_order<T: Sync, R: Send>(
+    jobs: &[T],
+    limit: usize,
+    work: impl Fn(&T) -> R + Send + Sync,
+) -> Vec<R> {
+    let indexed: Vec<(usize, &T)> = jobs.iter().enumerate().collect();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut results: Vec<(usize, R)> = std::thread::scope(|scope| {
+        crate::parallel::spawn_bounded(scope, &indexed, limit, move |&(index, job)| {
+            // The receiver outlives every worker; a send cannot fail.
+            let _ = sender.send((index, work(job)));
+        });
+        receiver.iter().collect()
+    });
+    results.sort_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
 }
 
 #[cfg(test)]
@@ -1439,6 +1479,7 @@ mod tests {
         write_test_run(&run_dir.join("001.run.json"), "other");
         write_test_run(&run_dir.join("002.run.json"), "target");
         write_test_run(&run_dir.join("003.run.json"), "other");
+        std::fs::write(run_dir.join("004.run.json"), "{ not json").unwrap();
 
         let path = latest_run_path(&active).unwrap().unwrap();
         assert_eq!(

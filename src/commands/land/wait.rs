@@ -101,6 +101,10 @@ fn format_interval(interval: Duration) -> String {
     }
 }
 
+/// Consecutive failed readings of one review that a wait tolerates; the
+/// last of them ends the wait with its error.
+pub(crate) const FAILED_READINGS_TOLERATED: u32 = 3;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Standing {
     /// Ready, already landed, or merged by its maintainers: apply handles it.
@@ -138,6 +142,16 @@ fn standing(r: &LandReadiness) -> Standing {
         Standing::Blocked
     } else {
         Standing::Ready
+    }
+}
+
+/// A review that could not be read (`?`) is still waited on until
+/// `failed_in_a_row` readings of it have failed.
+fn standing_while_waiting(r: &LandReadiness, failed_in_a_row: u32) -> Standing {
+    if r.state == "?" && failed_in_a_row < FAILED_READINGS_TOLERATED {
+        Standing::Waiting
+    } else {
+        standing(r)
     }
 }
 
@@ -297,17 +311,35 @@ pub(super) fn wait_until_ready(
         gates::plural(reviews.len(), "review", "reviews"),
         format_interval(interval)
     );
+    let limit = crate::parallel::forge_jobs()?;
     let started = Instant::now();
     let mut shown: BTreeMap<String, String> = BTreeMap::new();
+    let mut failed: BTreeMap<String, u32> = BTreeMap::new();
     loop {
         let mut waiting: Vec<String> = Vec::new();
         let mut blocked: Vec<String> = Vec::new();
-        for (repo, url) in &reviews {
-            let reading = assess_landing_readiness(active, repo, url);
-            // A read cut short by the interrupt is not a finding.
-            interrupted()?;
-            let standing = standing(&reading);
-            let line = describe(&reading, standing);
+        let readings = super::in_order(&reviews, limit, |(repo, url)| {
+            assess_landing_readiness(active, repo, url)
+        });
+        // A read cut short by the interrupt is not a finding.
+        interrupted()?;
+        for ((repo, _), reading) in reviews.iter().zip(readings) {
+            let failed_in_a_row = failed.entry(repo.id.clone()).or_insert(0);
+            if reading.state == "?" {
+                *failed_in_a_row += 1;
+            } else {
+                *failed_in_a_row = 0;
+            }
+            let failed_in_a_row = *failed_in_a_row;
+            let standing = standing_while_waiting(&reading, failed_in_a_row);
+            let line = if reading.state == "?" {
+                format!(
+                    "could not be read ({} of {FAILED_READINGS_TOLERATED} in a row): {}",
+                    failed_in_a_row, reading.verdict
+                )
+            } else {
+                describe(&reading, standing)
+            };
             if shown.get(&repo.id) != Some(&line) {
                 crate::human!("  {}: {line}", label(&reading));
                 shown.insert(repo.id.clone(), line);
@@ -317,6 +349,11 @@ pub(super) fn wait_until_ready(
                 Standing::Waiting => {
                     waiting.push(format!("{} ({})", label(&reading), detail(&reading)))
                 }
+                Standing::Blocked if reading.state == "?" => blocked.push(format!(
+                    "{} could not be read {failed_in_a_row} times in a row: {}",
+                    label(&reading),
+                    reading.verdict
+                )),
                 Standing::Blocked if reading.state == "CLOSED" => blocked.push(format!(
                     "{} is closed without being merged",
                     label(&reading)
@@ -436,6 +473,20 @@ mod tests {
         }
         assert!(standing(&reading("CLOSED", vec![])) == Standing::Blocked);
         assert!(standing(&reading("?", vec![])) == Standing::Blocked);
+    }
+
+    #[test]
+    fn a_failed_reading_is_waited_on_until_three_fail_in_a_row() {
+        let unread = reading("?", vec![]);
+        for failed_in_a_row in 1..FAILED_READINGS_TOLERATED {
+            assert!(standing_while_waiting(&unread, failed_in_a_row) == Standing::Waiting);
+        }
+        assert!(standing_while_waiting(&unread, FAILED_READINGS_TOLERATED) == Standing::Blocked);
+        let failing = reading(
+            "OPEN",
+            vec![gate("checks", GateState::Blocked, GateActor::You)],
+        );
+        assert!(standing_while_waiting(&failing, 0) == Standing::Blocked);
     }
 
     #[test]

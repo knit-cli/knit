@@ -185,7 +185,7 @@ fn retry_with<T>(
 fn wait_clause(delay: Duration) -> String {
     if delay.is_zero() {
         String::new()
-    } else if delay.as_millis() % 1000 == 0 {
+    } else if delay.as_millis().is_multiple_of(1000) {
         format!(", waiting {}s", delay.as_secs())
     } else {
         format!(", waiting {}ms", delay.as_millis())

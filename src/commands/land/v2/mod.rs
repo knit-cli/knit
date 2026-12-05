@@ -13,7 +13,11 @@ mod mergeability;
 pub(crate) use mergeability::KnownNoEffect;
 mod preflight;
 pub use preflight::preflight;
+mod command;
+mod journal;
 mod ledger;
+mod merge;
+mod recover;
 mod runtime;
 pub(crate) use ledger::repair_landed_nodes;
 mod remove;
@@ -25,15 +29,19 @@ mod source;
 pub use source::source;
 #[cfg(test)]
 mod tests;
+pub use super::ownership::unlock;
 use crate::store::read_json;
 use anyhow::{bail, Result};
 pub(super) use generate::display_plan;
 pub use generate::generate;
 #[cfg(test)]
 pub(crate) use graph::bundle_fingerprint;
-pub(crate) use graph::{bundle_fingerprint_is_stale, canonical_hash, validation};
-pub use runtime::{apply, apply_with_checks, recover, unlock};
-pub(super) use runtime::{immutable_plan_path, local_apply};
+pub(crate) use graph::{bundle_fingerprint_is_stale, canonical_hash, strings, validation};
+pub(crate) use journal::{next_line, run_is_quiescent};
+pub(super) use recover::immutable_plan_path;
+pub use recover::recover;
+pub(super) use runtime::local_apply;
+pub use runtime::{apply, apply_with_checks};
 use serde_json::Value;
 use std::path::Path;
 

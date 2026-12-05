@@ -1880,6 +1880,10 @@ pub enum LandCommand {
         /// Record a note with the acknowledgements.
         #[arg(long, requires = "acknowledge")]
         note: Option<String>,
+        /// Record what you found for a step Knit cannot decide, as
+        /// STEP=applied or STEP=absent, then continue. Repeat for more steps.
+        #[arg(long, value_name = "STEP=applied|absent")]
+        mark: Vec<String>,
         /// Emit the run receipt as JSON, including paused state.
         #[arg(long)]
         json: bool,

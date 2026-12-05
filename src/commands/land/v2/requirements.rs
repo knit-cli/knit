@@ -170,7 +170,7 @@ fn check_step(plan: &Value, step: &Value, root: &Path, roots: &Roots) -> Unmet {
     for program in list("programs") {
         // The same search the run makes, with the step's own PATH when it sets one.
         let spec = json!({"command": [program]});
-        if super::runtime::command_path(step, &spec, root).is_err() {
+        if super::command::command_path(step, &spec, root).is_err() {
             unmet.programs.push(program);
         }
     }
@@ -400,7 +400,7 @@ mod tests {
 
     #[test]
     fn met_and_missing_requirements_are_told_apart_without_running_anything() {
-        let root = std::env::temp_dir().join(super::super::runtime::unique_id("requirements"));
+        let root = std::env::temp_dir().join(super::super::journal::unique_id("requirements"));
         std::fs::create_dir_all(root.join("present")).unwrap();
         let plan = plan(json!({
             "programs": ["knit-missing-synthetic-program"],
