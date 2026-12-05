@@ -13,12 +13,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn create_revert_review(
     forge: &dyn Forge,
     target: &PrTarget,
     repo: &RepoEntry,
     original: &PullRequest,
     selector: &str,
+    branch: &str,
     title: &str,
     body: &str,
 ) -> Result<String> {
@@ -64,23 +66,41 @@ pub(super) fn create_revert_review(
         );
     }
 
-    let branch = format!(
-        "knit/revert-{}-{}",
-        original.number,
-        chrono::Utc::now().format("%Y%m%d%H%M%S")
-    );
-    git_output(dir, ["checkout", "--quiet", "-b", &branch])?;
+    // An earlier attempt may have pushed the revert branch and stopped
+    // before the review opened; the clone already has it.
+    if !has_commit(dir, &format!("refs/remotes/origin/{branch}")) {
+        revert_and_push(
+            dir, repo, original, selector, &revision, &base, &remote, branch,
+        )?;
+    }
+    let url = forge.create(target, &base, branch, title, body, false)?;
+    keep_for_verification(&repo.id, clone);
+    Ok(url)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn revert_and_push(
+    dir: &Path,
+    repo: &RepoEntry,
+    original: &PullRequest,
+    selector: &str,
+    revision: &str,
+    base: &str,
+    remote: &str,
+    branch: &str,
+) -> Result<()> {
+    git_output(dir, ["checkout", "--quiet", "-b", branch])?;
 
     let mut args = vec![OsString::from("revert"), OsString::from("--no-edit")];
-    if parents(dir, &revision)?.len() > 1 {
+    if parents(dir, revision)?.len() > 1 {
         args.extend([
             OsString::from("-m"),
             OsString::from("1"),
-            OsString::from(&revision),
+            OsString::from(revision),
         ]);
     } else {
         args.extend(
-            single_parent_commits(dir, repo, original, &revision)?
+            single_parent_commits(dir, repo, original, revision)?
                 .into_iter()
                 .map(OsString::from),
         );
@@ -94,11 +114,8 @@ pub(super) fn create_revert_review(
         );
     }
 
-    crate::commands::push::push_new_branch(dir, "origin", &branch)
-        .with_context(|| format!("{}: failed to push {branch}", repo.id))?;
-    let url = forge.create(target, &base, &branch, title, body, false)?;
-    keep_for_verification(&repo.id, clone);
-    Ok(url)
+    crate::commands::push::push_new_branch(dir, "origin", branch)
+        .with_context(|| format!("{}: failed to push {branch}", repo.id))
 }
 
 /// Disposable clones from opening revert reviews, kept when the same process

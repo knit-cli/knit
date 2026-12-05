@@ -117,7 +117,7 @@ fn gitlab_native_parity_surfaces_are_hermetic() {
     assert!(merge.contains("\"squash\":true"));
 
     let url = forge
-        .revert_pull_request(&target, "12", "Revert feature", "why")
+        .revert_pull_request(&target, "12", "knit/revert-12-run", "Revert feature", "why")
         .unwrap();
     assert_eq!(url, "https://gitlab.com/acme/backend/-/merge_requests/99");
     assert!(state.join("branch.json").exists());

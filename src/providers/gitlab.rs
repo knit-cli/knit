@@ -8,7 +8,6 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::json;
 use std::ffi::OsString;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const CLI: &str = "glab";
 /// One native API exchange finishes or fails within this. ureq applies it to
@@ -432,6 +431,7 @@ impl Forge for GitLab {
         &self,
         target: &PrTarget,
         selector: &str,
+        branch: &str,
         title: &str,
         body: &str,
     ) -> Result<String> {
@@ -448,11 +448,6 @@ impl Forge for GitLab {
             .as_deref()
             .filter(|branch| !branch.is_empty())
             .context("GitLab MR has no target branch")?;
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let branch = format!("knit/revert-{}-{timestamp}", mr.iid);
         let payload = serde_json::to_string(&json!({
             "branch": branch,
             "ref": target_branch,

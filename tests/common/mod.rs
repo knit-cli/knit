@@ -2772,3 +2772,104 @@ pub fn recorded_history_pushes(dir: &Path) -> Vec<Vec<String>> {
 }
 
 pub mod project_auth;
+
+/// Put a wrapper in front of the fake `gh` that scripts `pr revert` per repo.
+/// `revert-fail-<repo>` in the fake dir fails the next call before anything
+/// is created; `revert-lost-<repo>` lets the next call open the revert and
+/// then fails it, as when the reply is lost; `merge-fail-<repo>` fails the
+/// next merge. A lookup of GitHub's revert
+/// branch (`revert-<number>-<head>`) answers with the revert the fake opened.
+pub fn wrap_fake_gh_reverts(fake_bin: &Path) {
+    let script = fake_bin.join("gh");
+    fs::rename(&script, fake_bin.join("gh-inner")).unwrap();
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+set -eu
+inner="$(dirname "$0")/gh-inner"
+revert_json() {
+  number="$(cat "$GH_FAKE_DIR/revert-$1.number")"
+  printf '['
+  if [ "$2" = api ]; then
+    sh "$inner" api "repos/acme/$1/pulls/$number" | tr -d '\n'
+  else
+    sh "$inner" pr view "https://github.com/acme/$1/pull/$number" | tr -d '\n'
+  fi
+  printf ']\n'
+}
+if [ "${1:-}" = "pr" ] && [ "${2:-}" = "revert" ]; then
+  tail="${3#https://github.com/acme/}"
+  pr_repo="${tail%%/*}"
+  if [ -f "$GH_FAKE_DIR/revert-fail-$pr_repo" ]; then
+    rm "$GH_FAKE_DIR/revert-fail-$pr_repo"
+    echo "HTTP 422: revert of $pr_repo failed" >&2
+    exit 1
+  fi
+  if [ -f "$GH_FAKE_DIR/revert-lost-$pr_repo" ]; then
+    rm "$GH_FAKE_DIR/revert-lost-$pr_repo"
+    sh "$inner" "$@" > /dev/null
+    echo "HTTP 422: the reply for $pr_repo was lost" >&2
+    exit 1
+  fi
+fi
+if [ "${1:-}" = "pr" ] && [ "${2:-}" = "merge" ]; then
+  tail="${3#https://github.com/acme/}"
+  pr_repo="${tail%%/*}"
+  if [ -f "$GH_FAKE_DIR/merge-fail-$pr_repo" ]; then
+    rm "$GH_FAKE_DIR/merge-fail-$pr_repo"
+    echo "HTTP 405: merge of $pr_repo failed" >&2
+    exit 1
+  fi
+fi
+if [ "${1:-}" = "pr" ] && [ "${2:-}" = "list" ]; then
+  pr_repo="$(basename "$PWD")"
+  head=""
+  previous=""
+  for arg in "$@"; do
+    case "$previous" in
+      --repo) pr_repo="${arg#acme/}" ;;
+      --head) head="$arg" ;;
+    esac
+    previous="$arg"
+  done
+  case "$head" in
+    revert-*)
+      if [ -f "$GH_FAKE_DIR/revert-$pr_repo.number" ]; then
+        revert_json "$pr_repo" cli
+      else
+        printf '[]\n'
+      fi
+      exit 0
+      ;;
+  esac
+fi
+if [ "${1:-}" = "api" ]; then
+  for arg in "$@"; do
+    case "$arg" in
+      repos/acme/*/pulls\?*head=acme%3Arevert-*)
+        pr_repo="${arg#repos/acme/}"
+        pr_repo="${pr_repo%%/*}"
+        if [ -f "$GH_FAKE_DIR/revert-$pr_repo.number" ]; then
+          revert_json "$pr_repo" api
+        else
+          printf '[]\n'
+        fi
+        exit 0
+        ;;
+    esac
+  done
+fi
+exec sh "$inner" "$@"
+"#,
+    )
+    .unwrap();
+    make_executable(&script);
+    write_windows_shim(&script);
+}
+
+/// How many times the fake `gh` opened a revert review for `repo`.
+pub fn fake_gh_revert_calls(fake_gh_dir: &Path, repo: &str) -> usize {
+    fs::read_to_string(fake_gh_dir.join("revert-order.txt"))
+        .map(|log| log.lines().filter(|line| *line == repo).count())
+        .unwrap_or(0)
+}

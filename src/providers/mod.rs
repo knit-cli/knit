@@ -368,10 +368,13 @@ pub trait Forge {
     fn native_revert(&self) -> bool {
         false
     }
+    /// Open a review reverting `selector`. `branch` is the revert branch
+    /// Knit asks for; a host that names the branch itself ignores it.
     fn revert_pull_request(
         &self,
         _target: &PrTarget,
         _selector: &str,
+        _branch: &str,
         _title: &str,
         _body: &str,
     ) -> Result<String> {
@@ -1113,6 +1116,25 @@ pub(crate) fn is_write_timeout(error: &anyhow::Error) -> bool {
         .chain()
         .filter_map(|cause| cause.downcast_ref::<ForgeCliTimeout>())
         .any(|timeout| timeout.writes)
+}
+
+/// A create failed. When the failure may have come after the host stored the
+/// review (a retry told it already exists, or a write stopped at its
+/// deadline), return the review found for `head` into `base`; otherwise the
+/// original error.
+pub(crate) fn adopt_after_failed_create(
+    forge: &dyn Forge,
+    target: &PrTarget,
+    head: &str,
+    base: &str,
+    error: anyhow::Error,
+) -> Result<PullRequest> {
+    if is_existing_review_error(&error) || is_write_timeout(&error) {
+        if let Ok(Some(existing)) = forge.find_existing(target, head, base) {
+            return Ok(existing);
+        }
+    }
+    Err(error)
 }
 
 /// How a retried forge call names itself in the streamed retry line:

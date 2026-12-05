@@ -2922,7 +2922,7 @@ fn compensation(plan: &Value, bundle: &Value, roots: &Roots, journal: &Journal) 
                         bail!("source revert proposal needs reconciliation before retry");
                     }
                     journal.edit_step(id, |s| s["recovery"] = json!({"status":"running"}))?;
-                    let (url, _) = crate::commands::revert::create_review(forge.as_ref(), &target, repo, &pub_.url, "Revert landing change", "Source compensation for a landing run; deployment restoration is recorded separately.")?;
+                    let (url, _) = crate::commands::revert::create_review(forge.as_ref(), &target, repo, &pub_.url, "Revert landing change", "Source compensation for a landing run; deployment restoration is recorded separately.", &typed.id)?;
                     journal.edit_step(id, |s| {
                         s["recovery"] =
                             json!({"status":"succeeded","sourceStatus":"revert_proposed","url":url})

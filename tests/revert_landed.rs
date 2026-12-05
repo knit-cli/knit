@@ -915,3 +915,305 @@ fn revert_follows_the_executed_workflow_with_its_parallel_group() {
 
     fs::remove_dir_all(root).unwrap();
 }
+
+const RERUN_REPOS: [&str; 3] = ["backend", "frontend", "worker"];
+
+/// A landed three-repo bundle whose forge reverts are scripted by
+/// [`wrap_fake_gh_reverts`].
+fn landed_three_repo_bundle(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let (workspace, fake_bin, fake_gh_dir) = published_bundle(
+        root,
+        &RERUN_REPOS,
+        json!({
+            "provider": "github",
+            "merge": { "repoOrder": RERUN_REPOS, "method": "merge" }
+        }),
+    );
+    land_forward(&workspace, &fake_bin, &fake_gh_dir);
+    prepare_forge_reverts(root, &workspace, &fake_gh_dir);
+    wrap_fake_gh_reverts(&fake_bin);
+    (workspace, fake_bin, fake_gh_dir)
+}
+
+fn revert_plan_file(workspace: &Path) -> PathBuf {
+    let landed = latest_landing(workspace);
+    workspace.join(format!(
+        ".knit/revert-plans/{}.json",
+        landed["id"].as_str().unwrap()
+    ))
+}
+
+fn revert_url(repo: &str) -> String {
+    let number = match repo {
+        "backend" => 901,
+        "frontend" => 902,
+        _ => 903,
+    };
+    format!("https://github.com/acme/{repo}/pull/{number}")
+}
+
+fn pr_revert_nodes(workspace: &Path) -> Vec<Value> {
+    bundle(workspace)["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|node| node["type"] == "pr.revert")
+        .cloned()
+        .collect()
+}
+
+/// The state one successful run leaves: one revert per repository on the
+/// forge, one `pr.revert` node over all of them, and no plan left behind.
+fn assert_one_revert_per_repo(workspace: &Path, fake_gh_dir: &Path) {
+    for repo in RERUN_REPOS {
+        assert_eq!(fake_gh_revert_calls(fake_gh_dir, repo), 1, "{repo}");
+    }
+    let reverts = pr_revert_nodes(workspace);
+    assert_eq!(reverts.len(), 1, "{reverts:?}");
+    assert_eq!(reverts[0]["repoIds"], json!(RERUN_REPOS));
+    assert_eq!(
+        reverts[0]["publicationUrls"],
+        json!(RERUN_REPOS.map(revert_url))
+    );
+    let bundle = bundle(workspace);
+    assert_eq!(bundle["state"], "open");
+    let mut urls = bundle["publications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|publication| publication["url"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    urls.sort();
+    assert_eq!(urls, RERUN_REPOS.map(revert_url));
+    assert!(!revert_plan_file(workspace).exists());
+}
+
+#[test]
+fn rerun_after_a_failed_revert_opens_only_the_missing_review() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) = landed_three_repo_bundle(&root);
+    fs::write(fake_gh_dir.join("revert-fail-frontend"), "").unwrap();
+
+    let error = knit_fails_with_fake_gh(
+        &workspace,
+        ["--bundle", BUNDLE, "revert", "landed", "--apply"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    assert!(
+        error.contains("2 of 3 repositories have a revert review"),
+        "{error}"
+    );
+    assert!(
+        error.contains(&format!(
+            "Opened:\n  backend: {}\n  worker: {}",
+            revert_url("backend"),
+            revert_url("worker")
+        )),
+        "{error}"
+    );
+    assert!(error.contains("Failed:\n  frontend: "), "{error}");
+    assert!(error.contains("revert of frontend failed"), "{error}");
+    assert!(
+        error.contains(&format!(
+            "Run `knit --bundle {BUNDLE} revert landed --apply` to open the rest"
+        )),
+        "{error}"
+    );
+    assert!(pr_revert_nodes(&workspace).is_empty());
+    assert_eq!(bundle(&workspace)["state"], "archived");
+
+    // Planning again shows the partial revert and the command that finishes it.
+    let preview = knit_with_fake_gh(
+        &workspace,
+        ["--bundle", BUNDLE, "revert", "landed"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    assert!(
+        preview.contains(&format!(
+            "revert PR already open: {}",
+            revert_url("backend")
+        )),
+        "{preview}"
+    );
+    assert!(
+        preview.contains(&format!(
+            "Continue: knit --bundle {BUNDLE} revert landed --apply"
+        )),
+        "{preview}"
+    );
+
+    let applied = knit_with_fake_gh(
+        &workspace,
+        ["--bundle", BUNDLE, "revert", "landed", "--apply"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    assert!(applied.contains("Recorded PR revert group"), "{applied}");
+    assert_one_revert_per_repo(&workspace, &fake_gh_dir);
+
+    // Once recorded, applying again changes nothing.
+    let again = knit_with_fake_gh(
+        &workspace,
+        ["--bundle", BUNDLE, "revert", "landed", "--apply"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    assert!(
+        again.contains("is already reverted by PR revert group"),
+        "{again}"
+    );
+    assert_one_revert_per_repo(&workspace, &fake_gh_dir);
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn rerun_adopts_a_revert_the_host_opened_before_its_reply_was_lost() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) = landed_three_repo_bundle(&root);
+    fs::write(fake_gh_dir.join("revert-lost-frontend"), "").unwrap();
+
+    let error = knit_fails_with_fake_gh(
+        &workspace,
+        ["--bundle", BUNDLE, "revert", "landed", "--apply"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    assert!(error.contains("the reply for frontend was lost"), "{error}");
+    assert_eq!(fake_gh_revert_calls(&fake_gh_dir, "frontend"), 1);
+
+    knit_with_fake_gh(
+        &workspace,
+        ["--bundle", BUNDLE, "revert", "landed", "--apply"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    assert_one_revert_per_repo(&workspace, &fake_gh_dir);
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn new_plan_continues_a_partial_revert_recorded_by_an_older_knit() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) = landed_three_repo_bundle(&root);
+    fs::write(fake_gh_dir.join("revert-fail-frontend"), "").unwrap();
+    knit_fails_with_fake_gh(
+        &workspace,
+        ["--bundle", BUNDLE, "revert", "landed", "--apply"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    // Older versions recorded each opened revert as the repository's
+    // publication and kept no progress; the plan file may be gone too.
+    fs::remove_file(revert_plan_file(&workspace)).unwrap();
+    let path = workspace.join(format!(".knit/bundles/{BUNDLE}.bundle.json"));
+    let mut artifact = bundle(&workspace);
+    for publication in artifact["publications"].as_array_mut().unwrap() {
+        if publication["repoId"] == "backend" {
+            publication["url"] = json!(revert_url("backend"));
+            publication["number"] = json!(901);
+            publication["state"] = json!("OPEN");
+        }
+    }
+    fs::write(&path, serde_json::to_string_pretty(&artifact).unwrap()).unwrap();
+
+    let preview = knit_with_fake_gh(
+        &workspace,
+        ["--bundle", BUNDLE, "revert", "landed"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    assert!(
+        preview.contains(&format!(
+            "revert PR already open: {}",
+            revert_url("backend")
+        )),
+        "{preview}"
+    );
+    assert!(
+        preview.contains("https://github.com/acme/backend/pull/101"),
+        "{preview}"
+    );
+
+    knit_with_fake_gh(
+        &workspace,
+        ["--bundle", BUNDLE, "revert", "landed", "--apply"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    assert_one_revert_per_repo(&workspace, &fake_gh_dir);
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn land_run_files(workspace: &Path) -> Vec<PathBuf> {
+    fs::read_dir(workspace.join(".knit/land-runs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect()
+}
+
+#[test]
+fn land_flag_rerun_after_a_failed_revert_merge_resumes_that_landing() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) = landed_three_repo_bundle(&root);
+    fs::write(fake_gh_dir.join("merge-fail-frontend"), "").unwrap();
+
+    let error = knit_fails_with_fake_gh(
+        &workspace,
+        ["--bundle", BUNDLE, "revert", "landed", "--apply", "--land"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    assert!(error.contains("merge of frontend failed"), "{error}");
+    assert!(
+        error.contains(&format!(
+            "The revert PRs are open and recorded, but landing them stopped; `knit --bundle {BUNDLE} land status` shows the landing run."
+        )),
+        "{error}"
+    );
+    assert_eq!(
+        merge_order(&fake_gh_dir),
+        vec!["backend", "frontend", "worker", "worker"]
+    );
+    let runs = land_run_files(&workspace);
+
+    let rerun = knit_command_with_fake_gh(
+        &workspace,
+        ["--bundle", BUNDLE, "revert", "landed", "--apply", "--land"],
+        &fake_bin,
+        &fake_gh_dir,
+        &[],
+    )
+    .output()
+    .unwrap();
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&rerun.stdout),
+        String::from_utf8_lossy(&rerun.stderr)
+    );
+    // The revert is not opened again: the re-run goes on to the landing it
+    // started and continues that run instead of starting another.
+    assert!(
+        output.contains("is already reverted by PR revert group"),
+        "{output}"
+    );
+    assert_eq!(land_run_files(&workspace), runs);
+    let failed_run = runs
+        .iter()
+        .max_by_key(|path| fs::metadata(path).unwrap().modified().unwrap())
+        .unwrap();
+    assert!(
+        output.contains(failed_run.file_name().unwrap().to_str().unwrap()),
+        "{output}"
+    );
+    for repo in RERUN_REPOS {
+        assert_eq!(fake_gh_revert_calls(&fake_gh_dir, repo), 1, "{repo}");
+    }
+    assert_eq!(pr_revert_nodes(&workspace).len(), 1);
+
+    fs::remove_dir_all(root).unwrap();
+}
