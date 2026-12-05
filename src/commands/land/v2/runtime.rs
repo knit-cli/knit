@@ -1156,7 +1156,7 @@ fn run_command_inner(
     } else if phase == "capture" {
         super::super::process::run_captured(&mut cmd, timeout)
     } else {
-        super::super::process::run_streamed_managed(&mut cmd, timeout)
+        super::super::process::run_streamed(&mut cmd, timeout)
     };
     let receipt = match result {
         Ok(o) => {

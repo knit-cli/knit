@@ -59,16 +59,7 @@ pub(super) fn run_streamed(
     command: &mut Command,
     timeout_seconds: Option<u64>,
 ) -> Result<StreamedCommandOutput> {
-    run_with_output(command, timeout_seconds, false, false, &[], true, false)
-}
-
-// Preserve v2's process-group/quiescence semantics while changing only where
-// its previously captured output is displayed. Legacy streaming is unchanged.
-pub(super) fn run_streamed_managed(
-    command: &mut Command,
-    timeout_seconds: Option<u64>,
-) -> Result<StreamedCommandOutput> {
-    run_with_output(command, timeout_seconds, false, false, &[], true, true)
+    run_with_output(command, timeout_seconds, false, false, &[], true)
 }
 
 pub(super) fn run_streamed_redacted(
@@ -77,29 +68,21 @@ pub(super) fn run_streamed_redacted(
     secrets: &[String],
     cleanup: bool,
 ) -> Result<StreamedCommandOutput> {
-    run_with_output(
-        command,
-        timeout_seconds,
-        false,
-        false,
-        secrets,
-        !cleanup,
-        true,
-    )
+    run_with_output(command, timeout_seconds, false, false, secrets, !cleanup)
 }
 
 pub(super) fn run_captured(
     command: &mut Command,
     timeout_seconds: Option<u64>,
 ) -> Result<StreamedCommandOutput> {
-    run_with_output(command, timeout_seconds, true, false, &[], true, true)
+    run_with_output(command, timeout_seconds, true, false, &[], true)
 }
 
 pub(super) fn run_attached(
     command: &mut Command,
     timeout_seconds: Option<u64>,
 ) -> Result<StreamedCommandOutput> {
-    run_with_output(command, timeout_seconds, false, true, &[], true, true)
+    run_with_output(command, timeout_seconds, false, true, &[], true)
 }
 
 fn run_with_output(
@@ -109,22 +92,19 @@ fn run_with_output(
     attached: bool,
     secrets: &[String],
     respect_cancellation: bool,
-    managed: bool,
 ) -> Result<StreamedCommandOutput> {
     ensure_cancellation_handler()?;
-    if managed && respect_cancellation && cancellation_requested() {
+    if respect_cancellation && cancellation_requested() {
         anyhow::bail!("landing cancelled before spawning command");
     }
     let timeout_seconds = timeout_seconds.unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECONDS);
     #[cfg(unix)]
-    if managed {
+    {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
     let stdout_to_stderr = crate::output::human_lines_to_stderr();
-    if managed {
-        super::ownership::spawning()?;
-    }
+    super::ownership::spawning()?;
     let spawned = command
         .stdin(if attached {
             Stdio::inherit()
@@ -145,11 +125,9 @@ fn run_with_output(
         })
         .spawn()
         .context("failed to spawn command");
-    if managed {
-        // A failed write leaves the record mid-spawn, which only keeps a
-        // crash's locks held.
-        let _ = super::ownership::spawned(spawned.as_ref().ok().map(Child::id));
-    }
+    // A failed write leaves the record mid-spawn, which only keeps a crash's
+    // locks held.
+    let _ = super::ownership::spawned(spawned.as_ref().ok().map(Child::id));
     let mut child = spawned?;
     #[cfg(unix)]
     let _foreground = if attached {
@@ -209,10 +187,10 @@ fn run_with_output(
         thread::sleep(WAIT_INTERVAL);
     };
 
-    // Machine adapters must quiesce descendants even when a shell exits after
-    // launching background children. Their private group is never reused.
+    // Descendants must quiesce even when a shell exits after launching
+    // background children. The private group is never reused.
     #[cfg(unix)]
-    if managed {
+    {
         let group = -(child.id() as i32);
         unsafe {
             libc::kill(group, libc::SIGTERM);
@@ -657,6 +635,17 @@ mod tests {
         }
         assert!(!unix_process_is_running(descendant_pid));
         let _ = std::fs::remove_file(pid_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_background_child_holding_stdout_does_not_outlive_the_command() {
+        let started = Instant::now();
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30 & echo x"]);
+        let output = run_streamed(&mut command, Some(1)).unwrap();
+        assert_eq!(output.stdout, "x\n");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
