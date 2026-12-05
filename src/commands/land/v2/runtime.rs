@@ -1698,6 +1698,68 @@ fn finish_done(
     })
 }
 
+/// Poll a review's checks until they pass, one fails, or `timeout_seconds`
+/// pass. A failed reading counts as still pending until
+/// `FAILED_READINGS_TOLERATED` fail in a row.
+pub(super) fn wait_for_checks(
+    forge: &dyn crate::providers::Forge,
+    target: &crate::providers::PrTarget,
+    selector: &str,
+    required_only: bool,
+    timeout_seconds: u64,
+    interval_seconds: u64,
+) -> Result<()> {
+    use crate::providers::gates::{check_outcome, CheckOutcome};
+    let tolerated = super::super::wait::FAILED_READINGS_TOLERATED;
+    let started = std::time::Instant::now();
+    let timeout = std::time::Duration::from_secs(timeout_seconds);
+    let interval = std::time::Duration::from_secs(interval_seconds.max(1));
+    let mut failed_in_a_row = 0;
+    loop {
+        match forge.check_runs(target, selector, required_only) {
+            Ok(runs) => {
+                failed_in_a_row = 0;
+                if let Some(run) = runs
+                    .iter()
+                    .find(|run| matches!(check_outcome(run), CheckOutcome::Failed))
+                {
+                    bail!("check `{}` failed for {selector}", run.name);
+                }
+                if runs
+                    .iter()
+                    .all(|run| matches!(check_outcome(run), CheckOutcome::Passed))
+                {
+                    return Ok(());
+                }
+            }
+            Err(error)
+                if forge.id() == "github"
+                    && crate::providers::is_gh_checks_access_error(&error) =>
+            {
+                return Ok(())
+            }
+            Err(error) => {
+                failed_in_a_row += 1;
+                if failed_in_a_row >= tolerated {
+                    return Err(error.context(format!(
+                        "reading the checks of {selector} failed {tolerated} times in a row"
+                    )));
+                }
+                if started.elapsed() >= timeout {
+                    return Err(error.context(format!(
+                        "timed out waiting for checks on {selector}; the last reading failed"
+                    )));
+                }
+                crate::human!("Reading the checks of {selector} failed; trying again: {error:#}");
+            }
+        }
+        if started.elapsed() >= timeout {
+            bail!("timed out waiting for checks on {selector}");
+        }
+        std::thread::sleep(interval);
+    }
+}
+
 fn provider_step(
     step: &Value,
     plan: &Value,
@@ -1840,7 +1902,8 @@ fn provider_step(
         .or(plan["targetBranch"].as_str())
         .unwrap_or(&pub_.base_branch);
     if step["type"] == "wait_checks" {
-        forge.wait_for_checks(
+        wait_for_checks(
+            forge.as_ref(),
             &target,
             &pub_.url,
             step["requiredOnly"].as_bool().unwrap_or(true),
@@ -1893,7 +1956,8 @@ fn provider_step(
         .into());
     }
     if step["waitForChecks"].as_bool().unwrap_or(true) {
-        forge.wait_for_checks(
+        wait_for_checks(
+            forge.as_ref(),
             &target,
             &pub_.url,
             step["requiredChecksOnly"].as_bool().unwrap_or(true),

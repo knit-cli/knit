@@ -1892,3 +1892,132 @@ fn execution_validation_rejects_undeclared_repositories() {
         .to_string()
         .contains("does not declare repository service"));
 }
+
+/// Answers each `check_runs` from a script: `Err` for a failed reading,
+/// otherwise the bucket of a single check named `build`.
+struct ScriptedChecks(std::cell::RefCell<Vec<Option<&'static str>>>);
+
+impl crate::providers::Forge for ScriptedChecks {
+    fn id(&self) -> &'static str {
+        "scripted"
+    }
+    fn review_kind(&self) -> &'static str {
+        "pull_request"
+    }
+    fn cli(&self) -> &'static str {
+        "scripted"
+    }
+    fn repo_full_name(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn find_existing(
+        &self,
+        _: &crate::providers::PrTarget,
+        _: &str,
+        _: &str,
+    ) -> anyhow::Result<Option<crate::providers::PullRequest>> {
+        unimplemented!()
+    }
+    fn create(
+        &self,
+        _: &crate::providers::PrTarget,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: bool,
+    ) -> anyhow::Result<String> {
+        unimplemented!()
+    }
+    fn view(
+        &self,
+        _: &crate::providers::PrTarget,
+        _: &str,
+    ) -> anyhow::Result<crate::providers::PullRequest> {
+        unimplemented!()
+    }
+    fn merged_revision(
+        &self,
+        _: &crate::providers::PrTarget,
+        _: &str,
+    ) -> anyhow::Result<Option<String>> {
+        unimplemented!()
+    }
+    fn edit_body(&self, _: &crate::providers::PrTarget, _: &str, _: &str) -> anyhow::Result<()> {
+        unimplemented!()
+    }
+    fn edit_title(&self, _: &crate::providers::PrTarget, _: &str, _: &str) -> anyhow::Result<()> {
+        unimplemented!()
+    }
+    fn merge(
+        &self,
+        _: &crate::providers::PrTarget,
+        _: &str,
+        _: &str,
+        _: bool,
+        _: Option<&str>,
+    ) -> anyhow::Result<()> {
+        unimplemented!()
+    }
+    fn check_runs(
+        &self,
+        _: &crate::providers::PrTarget,
+        _: &str,
+        _: bool,
+    ) -> anyhow::Result<Vec<crate::providers::CheckRun>> {
+        let mut script = self.0.borrow_mut();
+        let answer = if script.len() > 1 {
+            script.remove(0)
+        } else {
+            script[0]
+        };
+        match answer {
+            None => anyhow::bail!("HTTP 502: Bad Gateway"),
+            Some(bucket) => Ok(vec![crate::providers::CheckRun {
+                name: "build".into(),
+                state: None,
+                bucket: Some(bucket.into()),
+                url: None,
+            }]),
+        }
+    }
+}
+
+fn wait_scripted(script: Vec<Option<&'static str>>, timeout: u64) -> anyhow::Result<()> {
+    runtime::wait_for_checks(
+        &ScriptedChecks(std::cell::RefCell::new(script)),
+        &crate::providers::PrTarget::checkout("."),
+        "https://forge.example/acme/app/pulls/1",
+        true,
+        timeout,
+        1,
+    )
+}
+
+#[test]
+fn a_check_wait_reads_again_after_failed_readings() {
+    wait_scripted(vec![None, None, Some("pass")], 60).unwrap();
+    wait_scripted(vec![None, Some("pending"), None, None, Some("pass")], 60).unwrap();
+}
+
+#[test]
+fn a_check_wait_gives_up_after_three_failed_readings_in_a_row() {
+    let error = format!(
+        "{:#}",
+        wait_scripted(vec![None, None, None, Some("pass")], 60).unwrap_err()
+    );
+    assert!(error.contains("failed 3 times in a row"), "{error}");
+    assert!(error.contains("HTTP 502"), "{error}");
+}
+
+#[test]
+fn a_check_wait_that_times_out_on_a_failed_reading_names_its_error() {
+    let error = format!("{:#}", wait_scripted(vec![None], 0).unwrap_err());
+    assert!(error.contains("timed out waiting for checks"), "{error}");
+    assert!(error.contains("HTTP 502"), "{error}");
+    let failing = format!(
+        "{:#}",
+        wait_scripted(vec![None, Some("fail")], 60).unwrap_err()
+    );
+    assert!(failing.contains("check `build` failed"), "{failing}");
+}

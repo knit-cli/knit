@@ -2103,14 +2103,23 @@ if [ "$1" = "pr" ] && [ "$2" = "merge" ]; then
     exit 0
   fi
 fi
+# `<call>-fails-<repo>` holds how many more of those calls answer HTTP 502.
+fail_counted() {
+  count_file="$GH_FAKE_DIR/$1"
+  [ -f "$count_file" ] || return 1
+  left="$(cat "$count_file")"
+  [ "$left" -gt 0 ] || return 1
+  echo $((left - 1)) > "$count_file"
+  echo "HTTP 502: Bad Gateway" >&2
+  exit 1
+}
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  repo="${3#https://github.com/acme/}"
+  fail_counted "view-fails-${repo%%/*}"
+fi
 if [ "$1" = "pr" ] && [ "$2" = "checks" ]; then
   repo="${3#https://github.com/acme/}"
   repo="${repo%%/*}"
-  if [ -f "$GH_FAKE_DIR/checks-fail-once-$repo" ]; then
-    rm "$GH_FAKE_DIR/checks-fail-once-$repo"
-    echo "HTTP 502: Bad Gateway" >&2
-    exit 1
-  fi
   if [ -f "$GH_FAKE_DIR/checks-pending-$repo" ]; then
     printf '[{"name":"build","state":"PENDING","bucket":"pending"}]\n'
     exit 0
@@ -2291,6 +2300,76 @@ fn a_check_wait_that_timed_out_resumes_once_checks_pass() {
     assert!(resumed.contains("removed"), "{resumed}");
     assert_eq!(read_bundle(&workspace)["state"], "archived");
     assert_eq!(merge_calls(&fake_gh_dir, "frontend"), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Each forge call retries a 502 four times on its own, so `n` failed
+/// readings take `4 * n` failing calls.
+const FAILED_READING: usize = 4;
+const QUICK_RETRIES: &[(&str, &str)] = &[
+    ("KNIT_RETRY_BASE_MS", "0"),
+    ("KNIT_LAND_WAIT_INTERVAL_MS", "20"),
+    ("KNIT_MERGEABILITY_SETTLE_MS", "0"),
+];
+
+#[test]
+#[cfg(unix)]
+fn land_apply_wait_keeps_waiting_through_failed_readings() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) = ready_two_repo_bundle(&root);
+    for repo in ["backend", "frontend"] {
+        fs::write(fake_gh_dir.join(format!("ci-{repo}")), "pass\n").unwrap();
+    }
+    fs::write(
+        fake_gh_dir.join("view-fails-backend"),
+        (2 * FAILED_READING).to_string(),
+    )
+    .unwrap();
+
+    let landed = knit_with_fake_gh_env(
+        &workspace,
+        ["land", "apply", "--no-remote", "--wait", "--timeout", "60s"],
+        &fake_bin,
+        &fake_gh_dir,
+        QUICK_RETRIES,
+    );
+    assert!(
+        landed.contains("backend #101: could not be read (1 of 3 in a row)"),
+        "{landed}"
+    );
+    assert!(landed.contains("Every review is ready"), "{landed}");
+    assert_eq!(merge_calls(&fake_gh_dir, "backend"), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn land_apply_wait_stops_after_three_failed_readings_in_a_row() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) = ready_two_repo_bundle(&root);
+    for repo in ["backend", "frontend"] {
+        fs::write(fake_gh_dir.join(format!("ci-{repo}")), "pass\n").unwrap();
+    }
+    fs::write(
+        fake_gh_dir.join("view-fails-backend"),
+        (3 * FAILED_READING).to_string(),
+    )
+    .unwrap();
+
+    let failed = knit_fails_with_fake_gh_env(
+        &workspace,
+        ["land", "apply", "--no-remote", "--wait", "--timeout", "60s"],
+        &fake_bin,
+        &fake_gh_dir,
+        QUICK_RETRIES,
+    );
+    assert!(
+        failed.contains("backend #101 could not be read 3 times in a row"),
+        "{failed}"
+    );
+    assert!(failed.contains("HTTP 502"), "{failed}");
+    assert_eq!(merge_calls(&fake_gh_dir, "backend"), 0);
+    assert!(!workspace.join(".knit/land-runs").exists() || run_files(&workspace).is_empty());
     fs::remove_dir_all(root).unwrap();
 }
 

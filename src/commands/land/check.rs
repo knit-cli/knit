@@ -259,9 +259,17 @@ pub(crate) fn assess_landing_readiness(
             .map(|pr| (pr, true))
             .ok_or(error),
     };
-    let (pr, rewritten) = match viewed.and_then(|(pr, rewritten)| {
-        providers::settle_mergeability(forge.as_ref(), &target, publication_url, &repo.id, pr)
-            .map(|pr| (pr, rewritten))
+    // A re-read failing while mergeability settles leaves the first reading,
+    // which still reports mergeability as being computed.
+    let (pr, rewritten) = match viewed.map(|(pr, rewritten)| {
+        let settled = providers::settle_mergeability(
+            forge.as_ref(),
+            &target,
+            publication_url,
+            &repo.id,
+            pr.clone(),
+        );
+        (settled.unwrap_or(pr), rewritten)
     }) {
         Ok(viewed) => viewed,
         Err(error) => {
