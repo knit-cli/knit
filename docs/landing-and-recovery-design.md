@@ -105,7 +105,7 @@ On failure:
 
 1. Stop scheduling new forward work; cancel running work where supported.
 2. Reconcile in-flight operations and wait for quiescence. Recovery must not race an unfinished deployment or external workflow.
-3. Instantiate the recovery plan from actual effect receipts, including partially applied or uncertain failed operations. Use a provider probe to resolve uncertainty; require intervention if it cannot be resolved.
+3. Instantiate the recovery plan from actual effect receipts, including partially applied or uncertain failed operations. Use a provider probe to resolve uncertainty; require intervention if it cannot be resolved. Built-in merge steps carry their own probe: the review's state and merged head, or the target branch tip. Intervention is recorded with `knit land resume --mark STEP=applied|absent`, and recovery refuses to start, changing nothing, while any step it would undo is undecidable.
 4. Compensate in reverse dependency order. A failed, manual, or uncertain dependent inverse blocks prerequisite compensation while independent recovery branches may continue. Use an alternative order only if the reviewed recovery graph supplies a stronger service-specific order. Run independent restoration branches concurrently only when their locks and compatibility allow it.
 5. Verify the captured deployment identities and health. Record partial failure honestly and permit recovery retry from its own receipts.
 

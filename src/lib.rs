@@ -467,6 +467,7 @@ pub fn run(cli: Cli) -> Result<()> {
             land_runs,
             all,
             force,
+            leftovers,
         } => commands::clean_generated(
             plans,
             worktrees,
@@ -475,6 +476,7 @@ pub fn run(cli: Cli) -> Result<()> {
             land_runs,
             all,
             force,
+            leftovers,
         ),
         Commands::Status { json } => commands::show_status(json),
         Commands::Diff {
@@ -957,6 +959,7 @@ pub fn run(cli: Cli) -> Result<()> {
                 Some(LandCommand::Resume {
                     acknowledge,
                     note,
+                    mark,
                     json,
                     run,
                     remote,
@@ -983,6 +986,7 @@ pub fn run(cli: Cli) -> Result<()> {
                         no_tag,
                         &acknowledge,
                         note.as_deref(),
+                        &mark,
                         json,
                     )
                 }

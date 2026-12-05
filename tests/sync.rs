@@ -2018,7 +2018,9 @@ fn pull_walks_sync_remotes_past_unreachable_one() {
     knit(&workspace, ["remote", "add", "live", &live_url]);
     let env = [("KNIT_REMOTE_TOKEN", "test-token")];
 
-    let report = knit_with_env(&workspace, ["pull", "--main", "--bundles"], &env);
+    // The fixture checkout has no upstream, so its pull fails and the run
+    // exits non-zero after reporting everything else.
+    let report = knit_fails_with_env(&workspace, ["pull", "--main", "--bundles"], &env);
     assert!(report.contains("remote dead unavailable"), "{report}");
     assert!(report.contains("Current checkouts:"), "{report}");
     assert!(report.contains("feature-one"), "{report}");
@@ -2047,7 +2049,9 @@ fn pull_continues_when_every_sync_remote_is_unreachable() {
     let env = [("KNIT_REMOTE_TOKEN", "test-token")];
 
     // The offline remote is reported, and the git side still runs.
-    let report = knit_with_env(&workspace, ["pull", "--main", "--bundles"], &env);
+    // The fixture checkout has no upstream, so its pull fails and the run
+    // exits non-zero after reporting everything else.
+    let report = knit_fails_with_env(&workspace, ["pull", "--main", "--bundles"], &env);
     assert!(report.contains("No sync remote reachable"), "{report}");
     assert!(report.contains("Current checkouts:"), "{report}");
     assert!(report.contains("no sync remote available"), "{report}");
@@ -2625,8 +2629,9 @@ fn sync_pull_terminal_landing_archives_existing_bundle_and_preserves_dirty_workt
     assert_eq!(original["projectId"], "demo");
     // An automatic sweep must yield to an authoring operation on this bundle.
     let lock_path = workspace.join(".knit/locks/remote-landing.lock");
-    fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
-    fs::write(&lock_path, std::process::id().to_string()).unwrap();
+    let held = hold_knit_lock(&lock_path);
+    let mut locked_env = env.to_vec();
+    locked_env.push(("KNIT_LOCK_WAIT_SECONDS", "1"));
     let before_locked_pull = fs::read(&artifact_path).unwrap();
     let blocked = knit_fails_with_env(
         &workspace,
@@ -2640,9 +2645,9 @@ fn sync_pull_terminal_landing_archives_existing_bundle_and_preserves_dirty_workt
             "--remote",
             "hosted",
         ],
-        &env,
+        &locked_env,
     );
-    assert!(blocked.contains("Another Knit process"), "{blocked}");
+    assert!(blocked.contains("Gave up after 1s"), "{blocked}");
     assert_eq!(fs::read(&artifact_path).unwrap(), before_locked_pull);
     assert_eq!(
         fs::read_to_string(feature.join("app.txt")).unwrap(),
@@ -2653,7 +2658,7 @@ fn sync_pull_terminal_landing_archives_existing_bundle_and_preserves_dirty_workt
         "untracked local notes"
     );
     assert!(lock_path.exists());
-    fs::remove_file(&lock_path).unwrap();
+    drop(held);
 
     let output = knit_with_env(
         &workspace,
@@ -3537,7 +3542,7 @@ fn push_bounds_how_many_repos_are_pushed_at_once() {
     assert_eq!(push.matches(": pushed ").count(), 5, "{push}");
     assert!(push.contains("(5/5)"), "{push}");
     let peak = read_counter(&probe, "peak");
-    assert!((1..=2).contains(&peak), "peak concurrency was {peak}");
+    assert_eq!(peak, 2, "peak concurrency was {peak}");
     for (name, remote) in names.iter().zip(remotes) {
         let feature = workspace.join(format!(".knit/worktrees/venue-capacity/{name}"));
         assert_eq!(

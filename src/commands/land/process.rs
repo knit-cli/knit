@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{self, Read, Write};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -16,10 +17,13 @@ use std::time::{Duration, Instant};
 
 pub(crate) const DEFAULT_COMMAND_TIMEOUT_SECONDS: u64 = 30 * 60;
 const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
+/// How much of a command's output a run file keeps; the rest is in its log.
+pub(super) const RECORDED_OUTPUT_BYTES: usize = 64 * 1024;
 const WAIT_INTERVAL: Duration = Duration::from_millis(50);
 const TERMINATION_GRACE: Duration = Duration::from_secs(2);
 const TRUNCATION_NOTICE: &[u8] = b"[... earlier output truncated by Knit ...]\n";
 static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
+static EXECUTING: AtomicBool = AtomicBool::new(false);
 static ACTIVE_CHILDREN: OnceLock<Mutex<BTreeSet<u32>>> = OnceLock::new();
 static CANCELLATION_HANDLER: OnceLock<std::result::Result<(), String>> = OnceLock::new();
 
@@ -34,6 +38,7 @@ pub(super) struct StreamedCommandOutput {
 pub(super) fn begin_execution() -> Result<()> {
     ensure_cancellation_handler()?;
     CANCEL_REQUESTED.store(false, Ordering::SeqCst);
+    EXECUTING.store(true, Ordering::SeqCst);
     Ok(())
 }
 
@@ -41,9 +46,15 @@ pub(super) fn cancellation_requested() -> bool {
     CANCEL_REQUESTED.load(Ordering::SeqCst)
 }
 
-fn ensure_cancellation_handler() -> Result<()> {
+pub(crate) fn ensure_cancellation_handler() -> Result<()> {
     let installed = CANCELLATION_HANDLER.get_or_init(|| {
         ctrlc::set_handler(|| {
+            // Outside a landing run nothing waits for the cancellation flag,
+            // so stop the registered children and exit as Ctrl-C would.
+            if !EXECUTING.load(Ordering::SeqCst) {
+                terminate_active_children(true);
+                std::process::exit(130);
+            }
             let force = CANCEL_REQUESTED.swap(true, Ordering::SeqCst);
             terminate_active_children(force);
         })
@@ -59,16 +70,40 @@ pub(super) fn run_streamed(
     command: &mut Command,
     timeout_seconds: Option<u64>,
 ) -> Result<StreamedCommandOutput> {
-    run_with_output(command, timeout_seconds, false, false, &[], true, false)
+    run_with_output(command, timeout_seconds, false, false, &[], true, None)
 }
 
-// Preserve v2's process-group/quiescence semantics while changing only where
-// its previously captured output is displayed. Legacy streaming is unchanged.
-pub(super) fn run_streamed_managed(
+/// [`run_streamed`] that also writes the complete stdout and stderr to `logs`.
+pub(super) fn run_streamed_logged(
     command: &mut Command,
     timeout_seconds: Option<u64>,
+    logs: [&Path; 2],
 ) -> Result<StreamedCommandOutput> {
-    run_with_output(command, timeout_seconds, false, false, &[], true, true)
+    run_with_output(
+        command,
+        timeout_seconds,
+        false,
+        false,
+        &[],
+        true,
+        Some(logs),
+    )
+}
+
+/// The last `limit` bytes of `text`, marked as truncated when shortened.
+pub(super) fn tail(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let mut start = text.len() - limit;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(TRUNCATION_NOTICE),
+        &text[start..]
+    )
 }
 
 pub(super) fn run_streamed_redacted(
@@ -84,7 +119,7 @@ pub(super) fn run_streamed_redacted(
         false,
         secrets,
         !cleanup,
-        true,
+        None,
     )
 }
 
@@ -92,14 +127,14 @@ pub(super) fn run_captured(
     command: &mut Command,
     timeout_seconds: Option<u64>,
 ) -> Result<StreamedCommandOutput> {
-    run_with_output(command, timeout_seconds, true, false, &[], true, true)
+    run_with_output(command, timeout_seconds, true, false, &[], true, None)
 }
 
 pub(super) fn run_attached(
     command: &mut Command,
     timeout_seconds: Option<u64>,
 ) -> Result<StreamedCommandOutput> {
-    run_with_output(command, timeout_seconds, false, true, &[], true, true)
+    run_with_output(command, timeout_seconds, false, true, &[], true, None)
 }
 
 fn run_with_output(
@@ -109,22 +144,24 @@ fn run_with_output(
     attached: bool,
     secrets: &[String],
     respect_cancellation: bool,
-    managed: bool,
+    logs: Option<[&Path; 2]>,
 ) -> Result<StreamedCommandOutput> {
     ensure_cancellation_handler()?;
-    if managed && respect_cancellation && cancellation_requested() {
+    let [stdout_log, stderr_log] = match logs {
+        Some([stdout, stderr]) => [Some(private_file(stdout)?), Some(private_file(stderr)?)],
+        None => [None, None],
+    };
+    if respect_cancellation && cancellation_requested() {
         anyhow::bail!("landing cancelled before spawning command");
     }
     let timeout_seconds = timeout_seconds.unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECONDS);
     #[cfg(unix)]
-    if managed {
+    {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
     let stdout_to_stderr = crate::output::human_lines_to_stderr();
-    if managed {
-        super::ownership::spawning()?;
-    }
+    super::ownership::spawning()?;
     let spawned = command
         .stdin(if attached {
             Stdio::inherit()
@@ -145,11 +182,9 @@ fn run_with_output(
         })
         .spawn()
         .context("failed to spawn command");
-    if managed {
-        // A failed write leaves the record mid-spawn, which only keeps a
-        // crash's locks held.
-        let _ = super::ownership::spawned(spawned.as_ref().ok().map(Child::id));
-    }
+    // A failed write leaves the record mid-spawn, which only keeps a crash's
+    // locks held.
+    let _ = super::ownership::spawned(spawned.as_ref().ok().map(Child::id));
     let mut child = spawned?;
     #[cfg(unix)]
     let _foreground = if attached {
@@ -171,11 +206,11 @@ fn run_with_output(
     let stdout_reader = stdout.map(|stdout| {
         thread::spawn(move || {
             if quiet {
-                tee_redacted(stdout, io::sink(), &stdout_secrets)
+                tee_redacted(stdout, io::sink(), stdout_log, &stdout_secrets)
             } else if stdout_to_stderr {
-                tee_redacted(stdout, io::stderr(), &stdout_secrets)
+                tee_redacted(stdout, io::stderr(), stdout_log, &stdout_secrets)
             } else {
-                tee_redacted(stdout, io::stdout(), &stdout_secrets)
+                tee_redacted(stdout, io::stdout(), stdout_log, &stdout_secrets)
             }
         })
     });
@@ -183,7 +218,7 @@ fn run_with_output(
         thread::spawn(move || {
             // Capture adapters return private JSON on stdout; their diagnostic
             // stderr is still live so a long capture operation is observable.
-            tee_redacted(stderr, io::stderr(), &stderr_secrets)
+            tee_redacted(stderr, io::stderr(), stderr_log, &stderr_secrets)
         })
     });
 
@@ -209,10 +244,10 @@ fn run_with_output(
         thread::sleep(WAIT_INTERVAL);
     };
 
-    // Machine adapters must quiesce descendants even when a shell exits after
-    // launching background children. Their private group is never reused.
+    // Descendants must quiesce even when a shell exits after launching
+    // background children. The private group is never reused.
     #[cfg(unix)]
-    if managed {
+    {
         let group = -(child.id() as i32);
         unsafe {
             libc::kill(group, libc::SIGTERM);
@@ -284,12 +319,12 @@ impl Drop for ForegroundTerminal {
     }
 }
 
-struct ActiveChild {
+pub(crate) struct ActiveChild {
     pid: u32,
 }
 
 impl ActiveChild {
-    fn register(pid: u32) -> Self {
+    pub(crate) fn register(pid: u32) -> Self {
         active_children()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -336,7 +371,24 @@ fn join_reader(
         .with_context(|| format!("failed to read command {stream_name}"))
 }
 
-fn tee_and_capture<R: Read, W: Write>(mut reader: R, mut live: W) -> io::Result<String> {
+fn private_file(path: &Path) -> Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(path)
+        .with_context(|| format!("failed to create command log {}", path.display()))
+}
+
+fn tee_and_capture<R: Read, W: Write>(
+    mut reader: R,
+    mut live: W,
+    mut log: Option<std::fs::File>,
+) -> io::Result<String> {
     let mut capture = BoundedCapture::new(MAX_CAPTURE_BYTES);
     let mut buffer = [0_u8; 8192];
     let mut live_open = true;
@@ -347,6 +399,13 @@ fn tee_and_capture<R: Read, W: Write>(mut reader: R, mut live: W) -> io::Result<
         }
         let chunk = &buffer[..read];
         capture.push(chunk);
+        // A full disk loses the rest of the log, never the command's output.
+        if log
+            .as_mut()
+            .is_some_and(|file| file.write_all(chunk).is_err())
+        {
+            log = None;
+        }
         if live_open && live.write_all(chunk).and_then(|_| live.flush()).is_err() {
             // A closed UI/terminal stream must not stop us draining the child
             // pipe; doing so could deadlock a verbose deployment.
@@ -358,9 +417,14 @@ fn tee_and_capture<R: Read, W: Write>(mut reader: R, mut live: W) -> io::Result<
 
 // Hold only suffixes that could be the start of a secret. This handles tokens
 // split across pipe reads without delaying ordinary output until a newline.
-fn tee_redacted<R: Read, W: Write>(reader: R, live: W, secrets: &[String]) -> io::Result<String> {
+fn tee_redacted<R: Read, W: Write>(
+    reader: R,
+    live: W,
+    log: Option<std::fs::File>,
+    secrets: &[String],
+) -> io::Result<String> {
     if secrets.is_empty() {
-        return tee_and_capture(reader, live);
+        return tee_and_capture(reader, live, log);
     }
     let reader = RedactedReader {
         reader,
@@ -369,7 +433,7 @@ fn tee_redacted<R: Read, W: Write>(reader: R, live: W, secrets: &[String]) -> io
         ready: VecDeque::new(),
         eof: false,
     };
-    tee_and_capture(reader, live)
+    tee_and_capture(reader, live, log)
 }
 
 struct RedactedReader<'a, R> {
@@ -477,7 +541,7 @@ impl BoundedCapture {
     }
 }
 
-fn terminate_process_tree(child: &mut Child) -> Result<()> {
+pub(crate) fn terminate_process_tree(child: &mut Child) -> Result<()> {
     #[cfg(unix)]
     let descendants = unix_descendants(child.id());
     #[cfg(unix)]
@@ -606,7 +670,8 @@ mod tests {
         }
         let mut live = Vec::new();
         let input = Chunks([b"before tok".to_vec(), b"en-value after\n".to_vec()].into());
-        let captured = super::tee_redacted(input, &mut live, &["token-value".into()]).unwrap();
+        let captured =
+            super::tee_redacted(input, &mut live, None, &["token-value".into()]).unwrap();
         assert_eq!(captured, "before [REDACTED] after\n");
         assert_eq!(live, captured.as_bytes());
     }
@@ -659,6 +724,17 @@ mod tests {
         let _ = std::fs::remove_file(pid_file);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_background_child_holding_stdout_does_not_outlive_the_command() {
+        let started = Instant::now();
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30 & echo x"]);
+        let output = run_streamed(&mut command, Some(1)).unwrap();
+        assert_eq!(output.stdout, "x\n");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
     #[test]
     fn tee_keeps_capturing_after_the_live_writer_closes() {
         struct ClosedWriter;
@@ -671,7 +747,7 @@ mod tests {
             }
         }
 
-        let output = tee_and_capture(&b"complete output"[..], ClosedWriter).unwrap();
+        let output = tee_and_capture(&b"complete output"[..], ClosedWriter, None).unwrap();
         assert_eq!(output, "complete output");
     }
 }

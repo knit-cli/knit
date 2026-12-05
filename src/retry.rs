@@ -114,12 +114,20 @@ fn base_delay() -> Result<Duration> {
     )?))
 }
 
-/// How long one `git push` may run before Knit kills it.
-pub fn git_push_timeout() -> Result<Duration> {
+pub const GIT_NETWORK_TIMEOUT: &str = "KNIT_GIT_NETWORK_TIMEOUT";
+
+/// How long one git command that talks to a remote may run before Knit kills
+/// it. `KNIT_GIT_PUSH_TIMEOUT`, its name from when only pushes had one, still works.
+pub fn git_network_timeout() -> Result<Duration> {
+    let name = if std::env::var_os(GIT_NETWORK_TIMEOUT).is_none()
+        && std::env::var_os("KNIT_GIT_PUSH_TIMEOUT").is_some()
+    {
+        "KNIT_GIT_PUSH_TIMEOUT"
+    } else {
+        GIT_NETWORK_TIMEOUT
+    };
     Ok(Duration::from_secs(crate::parallel::env_number(
-        "KNIT_GIT_PUSH_TIMEOUT",
-        300,
-        false,
+        name, 300, false,
     )?))
 }
 
@@ -177,7 +185,7 @@ fn retry_with<T>(
 fn wait_clause(delay: Duration) -> String {
     if delay.is_zero() {
         String::new()
-    } else if delay.as_millis() % 1000 == 0 {
+    } else if delay.as_millis().is_multiple_of(1000) {
         format!(", waiting {}s", delay.as_secs())
     } else {
         format!(", waiting {}ms", delay.as_millis())

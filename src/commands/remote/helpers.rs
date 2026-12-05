@@ -12,7 +12,7 @@ use crate::model::KnitRemote;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::process::Command;
+use std::path::Path;
 
 const HELPER_MARKER: &str = " git-credential --remote ";
 const FORGE_CREDENTIAL_SCOPE: &str = "forge:credential";
@@ -169,7 +169,7 @@ fn converge(desired_by_host: &BTreeMap<String, String>, scope: RemoveScope) -> R
 }
 
 fn read_helper_entries() -> Result<BTreeMap<String, Vec<String>>> {
-    let output = Command::new("git")
+    let output = crate::git::git_command(Path::new("."))
         .args([
             "config",
             "--global",
@@ -208,7 +208,7 @@ fn read_helper_entries() -> Result<BTreeMap<String, Vec<String>>> {
 }
 
 fn git_config(args: &[&str]) -> Result<()> {
-    let output = Command::new("git")
+    let output = crate::git::git_command(Path::new("."))
         .arg("config")
         .arg("--global")
         .args(args)

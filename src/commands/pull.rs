@@ -74,38 +74,32 @@ pub fn pull_repos(
 
     preflight_clean(&targets, force)?;
 
-    let results: Vec<(String, Result<PullOutcome>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = targets
-            .iter()
-            .map(|target| {
-                let repo_id = target.repo_id.clone();
-                scope.spawn(move || (repo_id, run_pull_target(target, rebase)))
-            })
-            .collect();
-
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("pull worker thread panicked"))
-            .collect()
-    });
+    let mut failures = Vec::new();
+    let results = crate::parallel::fan_out(
+        &targets,
+        crate::parallel::git_jobs()?,
+        |target| target.repo_id.clone(),
+        |target| run_pull_target(target, rebase),
+        |target, result| match result {
+            Ok(outcome) => print_pull_summary(&target.repo_id, &outcome.before, &outcome.after),
+            Err(error) => {
+                println!(
+                    "{}: {}",
+                    out::repo(&target.repo_id),
+                    out::danger("pull failed")
+                );
+                failures.push(format!("{}: {error:#}", target.repo_id));
+            }
+        },
+    );
 
     let mut bundle_changed = false;
-    let mut failures = Vec::new();
-    for (repo_id, result) in results {
-        match result {
-            Ok(outcome) => {
-                print_pull_summary(&repo_id, &outcome.before, &outcome.after);
-                if !feature {
-                    let repo = &mut active.bundle.repos[outcome.repo_index];
-                    if repo.base_sha.as_deref() != Some(outcome.after.as_str()) {
-                        repo.base_sha = Some(outcome.after);
-                        bundle_changed = true;
-                    }
-                }
-            }
-            Err(error) => {
-                println!("{}: {}", out::repo(&repo_id), out::danger("pull failed"));
-                failures.push(format!("{repo_id}: {error:#}"));
+    for outcome in results.into_iter().flatten() {
+        if !feature {
+            let repo = &mut active.bundle.repos[outcome.repo_index];
+            if repo.base_sha.as_deref() != Some(outcome.after.as_str()) {
+                repo.base_sha = Some(outcome.after);
+                bundle_changed = true;
             }
         }
     }
@@ -246,7 +240,7 @@ fn preflight_clean(targets: &[PullTarget], force: bool) -> Result<()> {
 
     let mut dirty = Vec::new();
     for target in targets {
-        let status = git_output(&target.cwd, ["status", "--short"])
+        let status = git_output(&target.cwd, ["--no-optional-locks", "status", "--short"])
             .with_context(|| format!("{}: failed to inspect status", target.repo_id))?;
         if !status.trim().is_empty() {
             dirty.push(format!(
@@ -372,7 +366,7 @@ impl RepoGate {
     fn mutex_for(&self, path: &Path) -> Arc<Mutex<()>> {
         self.locks
             .lock()
-            .unwrap()
+            .unwrap_or_else(|error| error.into_inner())
             .entry(path.to_path_buf())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
@@ -386,7 +380,10 @@ impl RepoGate {
         ordered.sort();
         ordered.dedup();
         let arcs: Vec<Arc<Mutex<()>>> = ordered.iter().map(|path| self.mutex_for(path)).collect();
-        let _guards: Vec<_> = arcs.iter().map(|arc| arc.lock().unwrap()).collect();
+        let _guards: Vec<_> = arcs
+            .iter()
+            .map(|arc| arc.lock().unwrap_or_else(|error| error.into_inner()))
+            .collect();
         op()
     }
 }
@@ -444,79 +441,96 @@ fn aggregate_pull(
         .collect();
 
     let gate = RepoGate::default();
-    let mut base_results: Vec<(String, Outcome)> = Vec::new();
-    let mut current_results: Vec<(String, Outcome)> = Vec::new();
-    let mut bundle_results: Vec<(String, Outcome)> = Vec::new();
+    let mut totals = Totals::default();
+    let mut failed_sections = Vec::new();
 
-    std::thread::scope(|scope| {
-        let base_handles: Vec<_> = base_repos
-            .iter()
-            .map(|repo| {
-                let gate = &gate;
-                scope.spawn(move || {
-                    let path = PathBuf::from(&repo.path);
-                    let outcome = gate.lock_all(std::slice::from_ref(&path), || pull_base(repo));
-                    (repo.id.clone(), outcome)
+    if !base_repos.is_empty() {
+        println!("{}", out::heading("Base branches:"));
+        let outcomes = run_section(
+            &base_repos,
+            |repo| repo.id.clone(),
+            |repo| {
+                let path = PathBuf::from(&repo.path);
+                gate.lock_all(std::slice::from_ref(&path), || pull_base(repo))
+            },
+        )?;
+        totals.add_section(&outcomes, "configured base branches", &mut failed_sections);
+    }
+    if !current_repos.is_empty() {
+        println!("{}", out::heading("Current checkouts:"));
+        let outcomes = run_section(
+            &current_repos,
+            |(id, _)| id.clone(),
+            |(_, path)| {
+                gate.lock_all(std::slice::from_ref(path), || {
+                    pull_path(path, rebase, force)
                 })
+            },
+        )?;
+        totals.add_section(&outcomes, "source checkouts", &mut failed_sections);
+    }
+    if !bundle_ids.is_empty() {
+        println!("{}", out::heading("Bundles:"));
+        let outcomes = run_section(&bundle_ids, Clone::clone, |id| {
+            let paths = bundle_repo_paths.get(id).cloned().unwrap_or_default();
+            // The workspace's pointed-at bundle gets the deep refresh:
+            // missing worktrees are materialized so `knit fetch` +
+            // `knit switch` + `knit pull` yields a usable checkout. Other
+            // open bundles only refresh checkouts they already have.
+            let materialize = config.active_bundle.as_deref() == Some(id.as_str());
+            gate.lock_all(&paths, || {
+                pull_one_bundle(&root, remote_context.as_ref(), id, merge, materialize)
             })
-            .collect();
+        })?;
+        totals.add_section(&outcomes, "bundles", &mut failed_sections);
+    }
 
-        let current_handles: Vec<_> = current_repos
-            .iter()
-            .map(|(id, path)| {
-                let gate = &gate;
-                scope.spawn(move || {
-                    let outcome = gate.lock_all(std::slice::from_ref(path), || {
-                        pull_path(path, rebase, force)
-                    });
-                    (id.clone(), outcome)
-                })
-            })
-            .collect();
-
-        let bundle_handles: Vec<_> = bundle_ids
-            .iter()
-            .map(|id| {
-                let gate = &gate;
-                let context = remote_context.as_ref();
-                let root = root.as_path();
-                let paths = bundle_repo_paths.get(id).cloned().unwrap_or_default();
-                // The workspace's pointed-at bundle gets the deep refresh:
-                // missing worktrees are materialized so `knit fetch` +
-                // `knit switch` + `knit pull` yields a usable checkout. Other
-                // open bundles only refresh checkouts they already have.
-                let materialize = config.active_bundle.as_deref() == Some(id.as_str());
-                scope.spawn(move || {
-                    let outcome = gate.lock_all(&paths, || {
-                        pull_one_bundle(root, context, id, merge, materialize)
-                    });
-                    (id.clone(), outcome)
-                })
-            })
-            .collect();
-
-        base_results = base_handles
-            .into_iter()
-            .map(|handle| handle.join().unwrap())
-            .collect();
-        current_results = current_handles
-            .into_iter()
-            .map(|handle| handle.join().unwrap())
-            .collect();
-        bundle_results = bundle_handles
-            .into_iter()
-            .map(|handle| handle.join().unwrap())
-            .collect();
-    });
-
-    report(&base_results, &current_results, &bundle_results);
-    if base_results
-        .iter()
-        .any(|(_, outcome)| matches!(outcome, Outcome::Failed(_)))
-    {
-        bail!("one or more configured base branches could not be updated");
+    if totals.total() == 0 {
+        println!("{}", out::muted("Nothing to pull."));
+        return Ok(());
+    }
+    println!(
+        "{} {} advanced, {} unchanged, {} synced, {} refreshed, {} skipped, {} failed",
+        out::heading("Pulled:"),
+        totals.advanced,
+        totals.unchanged,
+        totals.synced,
+        totals.refreshed,
+        totals.skipped,
+        totals.failed
+    );
+    if totals.failed > 0 {
+        bail!(
+            "{} of {} could not be updated ({}); the others were updated. Fix the failures listed above and run `knit pull` again.",
+            totals.failed,
+            totals.total(),
+            failed_sections.join(", ")
+        );
     }
     Ok(())
+}
+
+/// Pull every item of one section in parallel, printing each line as it
+/// finishes. Outcomes come back in input order.
+fn run_section<J: Sync>(
+    jobs: &[J],
+    label: impl Fn(&J) -> String,
+    pull: impl Fn(&J) -> Outcome + Sync,
+) -> Result<Vec<Outcome>> {
+    let results = crate::parallel::fan_out(
+        jobs,
+        crate::parallel::git_jobs()?,
+        &label,
+        |job| Ok(pull(job)),
+        |job, result| match result {
+            Ok(outcome) => print_outcome(&label(job), outcome),
+            Err(error) => print_outcome(&label(job), &Outcome::Failed(condense(error))),
+        },
+    );
+    Ok(results
+        .into_iter()
+        .map(|result| result.unwrap_or_else(|error| Outcome::Failed(condense(&error))))
+        .collect())
 }
 
 fn pull_base(repo: &ProjectRepoEntry) -> Outcome {
@@ -544,7 +558,7 @@ fn pull_path(cwd: &Path, rebase: bool, force: bool) -> Outcome {
         return Outcome::Failed("source path does not exist".to_string());
     }
     if !force {
-        match git_output(cwd, ["status", "--short"]) {
+        match git_output(cwd, ["--no-optional-locks", "status", "--short"]) {
             Ok(status) if !status.trim().is_empty() => {
                 return Outcome::Skipped("uncommitted changes".to_string())
             }
@@ -620,49 +634,6 @@ fn condense(error: &anyhow::Error) -> String {
         .join("; ")
 }
 
-fn report(
-    base_results: &[(String, Outcome)],
-    current_results: &[(String, Outcome)],
-    bundle_results: &[(String, Outcome)],
-) {
-    let mut totals = Totals::default();
-    if !base_results.is_empty() {
-        println!("{}", out::heading("Base branches:"));
-        for (id, outcome) in base_results {
-            print_outcome(id, outcome);
-            totals.add(outcome);
-        }
-    }
-    if !current_results.is_empty() {
-        println!("{}", out::heading("Current checkouts:"));
-        for (id, outcome) in current_results {
-            print_outcome(id, outcome);
-            totals.add(outcome);
-        }
-    }
-    if !bundle_results.is_empty() {
-        println!("{}", out::heading("Bundles:"));
-        for (id, outcome) in bundle_results {
-            print_outcome(id, outcome);
-            totals.add(outcome);
-        }
-    }
-    if base_results.is_empty() && current_results.is_empty() && bundle_results.is_empty() {
-        println!("{}", out::muted("Nothing to pull."));
-        return;
-    }
-    println!(
-        "{} {} advanced, {} unchanged, {} synced, {} refreshed, {} skipped, {} failed",
-        out::heading("Pulled:"),
-        totals.advanced,
-        totals.unchanged,
-        totals.synced,
-        totals.refreshed,
-        totals.skipped,
-        totals.failed
-    );
-}
-
 #[derive(Default)]
 struct Totals {
     advanced: usize,
@@ -683,6 +654,21 @@ impl Totals {
             Outcome::Skipped(_) => self.skipped += 1,
             Outcome::Failed(_) => self.failed += 1,
         }
+    }
+
+    fn add_section(&mut self, outcomes: &[Outcome], section: &str, failed: &mut Vec<String>) {
+        outcomes.iter().for_each(|outcome| self.add(outcome));
+        let count = outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, Outcome::Failed(_)))
+            .count();
+        if count > 0 {
+            failed.push(format!("{count} {section}"));
+        }
+    }
+
+    fn total(&self) -> usize {
+        self.advanced + self.unchanged + self.synced + self.refreshed + self.skipped + self.failed
     }
 }
 

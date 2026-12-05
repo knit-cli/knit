@@ -220,6 +220,27 @@
           "intentAt": {
             "type": "string"
           },
+          "needsDecision": {
+            "type": "string"
+          },
+          "operatorMark": {
+            "type": "object",
+            "required": [
+              "state",
+              "at"
+            ],
+            "properties": {
+              "state": {
+                "enum": [
+                  "applied",
+                  "absent"
+                ]
+              },
+              "at": {
+                "type": "string"
+              }
+            }
+          },
           "error": {
             "type": "string"
           },

@@ -1318,12 +1318,17 @@ fn clean_archived_prunes_stale_registrations_and_sweeps_container_leftovers() {
     fs::create_dir_all(&notes).unwrap();
     fs::write(notes.join("PORT-REPORT.md"), "findings\n").unwrap();
 
-    // Without --force the stale registration is pruned but the stray files
-    // are preserved and named.
+    // The stale registration is pruned but the stray files are preserved and
+    // named, with the command that removes them.
     let cleaned = knit(&workspace, ["clean", "--archived", "--worktrees"]);
     assert!(cleaned.contains("worktree already missing"));
-    assert!(cleaned.contains("stray files preserved"));
-    assert!(cleaned.contains("notes"));
+    assert!(cleaned.contains("leftover directory kept"), "{cleaned}");
+    assert!(cleaned.contains(&notes.display().to_string()), "{cleaned}");
+    assert!(cleaned.contains("(1 file, 9 B)"), "{cleaned}");
+    assert!(
+        cleaned.contains("knit clean --archived --worktrees --leftovers"),
+        "{cleaned}"
+    );
     assert!(!git(&backend, ["worktree", "list", "--porcelain"]).contains("prunable"));
     assert!(notes.join("PORT-REPORT.md").exists());
     let bundle: Value = serde_json::from_str(
@@ -1332,13 +1337,90 @@ fn clean_archived_prunes_stale_registrations_and_sweeps_container_leftovers() {
     .unwrap();
     assert!(bundle["repos"][0]["worktreePath"].is_null());
 
-    // --force discards the stray files and the container with them.
-    let forced = knit(
+    // --force is about checkouts; it does not discard stray files.
+    knit(
         &workspace,
         ["clean", "--archived", "--worktrees", "--force"],
     );
-    assert!(forced.contains("removed stray files"));
+    assert!(notes.join("PORT-REPORT.md").exists());
+
+    // --leftovers discards the stray files and the container with them.
+    let swept = knit(
+        &workspace,
+        ["clean", "--archived", "--worktrees", "--leftovers"],
+    );
+    assert!(swept.contains("removed leftover directory"), "{swept}");
     assert!(!container.exists());
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn clean_archived_leftovers_never_touch_real_checkouts() {
+    let root = unique_temp_dir();
+    let backend = root.join("backend");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    init_repo(&backend, "backend");
+    let worktrees = workspace.join(".knit/worktrees");
+
+    // A finished bundle whose recorded checkout lost its `.git` but kept files.
+    knit(&workspace, ["bundle", "lost git"]);
+    knit(&workspace, ["bundle", "add", backend.to_str().unwrap()]);
+    let lost = worktrees.join("lost-git/backend");
+    knit(
+        &workspace,
+        ["bundle", "archive", "lost-git", "--keep-worktrees"],
+    );
+    fs::remove_file(lost.join(".git")).unwrap();
+    fs::write(lost.join("build.log"), "output\n").unwrap();
+
+    // Another finished bundle with a dirty real checkout.
+    knit(&workspace, ["bundle", "dirty kept"]);
+    knit(&workspace, ["bundle", "add", backend.to_str().unwrap()]);
+    let dirty = worktrees.join("dirty-kept/backend");
+    knit(
+        &workspace,
+        ["bundle", "archive", "dirty-kept", "--keep-worktrees"],
+    );
+    append_line(&dirty.join("app.txt"), "uncommitted");
+
+    // What a deleted bundle left: an empty directory in a container with no artifact.
+    let deleted = worktrees.join("deleted-bundle");
+    fs::create_dir_all(deleted.join("backend/empty")).unwrap();
+
+    let cleaned = knit_fails(&workspace, ["clean", "--archived", "--worktrees"]);
+    assert!(lost.join("build.log").exists(), "{cleaned}");
+    assert!(cleaned.contains(&lost.display().to_string()), "{cleaned}");
+    assert!(cleaned.contains("(2 files, 15 B)"), "{cleaned}");
+    assert!(
+        cleaned.contains("knit clean --archived --worktrees --leftovers"),
+        "{cleaned}"
+    );
+    assert!(
+        cleaned.contains("removed empty leftover directory"),
+        "{cleaned}"
+    );
+    assert!(!deleted.exists(), "{cleaned}");
+
+    let swept = knit_fails(
+        &workspace,
+        ["clean", "--archived", "--worktrees", "--leftovers"],
+    );
+    assert!(
+        swept.contains("contains modified or untracked files"),
+        "{swept}"
+    );
+    assert!(!worktrees.join("lost-git").exists(), "{swept}");
+    assert!(
+        fs::read_to_string(dirty.join("app.txt"))
+            .unwrap()
+            .contains("uncommitted"),
+        "{swept}"
+    );
+
+    let refused = knit_fails(&workspace, ["clean", "--worktrees", "--leftovers"]);
+    assert!(refused.contains("--leftovers only applies"), "{refused}");
 
     fs::remove_dir_all(root).unwrap();
 }
@@ -1459,10 +1541,17 @@ fn clean_finishes_a_worktree_removal_git_could_not_complete() {
     let scan = knit(&workspace, ["bundle", "prune", "--no-refresh"]);
     assert!(scan.contains("Finished bundles with worktrees still on disk"));
 
-    // The archived bundle still records the checkout, so cleanup finishes
-    // the removal git started instead of failing on "not a working tree".
+    // A later run cannot tell those files from work nothing else records, so
+    // it names the directory instead of failing on "not a working tree", and
+    // removes it only when asked to.
     let cleaned = knit(&workspace, ["clean", "--archived", "--worktrees"]);
-    assert!(cleaned.contains("removed"), "{cleaned}");
+    assert!(cleaned.contains("leftover directory kept"), "{cleaned}");
+    assert!(feature.join(".vite/deps/chunk.js").exists());
+    let cleaned = knit(
+        &workspace,
+        ["clean", "--archived", "--worktrees", "--leftovers"],
+    );
+    assert!(cleaned.contains("removed leftover directory"), "{cleaned}");
     assert!(!feature.exists());
     assert!(!container.exists());
     let rescan = knit(&workspace, ["bundle", "prune", "--no-refresh"]);

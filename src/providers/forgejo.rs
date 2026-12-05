@@ -13,30 +13,12 @@ const CLI: &str = "tea";
 /// One native API attempt finishes or fails within this. ureq applies it to
 /// the socket; `send_for_text` holds the whole exchange to it on the clock.
 const API_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-const LIST_FIELDS: &str = "index,state,title,head,base,url";
 
 /// Codeberg / Forgejo / Gitea adapter, backed by the `tea` CLI.
 ///
-/// `tea` exposes pull requests; its `--output json` keys vary across versions, so
-/// the JSON model below accepts several aliases. Commit-status checks are not
-/// surfaced by `tea`, so landing treats Forgejo PRs as having no required checks.
+/// Without a token, reads go through `tea api` with tea's saved login and
+/// repository context.
 pub struct Forgejo;
-
-#[derive(Debug, Default, Deserialize)]
-struct TeaPr {
-    #[serde(default, alias = "Index", alias = "number", alias = "Number")]
-    index: Option<u64>,
-    #[serde(default, alias = "URL", alias = "html_url", alias = "HTMLURL")]
-    url: Option<String>,
-    #[serde(default, alias = "State")]
-    state: Option<String>,
-    #[serde(default, alias = "Title")]
-    title: Option<String>,
-    #[serde(default, alias = "Head")]
-    head: Option<String>,
-    #[serde(default, alias = "Base")]
-    base: Option<String>,
-}
 
 #[derive(Debug, Deserialize)]
 struct MergeRevision {
@@ -97,6 +79,8 @@ struct ForgejoReview {
 struct ForgejoStatusCollection {
     #[serde(default)]
     statuses: Option<Vec<ForgejoStatus>>,
+    #[serde(default)]
+    total_count: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -137,27 +121,21 @@ impl Forge for Forgejo {
         head: &str,
         base: &str,
     ) -> Result<Option<PullRequest>> {
-        if use_api(target)? {
-            let repo = resolve_repo(target)?;
-            let output = api_output(
-                target,
-                "GET",
-                &format!("repos/{repo}/pulls?state=all&limit=50"),
-                None,
-            )?;
-            let prs: Vec<ForgejoApiPr> =
-                serde_json::from_str(&output).context("failed to parse Forgejo pull list JSON")?;
-            return prs
-                .into_iter()
-                .find(|pr| pr.head.ref_name == head && pr.base.ref_name == base)
-                .map(|pr| enrich_api_pr(target, &repo, pr))
-                .transpose();
+        let api = use_api(target)?;
+        let repo = if api {
+            resolve_repo(target)?
+        } else {
+            TEA_REPO.to_string()
+        };
+        let Some(pr) = find_review(&|endpoint| get(target, api, endpoint), &repo, head, base)?
+        else {
+            return Ok(None);
+        };
+        if api {
+            enrich_api_pr(target, &repo, pr).map(Some)
+        } else {
+            Ok(Some(api_pull_request(pr, false)))
         }
-        let found = self
-            .list(target, "all")?
-            .into_iter()
-            .find(|pr| pr.head.as_deref() == Some(head) && pr.base.as_deref() == Some(base));
-        Ok(found.map(into_pull_request))
     }
 
     fn create(
@@ -238,12 +216,12 @@ impl Forge for Forgejo {
                 serde_json::from_str(&output).context("failed to parse Forgejo pull JSON")?;
             return enrich_api_pr(target, &repo, pr);
         }
-        let index = selector_index(selector);
-        self.list(target, "all")?
-            .into_iter()
-            .find(|pr| pr.index.map(|value| value.to_string()).as_deref() == Some(&index))
-            .map(into_pull_request)
-            .with_context(|| format!("no Forgejo PR found for selector `{selector}`"))
+        let endpoint = format!("repos/{TEA_REPO}/pulls/{}", selector_index(selector));
+        let output = get(target, false, &endpoint)
+            .with_context(|| format!("could not read Forgejo PR `{selector}` through `tea api`"))?;
+        let pr: ForgejoApiPr =
+            serde_json::from_str(&output).context("failed to parse Forgejo pull JSON")?;
+        Ok(api_pull_request(pr, false))
     }
 
     fn merged_revision(&self, target: &PrTarget, publication_url: &str) -> Result<Option<String>> {
@@ -355,42 +333,41 @@ impl Forge for Forgejo {
         selector: &str,
         _required_only: bool,
     ) -> Result<Vec<CheckRun>> {
-        if !use_api(target)? {
-            // Basic tea-only users can still publish and land; richer status
-            // evidence requires an API token.
-            return Ok(Vec::new());
+        if use_api(target)? {
+            let repo = resolve_repo(target)?;
+            let sha = self
+                .view(target, selector)?
+                .head_ref_oid
+                .filter(|sha| !sha.is_empty())
+                .with_context(|| format!("could not determine Forgejo PR head for `{selector}`"))?;
+            return commit_check_runs(target, &repo, &sha);
         }
-        let repo = resolve_repo(target)?;
-        let sha = self
-            .view(target, selector)?
-            .head_ref_oid
-            .filter(|sha| !sha.is_empty())
-            .with_context(|| format!("could not determine Forgejo PR head for `{selector}`"))?;
-        commit_check_runs(target, &repo, &sha)
-    }
-}
-
-impl Forgejo {
-    fn list(&self, target: &PrTarget, state: &str) -> Result<Vec<TeaPr>> {
-        let args = repo_scoped_args(
-            target,
-            "--repo",
-            vec![
-                OsString::from("pr"),
-                OsString::from("list"),
-                OsString::from("--state"),
-                OsString::from(state),
-                OsString::from("--fields"),
-                OsString::from(LIST_FIELDS),
-                OsString::from("--output"),
-                OsString::from("json"),
-            ],
-        );
-        let output = cli_output(CLI, target, args, None)?;
-        if output.trim().is_empty() {
-            return Ok(Vec::new());
-        }
-        serde_json::from_str(&output).context("failed to parse `tea pr list` JSON")
+        // Without an API token the statuses are read through tea's own login.
+        let read = || -> Result<Vec<CheckRun>> {
+            let output = get(
+                target,
+                false,
+                &format!("repos/{TEA_REPO}/pulls/{}", selector_index(selector)),
+            )?;
+            let pr: serde_json::Value =
+                serde_json::from_str(&output).context("failed to parse Forgejo pull JSON")?;
+            let sha = pr["head"]["sha"]
+                .as_str()
+                .filter(|sha| !sha.is_empty())
+                .with_context(|| format!("could not determine Forgejo PR head for `{selector}`"))?;
+            read_statuses(&|endpoint| get(target, false, endpoint), TEA_REPO, sha)
+        };
+        read().map_err(|error| {
+            if error
+                .chain()
+                .any(|cause| cause.downcast_ref::<super::ChecksNotRead>().is_some())
+            {
+                return error;
+            }
+            anyhow::Error::new(super::ChecksNotRead(format!(
+                "`tea api` could not read the commit statuses ({error:#}). Use a tea version with `tea api`, or set KNIT_FORGEJO_TOKEN (or save a credential with `knit auth add <name> --provider forgejo`) so Knit reads them through the API."
+            )))
+        })
     }
 }
 
@@ -558,20 +535,127 @@ fn edit_api_pr(target: &PrTarget, selector: &str, value: &serde_json::Value) -> 
 }
 
 pub(crate) fn commit_check_runs(target: &PrTarget, repo: &str, sha: &str) -> Result<Vec<CheckRun>> {
-    let output = api_output(
-        target,
-        "GET",
-        &format!("repos/{repo}/commits/{}/status", encode_path_component(sha)),
-        None,
-    )?;
-    let collection: ForgejoStatusCollection =
-        serde_json::from_str(&output).context("failed to parse Forgejo commit status JSON")?;
-    Ok(collection
-        .statuses
-        .unwrap_or_default()
-        .into_iter()
-        .map(Into::into)
-        .collect())
+    read_statuses(&|endpoint| get(target, true, endpoint), repo, sha)
+}
+
+/// The repository path `tea api` fills in from its own repository context.
+const TEA_REPO: &str = "{owner}/{repo}";
+const PULL_PAGE_SIZE: usize = 50;
+
+/// A Forgejo API read, through the native API or through `tea api`.
+fn get(target: &PrTarget, api: bool, endpoint: &str) -> Result<String> {
+    if api {
+        api_output(target, "GET", endpoint, None)
+    } else {
+        cli_output(CLI, target, ["api", "--method", "GET", endpoint], None)
+    }
+}
+
+/// The review from `head` into `base`, however old. The exact-match endpoint
+/// answers at once where the server has it; otherwise every page is read.
+fn find_review(
+    get: &dyn Fn(&str) -> Result<String>,
+    repo: &str,
+    head: &str,
+    base: &str,
+) -> Result<Option<ForgejoApiPr>> {
+    let matches = |pr: &ForgejoApiPr| pr.head.ref_name == head && pr.base.ref_name == base;
+    if !base.contains('/') {
+        let exact = format!(
+            "repos/{repo}/pulls/{}/{}",
+            encode_path_component(base),
+            encode_path_allow_slash(head)
+        );
+        match get(&exact) {
+            Ok(output) => {
+                if let Some(pr) = serde_json::from_str::<ForgejoApiPr>(&output)
+                    .ok()
+                    .filter(matches)
+                {
+                    return Ok(Some(pr));
+                }
+            }
+            Err(error) if is_not_found(&error) => {
+                if get("version")
+                    .ok()
+                    .is_some_and(|output| exact_lookup_supported(&output))
+                {
+                    return Ok(None);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    for page in 1.. {
+        let output = get(&format!(
+            "repos/{repo}/pulls?state=all&limit={PULL_PAGE_SIZE}&page={page}"
+        ))?;
+        let prs: Vec<ForgejoApiPr> =
+            serde_json::from_str(&output).context("failed to parse Forgejo pull list JSON")?;
+        // A server may cap pages below the requested size, so only an empty
+        // page ends the list.
+        if prs.is_empty() {
+            break;
+        }
+        if let Some(pr) = prs.into_iter().find(matches) {
+            return Ok(Some(pr));
+        }
+    }
+    Ok(None)
+}
+
+fn is_not_found(error: &anyhow::Error) -> bool {
+    let message = format!("{error:#}").to_ascii_lowercase();
+    message.contains("http 404") || message.contains("404 not found")
+}
+
+/// Whether `GET /version` names a server with the base/head lookup: Gitea
+/// 1.17 and later, and every Forgejo on its own numbering (7.0 onwards).
+fn exact_lookup_supported(output: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Version {
+        version: String,
+    }
+    let Ok(Version { version }) = serde_json::from_str(output) else {
+        return false;
+    };
+    let mut numbers = version
+        .trim_start_matches('v')
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|part| part.parse::<u64>().ok());
+    match (numbers.next().flatten(), numbers.next().flatten()) {
+        (Some(major), _) if major >= 2 => true,
+        (Some(1), Some(minor)) => minor >= 17,
+        _ => false,
+    }
+}
+
+fn read_statuses(
+    get: &dyn Fn(&str) -> Result<String>,
+    repo: &str,
+    sha: &str,
+) -> Result<Vec<CheckRun>> {
+    let mut seen = 0;
+    let statuses = super::read_check_pages(|page| {
+        let output = get(&format!(
+            "repos/{repo}/commits/{}/status?limit={PULL_PAGE_SIZE}&page={page}",
+            encode_path_component(sha)
+        ))?;
+        let collection: ForgejoStatusCollection =
+            serde_json::from_str(&output).context("failed to parse Forgejo commit status JSON")?;
+        let statuses = collection.statuses.unwrap_or_default();
+        seen += statuses.len();
+        // Servers that ignore `page` answer every page with the full list;
+        // the total stops the reading after the first.
+        let more = !statuses.is_empty()
+            && collection
+                .total_count
+                .map_or(statuses.len() >= PULL_PAGE_SIZE, |total| {
+                    seen < total as usize
+                });
+        Ok((statuses, more))
+    })?;
+    Ok(statuses.into_iter().map(Into::into).collect())
 }
 
 impl From<ForgejoStatus> for CheckRun {
@@ -654,8 +738,12 @@ fn api_output(
                 }
                 if status == 401 || status == 403 {
                     bail!(
-                        "Forgejo API request failed during {operation}: HTTP {status}: {}\nHint: set KNIT_FORGEJO_TOKEN, CODEBERG_TOKEN, or GITEA_TOKEN to a repository-capable token.",
-                        detail.trim()
+                        "Forgejo API request failed during {operation}: HTTP {status}: {}\n{}",
+                        detail.trim(),
+                        super::rejected_token_hint(
+                            credential.as_ref(),
+                            "KNIT_FORGEJO_TOKEN, CODEBERG_TOKEN, or GITEA_TOKEN"
+                        )
                     );
                 }
                 bail!(
@@ -724,12 +812,21 @@ fn ipv4_first_resolver(netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr
 }
 
 fn encode_path_component(input: &str) -> String {
+    encode_path(input, false)
+}
+
+fn encode_path_allow_slash(input: &str) -> String {
+    encode_path(input, true)
+}
+
+fn encode_path(input: &str, allow_slash: bool) -> String {
     let mut encoded = String::new();
     for byte in input.bytes() {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 encoded.push(byte as char);
             }
+            b'/' if allow_slash => encoded.push('/'),
             _ => {
                 use std::fmt::Write as _;
                 write!(&mut encoded, "%{byte:02X}").expect("writing to a string cannot fail");
@@ -737,25 +834,6 @@ fn encode_path_component(input: &str) -> String {
         }
     }
     encoded
-}
-
-fn into_pull_request(pr: TeaPr) -> PullRequest {
-    PullRequest {
-        source_repository: None,
-        number: pr.index.unwrap_or(0),
-        url: pr.url.unwrap_or_default(),
-        state: Some(normalize_state(pr.state.as_deref())),
-        title: pr.title,
-        base_ref_name: pr.base,
-        head_ref_name: pr.head,
-        body: None,
-        is_draft: Some(false),
-        head_ref_oid: None,
-        mergeable: None,
-        merge_state_status: None,
-        review_decision: None,
-        author: None,
-    }
 }
 
 /// Map Forgejo/Gitea PR state onto Knit's canonical uppercase states.
@@ -812,16 +890,6 @@ mod tests {
     }
 
     #[test]
-    fn maps_tea_json_with_aliased_keys() {
-        let json = r#"[{"Index":4,"State":"open","Title":"t","Head":"knit/x","Base":"main","URL":"https://codeberg.org/acme/backend/pulls/4"}]"#;
-        let prs: Vec<TeaPr> = serde_json::from_str(json).unwrap();
-        let pr = into_pull_request(prs.into_iter().next().unwrap());
-        assert_eq!(pr.number, 4);
-        assert_eq!(pr.state.as_deref(), Some("OPEN"));
-        assert_eq!(pr.head_ref_name.as_deref(), Some("knit/x"));
-    }
-
-    #[test]
     fn selector_index_recovers_from_url() {
         assert_eq!(
             selector_index("https://codeberg.org/acme/backend/pulls/4"),
@@ -829,6 +897,113 @@ mod tests {
         );
         assert_eq!(selector_index("#9"), "9");
         assert_eq!(selector_index("5"), "5");
+    }
+
+    fn api_pr(number: u64, head: &str, base: &str) -> serde_json::Value {
+        serde_json::json!({
+            "number": number,
+            "html_url": format!("https://codeberg.org/acme/backend/pulls/{number}"),
+            "state": "closed",
+            "head": {"ref": head},
+            "base": {"ref": base},
+        })
+    }
+
+    #[test]
+    fn an_old_review_is_found_past_the_first_page() {
+        let pages: Vec<Vec<serde_json::Value>> = vec![
+            (0..50)
+                .map(|n| api_pr(200 - n, &format!("other/{n}"), "main"))
+                .collect(),
+            (0..10)
+                .map(|n| api_pr(150 - n, &format!("knit/x{n}"), "main"))
+                .collect(),
+            Vec::new(),
+        ];
+        let calls = std::cell::RefCell::new(Vec::new());
+        let get = |endpoint: &str| -> Result<String> {
+            calls.borrow_mut().push(endpoint.to_string());
+            if endpoint == "repos/acme/backend/pulls/main/knit/x7" {
+                bail!("Forgejo API request failed during GET /{endpoint}: HTTP 404: not found");
+            }
+            if endpoint == "version" {
+                return Ok(r#"{"version":"1.16.9"}"#.to_string());
+            }
+            let page: usize = endpoint
+                .rsplit("page=")
+                .next()
+                .and_then(|page| page.parse().ok())
+                .unwrap();
+            Ok(serde_json::Value::from(pages[page - 1].clone()).to_string())
+        };
+        let found = find_review(&get, "acme/backend", "knit/x7", "main")
+            .unwrap()
+            .expect("the review on page 2");
+        assert_eq!(found.number, 143);
+        assert!(calls
+            .borrow()
+            .contains(&"repos/acme/backend/pulls?state=all&limit=50&page=2".to_string()));
+    }
+
+    #[test]
+    fn the_exact_lookup_answers_without_listing() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let get = |endpoint: &str| -> Result<String> {
+            calls.borrow_mut().push(endpoint.to_string());
+            match endpoint {
+                "repos/acme/backend/pulls/main/knit/x" => {
+                    Ok(api_pr(9, "knit/x", "main").to_string())
+                }
+                "repos/acme/backend/pulls/main/knit/y" => {
+                    bail!("HTTP 404: The target couldn't be found.")
+                }
+                "version" => Ok(r#"{"version":"9.0.3+gitea-1.22.0"}"#.to_string()),
+                other => bail!("unexpected {other}"),
+            }
+        };
+        assert_eq!(
+            find_review(&get, "acme/backend", "knit/x", "main")
+                .unwrap()
+                .map(|pr| pr.number),
+            Some(9)
+        );
+        assert!(find_review(&get, "acme/backend", "knit/y", "main")
+            .unwrap()
+            .is_none());
+        assert!(!calls.borrow().iter().any(|call| call.contains("state=all")));
+    }
+
+    #[test]
+    fn statuses_are_read_across_pages_and_stop_at_the_total() {
+        let get = |endpoint: &str| -> Result<String> {
+            let page: usize = endpoint
+                .rsplit("page=")
+                .next()
+                .and_then(|page| page.parse().ok())
+                .unwrap();
+            let state = if page == 2 { "failure" } else { "success" };
+            Ok(serde_json::json!({
+                "total_count": 60,
+                "statuses": (0..if page == 2 { 10 } else { 50 })
+                    .map(|n| serde_json::json!({"context": format!("ci-{page}-{n}"), "state": state}))
+                    .collect::<Vec<_>>(),
+            })
+            .to_string())
+        };
+        let runs = read_statuses(&get, "acme/backend", "abc").unwrap();
+        assert_eq!(runs.len(), 60);
+        assert!(runs.iter().any(|run| run.bucket.as_deref() == Some("fail")));
+
+        let endless = |_: &str| -> Result<String> {
+            Ok(serde_json::json!({
+                "statuses": (0..50)
+                    .map(|n| serde_json::json!({"context": format!("ci-{n}"), "state": "success"}))
+                    .collect::<Vec<_>>(),
+            })
+            .to_string())
+        };
+        let error = read_statuses(&endless, "acme/backend", "abc").unwrap_err();
+        assert!(error.to_string().starts_with("checks not read:"), "{error}");
     }
 
     #[test]

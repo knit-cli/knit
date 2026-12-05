@@ -152,7 +152,16 @@ fn insert(db: &Connection, event: &HistoryEvent, payload: &str) -> Result<()> {
         params![event.event_id,event.bundle_id,event.bundle_title,event.repo_id,event.kind,at,event.message.as_deref().unwrap_or(&event.kind),commit_key,bundle_key,selector,payload])?;
     Ok(())
 }
-fn reconcile(db: &mut Connection, bytes: &[u8]) -> Result<()> {
+fn reconcile(db: &mut Connection, path: &Path, bytes: &[u8]) -> Result<()> {
+    // An unfinished last line is an interrupted append: index up to it.
+    let complete = bytes
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map_or(0, |index| index + 1);
+    if complete < bytes.len() {
+        crate::history::warn_torn_tail(path);
+    }
+    let bytes = &bytes[..complete];
     let previous: Option<(usize, Vec<u8>)> = db
         .query_row(
             "SELECT size,digest FROM source WHERE singleton=1",
@@ -160,22 +169,26 @@ fn reconcile(db: &mut Connection, bytes: &[u8]) -> Result<()> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let offset = previous
-        .as_ref()
-        .filter(|(n, hash)| {
-            *n <= bytes.len()
-                && Sha256::digest(&bytes[..*n]).as_slice() == hash.as_slice()
-                && (*n == 0 || bytes[*n - 1] == b'\n')
-        })
-        .map(|(n, _)| *n);
+    let mut hasher = Sha256::new();
+    let offset = previous.and_then(|(n, hash)| {
+        if n > bytes.len() || (n > 0 && bytes[n - 1] != b'\n') {
+            return None;
+        }
+        hasher.update(&bytes[..n]);
+        (hasher.clone().finalize().as_slice() == hash.as_slice()).then_some(n)
+    });
     if offset == Some(bytes.len()) {
         return Ok(());
     }
+    let start = offset.unwrap_or(0);
+    if offset.is_none() {
+        hasher = Sha256::new();
+    }
+    hasher.update(&bytes[start..]);
     let tx = db.transaction()?;
     if offset.is_none() {
         tx.execute("DELETE FROM events", [])?;
     }
-    let start = offset.unwrap_or(0);
     for (line, raw) in bytes[start..].split(|b| *b == b'\n').enumerate() {
         let raw = std::str::from_utf8(raw).context("history ledger is not UTF-8")?;
         if raw.trim().is_empty() {
@@ -183,7 +196,7 @@ fn reconcile(db: &mut Connection, bytes: &[u8]) -> Result<()> {
         }
         let event: HistoryEvent = serde_json::from_str(raw).with_context(|| {
             format!(
-                "invalid history event after byte {start}, line {}",
+                "invalid history event after byte {start}, line {}. Run `knit history refresh --rebuild` to rebuild the ledger from the bundle artifacts",
                 line + 1
             )
         })?;
@@ -192,7 +205,7 @@ fn reconcile(db: &mut Connection, bytes: &[u8]) -> Result<()> {
     }
     tx.execute(
         "INSERT OR REPLACE INTO source VALUES(1,?,?)",
-        params![bytes.len() as i64, Sha256::digest(bytes).to_vec()],
+        params![bytes.len() as i64, hasher.finalize().to_vec()],
     )?;
     tx.commit()?;
     Ok(())
@@ -202,8 +215,7 @@ fn reconcile(db: &mut Connection, bytes: &[u8]) -> Result<()> {
 /// Callers may suggest an explicit history refresh when no local history exists.
 /// Each call verifies the source prefix (O(ledger bytes)); only changed/tail
 /// events are parsed and inserted, and only the selected page is deserialized.
-/// Queries retry named-lock contention for up to five seconds, then return an
-/// error. Other IO failures are returned immediately; stale data is never served.
+/// Queries wait for the history lock like writers do; stale data is never served.
 pub fn query_project_history(
     root: &Path,
     project_id: &str,
@@ -248,41 +260,30 @@ pub fn recorded_event_ids(
     project_id: &str,
     event_ids: &[String],
 ) -> Result<std::collections::BTreeSet<String>> {
-    with_project_index(root, project_id, |db| {
-        let mut statement = db.prepare("SELECT 1 FROM events WHERE event_id=? LIMIT 1")?;
-        let mut recorded = std::collections::BTreeSet::new();
-        for event_id in event_ids {
-            if statement.exists([event_id])? {
-                recorded.insert(event_id.clone());
-            }
-        }
-        Ok(recorded)
-    })
+    with_project_index(root, project_id, |db| select_recorded(db, event_ids))
 }
 
-/// Another query may be rebuilding the index, which takes seconds on a cold or
-/// busy disk.
-const QUERY_LOCK_WAIT: Duration = Duration::from_secs(30);
+/// [`recorded_event_ids`] for a caller that already holds the history lock.
+pub(crate) fn recorded_event_ids_locked(
+    root: &Path,
+    project_id: &str,
+    event_ids: &[String],
+) -> Result<std::collections::BTreeSet<String>> {
+    with_project_index_locked(root, project_id, |db| select_recorded(db, event_ids))
+}
 
-fn query_lock(root: &Path, project_id: &str, timeout: Duration) -> Result<crate::store::KnitLock> {
-    let started = std::time::Instant::now();
-    loop {
-        match crate::store::acquire_named_lock(root, &format!("history-{project_id}")) {
-            Ok(lock) => return Ok(lock),
-            Err(error) => {
-                // Store contention currently has no typed error. Do not retry IO
-                // failures, and never remove a lock ourselves.
-                let contention = error.downcast_ref::<std::io::Error>().is_none()
-                    && error.to_string().starts_with("Another Knit process");
-                if !contention || started.elapsed() >= timeout {
-                    return Err(error);
-                }
-                std::thread::sleep(
-                    Duration::from_millis(10).min(timeout.saturating_sub(started.elapsed())),
-                );
-            }
+fn select_recorded(
+    db: &Connection,
+    event_ids: &[String],
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut statement = db.prepare("SELECT 1 FROM events WHERE event_id=? LIMIT 1")?;
+    let mut recorded = std::collections::BTreeSet::new();
+    for event_id in event_ids {
+        if statement.exists([event_id])? {
+            recorded.insert(event_id.clone());
         }
     }
+    Ok(recorded)
 }
 
 fn with_project_index<T>(
@@ -291,7 +292,16 @@ fn with_project_index<T>(
     read: impl FnOnce(&Connection) -> Result<T>,
 ) -> Result<T> {
     validate_project(project_id)?;
-    let _lock = query_lock(root, project_id, QUERY_LOCK_WAIT)?;
+    let _lock = crate::store::acquire_history_lock(root, project_id)?;
+    with_project_index_locked(root, project_id, read)
+}
+
+fn with_project_index_locked<T>(
+    root: &Path,
+    project_id: &str,
+    read: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    validate_project(project_id)?;
     let path = crate::store::history_path(root, project_id);
     let bytes = match fs::read(&path) {
         Ok(b) => b,
@@ -299,7 +309,7 @@ fn with_project_index<T>(
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
     let mut db = open_index(&index_path(root, project_id))?;
-    reconcile(&mut db, &bytes).with_context(|| format!("reconciling {}", path.display()))?;
+    reconcile(&mut db, &path, &bytes).with_context(|| format!("reconciling {}", path.display()))?;
     read(&db)
 }
 /// Combine preserved project history with missing events from the current
@@ -1071,8 +1081,13 @@ mod tests {
         let f = Fixture::new();
         f.write(&[a()]);
         count(&f);
-        let lock = crate::store::acquire_named_lock(&f.0, "history-demo").unwrap();
-        assert!(query_lock(&f.0, "demo", Duration::from_millis(20)).is_err());
+        let lock = crate::store::acquire_history_lock(&f.0, "demo").unwrap();
+        let error = crate::store::acquire_lock(&f.0, "history-demo", Duration::from_millis(20))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains(&format!("(pid {})", std::process::id())));
+        assert!(!error.contains("Remove"));
         drop(lock);
         assert_eq!(count(&f), 1);
     }
@@ -1095,7 +1110,7 @@ mod tests {
                 assert_eq!(handle.join().unwrap().unwrap().len(), 1);
             }
         });
-        let lock = crate::store::acquire_named_lock(&f.0, "history-demo").unwrap();
+        let lock = crate::store::acquire_history_lock(&f.0, "demo").unwrap();
         std::thread::scope(|scope| {
             let reader =
                 scope.spawn(|| query_project_history(&f.0, "demo", &HistoryQuery::default()));
@@ -1106,7 +1121,7 @@ mod tests {
         });
         fs::remove_dir_all(f.0.join(".knit/locks")).unwrap();
         fs::write(f.0.join(".knit/locks"), "not a directory").unwrap();
-        let error = query_lock(&f.0, "demo", Duration::from_secs(5))
+        let error = crate::store::acquire_history_lock(&f.0, "demo")
             .err()
             .unwrap();
         assert!(error.downcast_ref::<std::io::Error>().is_some());
@@ -1212,8 +1227,7 @@ mod tests {
                 r"a{1,2}b",
                 "api\nweb",
             ] {
-                let output = std::process::Command::new("git")
-                    .current_dir(&f.0)
+                let output = crate::git::git_command(&f.0)
                     .env("LC_ALL", "C")
                     .args([
                         "grep",

@@ -379,7 +379,17 @@ fn persist(path: &Path, state: &RewriteState) -> Result<()> {
 }
 
 fn clean(path: &Path) -> Result<()> {
-    if !git_output(path, ["status", "--porcelain", "--untracked-files=no"])?.is_empty() {
+    if !git_output(
+        path,
+        [
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+        ],
+    )?
+    .is_empty()
+    {
         bail!(
             "{}: tracked staged/unstaged changes must be committed or stashed first",
             path.display()
@@ -539,14 +549,28 @@ fn start_selected(
             }
             bases.push(base);
         }
-        for ((index, state), base) in selected.iter().zip(&mut repos).zip(bases) {
+        let jobs: Vec<_> = selected.iter().zip(&repos).zip(&bases).collect();
+        let references = crate::parallel::fan_out(
+            &jobs,
+            crate::parallel::git_jobs()?,
+            |((index, _), _)| active.bundle.repos[**index].id.clone(),
+            |((index, state), base)| {
+                let repo = &active.bundle.repos[**index];
+                if offline {
+                    base.tracking_ref(repo)
+                } else {
+                    base.fetch(&state.path, repo)
+                        .with_context(|| format!("{}: failed to fetch {}", repo.id, base.label()))
+                }
+            },
+            |_, _| {},
+        );
+        drop(jobs);
+        for (((index, state), base), reference) in
+            selected.iter().zip(&mut repos).zip(bases).zip(references)
+        {
             let repo = &active.bundle.repos[*index];
-            let reference = if offline {
-                base.tracking_ref(repo)?
-            } else {
-                base.fetch(&state.path, repo)
-                    .with_context(|| format!("{}: failed to fetch {}", repo.id, base.label()))?
-            };
+            let reference = reference?;
             state.new_base = match ref_commit_sha(&state.path, &reference)? {
                 Some(sha) => sha,
                 None if offline && (base.is_origin() || base.review_url.is_none()) => {
@@ -559,7 +583,10 @@ fn start_selected(
                 ),
                 None => bail!("{}: fetched base is missing", repo.id),
             };
-            if base.review_url.is_some() && !base.is_origin_branch(&state.path, &repo.base_branch) {
+            if base.review_url.is_some()
+                && !base
+                    .is_origin_branch(|| review_base::origin_url(&state.path), &repo.base_branch)
+            {
                 state.base_label = Some(format!("review base {}", base.label()));
             }
         }
@@ -952,21 +979,18 @@ mod tests {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
         fs::create_dir_all(&home).unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &full_name, "--test-threads=1", "--nocapture"])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .env("KNIT_REWRITE_TEST_CHILD", &full_name)
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env_remove("GIT_AUTHOR_NAME")
-            .env_remove("GIT_AUTHOR_EMAIL")
-            .env_remove("GIT_COMMITTER_NAME")
-            .env_remove("GIT_COMMITTER_EMAIL")
-            .output()
-            .unwrap();
+        let output = crate::git::hermetic_test_env(&mut std::process::Command::new(
+            std::env::current_exe().unwrap(),
+        ))
+        .args(["--exact", &full_name, "--test-threads=1", "--nocapture"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("KNIT_REWRITE_TEST_CHILD", &full_name)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
+        .output()
+        .unwrap();
         let _ = fs::remove_dir_all(home);
         assert!(
             output.status.success(),

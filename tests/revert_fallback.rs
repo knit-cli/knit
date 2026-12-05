@@ -2,7 +2,7 @@ mod common;
 
 use common::*;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -20,6 +20,10 @@ struct FakeForgejo {
     collaborators: BTreeMap<String, PathBuf>,
     pulls: BTreeMap<(String, u64), Value>,
     created: Vec<Value>,
+    /// Repos whose next create is refused before anything is stored.
+    fail_create: BTreeSet<String>,
+    /// Repos whose next create is stored and then answered with an error.
+    lose_create_reply: BTreeSet<String>,
 }
 
 fn spawn_forgejo(state: Arc<Mutex<FakeForgejo>>) -> String {
@@ -74,13 +78,36 @@ fn handle(stream: &mut TcpStream, state: &Mutex<FakeForgejo>) -> std::io::Result
                 None => (404, r#"{"message":"not found"}"#.to_string()),
             }
         }
+        ("GET", ["repos", "acme", repo, "pulls"]) => {
+            let listed = if target.ends_with("page=1") {
+                state
+                    .pulls
+                    .iter()
+                    .filter(|((pull_repo, _), _)| pull_repo == repo)
+                    .map(|(_, pull)| pull.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (200, Value::Array(listed).to_string())
+        }
         ("GET", ["repos", "acme", _, "pulls", _, "reviews"]) => (200, "[]".to_string()),
         ("GET", ["repos", "acme", _, "commits", _, "status"]) => {
             (200, r#"{"statuses":[]}"#.to_string())
         }
+        ("POST", ["repos", "acme", repo, "pulls"]) if state.fail_create.remove(*repo) => {
+            (422, r#"{"message":"create refused"}"#.to_string())
+        }
         ("POST", ["repos", "acme", repo, "pulls"]) => {
             let payload: Value = serde_json::from_slice(&body).unwrap();
             let head = payload["head"].as_str().unwrap().to_string();
+            let open_duplicate = state.pulls.iter().any(|((pull_repo, _), pull)| {
+                pull_repo == repo && pull["state"] == "open" && pull["head"]["ref"] == head
+            });
+            if open_duplicate {
+                let response = r#"{"message":"pull request already exists for these targets"}"#;
+                return respond(stream, 409, response);
+            }
             let remote = state.remotes[*repo].clone();
             let sha = git(&remote, ["rev-parse", &format!("refs/heads/{head}")]);
             let number = 10 + state.created.len() as u64;
@@ -100,7 +127,11 @@ fn handle(stream: &mut TcpStream, state: &Mutex<FakeForgejo>) -> std::io::Result
                 .created
                 .push(json!({"repo": repo, "payload": payload}));
             state.pulls.insert((repo.to_string(), number), pull.clone());
-            (201, pull.to_string())
+            if state.lose_create_reply.remove(*repo) {
+                (422, r#"{"message":"reply lost"}"#.to_string())
+            } else {
+                (201, pull.to_string())
+            }
         }
         ("POST", ["repos", "acme", repo, "pulls", number, "merge"]) => {
             let key = (repo.to_string(), number.parse().unwrap_or(0));
@@ -127,6 +158,10 @@ fn handle(stream: &mut TcpStream, state: &Mutex<FakeForgejo>) -> std::io::Result
         }
         _ => (404, format!(r#"{{"unexpected":"{method} {path}"}}"#)),
     };
+    respond(stream, status, &response)
+}
+
+fn respond(stream: &mut TcpStream, status: u16, response: &str) -> std::io::Result<()> {
     write!(
         stream,
         "HTTP/1.1 {status} OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}",
@@ -335,7 +370,7 @@ fn landed_on_forgejo_with(repos: &[&str]) -> Landed {
             .map(|(repo, (_, collaborator))| (repo.clone(), collaborator.clone()))
             .collect(),
         pulls,
-        created: Vec::new(),
+        ..FakeForgejo::default()
     }));
     let base = spawn_forgejo(state.clone());
     let mut env = vec![
@@ -515,6 +550,8 @@ fn revert_reviews_open_in_parallel_and_record_in_repo_order() {
     created_repos.sort();
     assert_eq!(created_repos, vec!["api", "frontend", "worker"]);
 
+    // Nothing reaches the bundle until every repository has its review; the
+    // plan keeps the three that opened.
     let bundle = landed.bundle();
     let publications = bundle["publications"].as_array().unwrap();
     assert_eq!(
@@ -525,10 +562,8 @@ fn revert_reviews_open_in_parallel_and_record_in_repo_order() {
         FOUR
     );
     for publication in publications {
-        let reverted = publication["repoId"] != "backend";
-        assert_eq!(
-            publication["number"].as_u64().unwrap() >= 10,
-            reverted,
+        assert!(
+            publication["number"].as_u64().unwrap() < 10,
             "{publication}"
         );
     }
@@ -537,6 +572,129 @@ fn revert_reviews_open_in_parallel_and_record_in_repo_order() {
         .unwrap()
         .iter()
         .any(|node| node["type"] == "pr.revert"));
+    let plan = revert_plan(&landed);
+    let opened = plan["openedReviews"].as_object().unwrap();
+    assert_eq!(
+        opened.keys().collect::<Vec<_>>(),
+        vec!["api", "frontend", "worker"]
+    );
+
+    fs::remove_dir_all(&landed.root).unwrap();
+}
+
+const THREE: [&str; 3] = ["backend", "frontend", "worker"];
+
+fn revert_plan(landed: &Landed) -> Value {
+    serde_json::from_str(
+        &fs::read_to_string(
+            landed
+                .workspace
+                .join(".knit/revert-plans/land-fixture.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+/// One revert review per repository on the forge, one `pr.revert` node
+/// covering all of them, and no plan left behind.
+fn assert_one_revert_per_repo(landed: &Landed) {
+    let created = landed.state.lock().unwrap().created.clone();
+    let mut created_repos = created
+        .iter()
+        .map(|entry| entry["repo"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    created_repos.sort();
+    assert_eq!(created_repos, THREE, "{created:?}");
+    let bundle = landed.bundle();
+    let reverts = bundle["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|node| node["type"] == "pr.revert")
+        .collect::<Vec<_>>();
+    assert_eq!(reverts.len(), 1, "{reverts:?}");
+    assert_eq!(reverts[0]["repoIds"], json!(THREE));
+    assert_eq!(reverts[0]["publicationUrls"].as_array().unwrap().len(), 3);
+    for publication in bundle["publications"].as_array().unwrap() {
+        assert!(
+            publication["number"].as_u64().unwrap() >= 10,
+            "{publication}"
+        );
+    }
+    assert!(!landed
+        .workspace
+        .join(".knit/revert-plans/land-fixture.json")
+        .exists());
+}
+
+#[test]
+fn rerun_after_a_failed_fallback_revert_opens_only_the_missing_review() {
+    let landed = landed_on_forgejo_with(&THREE);
+    landed
+        .state
+        .lock()
+        .unwrap()
+        .fail_create
+        .insert("frontend".to_string());
+
+    let error = landed.knit_fails(&["--bundle", BUNDLE, "revert", "landed", "--apply"]);
+    assert!(
+        error.contains("2 of 3 repositories have a revert review"),
+        "{error}"
+    );
+    assert!(
+        error.contains("Opened:\n  backend: https://codeberg.org/acme/backend/pulls/"),
+        "{error}"
+    );
+    assert!(
+        error.contains("  worker: https://codeberg.org/acme/worker/pulls/"),
+        "{error}"
+    );
+    assert!(error.contains("Failed:\n  frontend: "), "{error}");
+    assert!(error.contains("create refused"), "{error}");
+    assert!(
+        error.contains(&format!(
+            "Run `knit --bundle {BUNDLE} revert landed --apply` to open the rest"
+        )),
+        "{error}"
+    );
+    // The branch is named after the reviewed PR and the landing, so a re-run
+    // finds it instead of pushing another.
+    let branches = git(
+        &remote_path(&landed, "frontend"),
+        ["branch", "--list", "knit/revert-5-*"],
+    );
+    assert_eq!(branches.trim(), "knit/revert-5-land-fixture");
+
+    let applied = landed.knit(&["--bundle", BUNDLE, "revert", "landed", "--apply"]);
+    assert!(applied.contains("Recorded PR revert group"), "{applied}");
+    assert_one_revert_per_repo(&landed);
+
+    fs::remove_dir_all(&landed.root).unwrap();
+}
+
+#[test]
+fn rerun_adopts_a_fallback_review_whose_create_reply_was_lost() {
+    let landed = landed_on_forgejo_with(&THREE);
+    landed
+        .state
+        .lock()
+        .unwrap()
+        .lose_create_reply
+        .insert("frontend".to_string());
+
+    let error = landed.knit_fails(&["--bundle", BUNDLE, "revert", "landed", "--apply"]);
+    assert!(error.contains("Failed:\n  frontend: "), "{error}");
+    assert!(error.contains("reply lost"), "{error}");
+    assert!(!revert_plan(&landed)["openedReviews"]
+        .as_object()
+        .unwrap()
+        .contains_key("frontend"));
+
+    let applied = landed.knit(&["--bundle", BUNDLE, "revert", "landed", "--apply"]);
+    assert!(applied.contains("Recorded PR revert group"), "{applied}");
+    assert_one_revert_per_repo(&landed);
 
     fs::remove_dir_all(&landed.root).unwrap();
 }

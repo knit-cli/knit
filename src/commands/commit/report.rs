@@ -61,16 +61,17 @@ pub(super) fn print_not_committed(
         .filter(|(index, _, _)| !targets.iter().any(|target| target.repo_index == *index))
         .map(|(_, repo_id, worktree)| (repo_id, worktree))
         .collect();
-    let states: Vec<Option<Uncommitted>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = skipped
-            .iter()
-            .map(|(_, worktree)| scope.spawn(move || uncommitted(worktree)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("status worker thread panicked"))
-            .collect()
-    });
+    let jobs = crate::parallel::local_jobs().unwrap_or(1);
+    let states: Vec<Option<Uncommitted>> = crate::parallel::fan_out(
+        &skipped,
+        jobs,
+        |(repo_id, _)| repo_id.clone(),
+        |(_, worktree)| Ok(uncommitted(worktree)),
+        |_, _| {},
+    )
+    .into_iter()
+    .map(|state| state.ok().flatten())
+    .collect();
     for ((repo_id, _), state) in skipped.iter().zip(states) {
         let note = match state {
             Some(left) if left.is_clean() => out::muted("nothing to commit, checkout clean"),
@@ -107,9 +108,17 @@ fn considered_checkouts(
 fn uncommitted(worktree: &Path) -> Option<Uncommitted> {
     // Every untracked file is counted, not one entry per new directory, so
     // the number matches what is actually waiting to be added.
-    git_output(worktree, ["status", "--porcelain", "--untracked-files=all"])
-        .ok()
-        .map(|status| Uncommitted::from_porcelain(&status))
+    git_output(
+        worktree,
+        [
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+        ],
+    )
+    .ok()
+    .map(|status| Uncommitted::from_porcelain(&status))
 }
 
 /// Files changed in a commit with line counts, worded as git's `--shortstat`.

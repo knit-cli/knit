@@ -1,0 +1,5 @@
+# A hung test is killed and reported after 10 minutes instead of stalling the
+# job until the runner's limit; a flaky test fails rather than being retried.
+[profile.ci]
+retries = 0
+slow-timeout = { period = "60s", terminate-after = 10 }

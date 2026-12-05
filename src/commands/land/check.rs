@@ -20,7 +20,7 @@ pub(crate) struct LandReadiness {
     pub state: String,
     /// `clean`, `conflict`, `unknown`, or `-` for terminal states.
     pub mergeable: String,
-    /// `passed`, `failed`, `pending`, `unknown`, `none`, or `-`.
+    /// `passed`, `failed`, `pending`, `not read`, `none`, or `-`.
     pub checks: String,
     /// `approved`, `required`, `changes`, `unknown`, `none`, or `-`.
     pub review: String,
@@ -97,8 +97,7 @@ pub fn check_landing() -> Result<()> {
     let mut upstream = 0usize;
     // Blocked only by the host (checks running, mergeability being computed).
     let mut host_held = 0usize;
-    for (index, url) in &publications {
-        let readiness = assess_landing_readiness(&active, &active.bundle.repos[*index], url);
+    for readiness in assess_all(&active, &publications)? {
         print_readiness_row(&readiness);
         print_open_gates(&readiness);
         if readiness.state == "MERGED" {
@@ -208,6 +207,35 @@ fn awaiting(upstream: usize) -> String {
     }
 }
 
+/// Readiness for each `(repo index, publication url)`, read on the forge pool
+/// so the hosts' mergeability waits overlap; returned in the given order.
+pub(crate) fn assess_all(
+    active: &ActiveBundle,
+    publications: &[(usize, String)],
+) -> Result<Vec<LandReadiness>> {
+    let limit = crate::parallel::forge_jobs()?;
+    let results = std::sync::Mutex::new(Vec::with_capacity(publications.len()));
+    std::thread::scope(|scope| {
+        let results = &results;
+        crate::parallel::spawn_bounded(scope, publications, limit, move |(index, url)| {
+            let readiness = assess_landing_readiness(active, &active.bundle.repos[*index], url);
+            results
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((*index, readiness));
+        });
+    });
+    let mut results = results
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let order = |index: &usize| publications.iter().position(|(i, _)| i == index);
+    results.sort_by_key(|(index, _)| order(index));
+    Ok(results
+        .into_iter()
+        .map(|(_, readiness)| readiness)
+        .collect())
+}
+
 /// Fetch a publication's live PR state and classify its landing readiness. Forge
 /// errors are captured into the verdict rather than aborting the whole table.
 pub(crate) fn assess_landing_readiness(
@@ -259,9 +287,17 @@ pub(crate) fn assess_landing_readiness(
             .map(|pr| (pr, true))
             .ok_or(error),
     };
-    let (pr, rewritten) = match viewed.and_then(|(pr, rewritten)| {
-        providers::settle_mergeability(forge.as_ref(), &target, publication_url, &repo.id, pr)
-            .map(|pr| (pr, rewritten))
+    // A re-read failing while mergeability settles leaves the first reading,
+    // which still reports mergeability as being computed.
+    let (pr, rewritten) = match viewed.map(|(pr, rewritten)| {
+        let settled = providers::settle_mergeability(
+            forge.as_ref(),
+            &target,
+            publication_url,
+            &repo.id,
+            pr.clone(),
+        );
+        (settled.unwrap_or(pr), rewritten)
     }) {
         Ok(viewed) => viewed,
         Err(error) => {
@@ -329,7 +365,7 @@ pub(crate) fn assess_landing_readiness(
             })
             .unwrap_or("none")
     };
-    let checks = column("checks", ["passed", "pending", "failed", "unknown"]);
+    let checks = column("checks", ["passed", "pending", "failed", "not read"]);
     let review = column("review", ["approved", "required", "changes", "unknown"]);
 
     let upstream = rewritten

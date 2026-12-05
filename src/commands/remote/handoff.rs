@@ -356,7 +356,6 @@ pub(crate) fn same_repository_url(left: &str, right: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -371,18 +370,13 @@ mod tests {
     }
 
     fn git_in(source: &Path, args: &[&str]) {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(source)
-            .status()
-            .unwrap();
+        let status = crate::git::git_command(source).args(args).status().unwrap();
         assert!(status.success(), "git {args:?} failed");
     }
 
     fn current_branch(path: &Path) -> String {
-        let output = Command::new("git")
+        let output = crate::git::git_command(path)
             .args(["branch", "--show-current"])
-            .current_dir(path)
             .output()
             .unwrap();
         assert!(output.status.success(), "git branch --show-current failed");

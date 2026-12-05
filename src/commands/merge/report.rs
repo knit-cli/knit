@@ -4,7 +4,7 @@
 use super::run::{record_landed_bases, settle_local_branches};
 use super::{
     acquire_run_locks, latest_merge_run, resolve_stored_path, short_or_dash, short_sha, MergeRun,
-    MergeRunStatus, MergeStepStatus, MergeTargetKind,
+    MergeRunStatus, MergeRunStep, MergeStepStatus, MergeTargetKind,
 };
 use crate::advice;
 use crate::git::{branch_exists, git_output, rev_parse};
@@ -120,8 +120,9 @@ pub(super) fn push_merge_run_steps(
         .map(|repo| slugify(repo))
         .collect::<BTreeSet<_>>();
     let mut failures = Vec::new();
+    let mut pushable = Vec::new();
     let mut eligible = 0usize;
-    for step in &mut run.steps {
+    for (index, step) in run.steps.iter().enumerate() {
         if step.target_kind != MergeTargetKind::Branch {
             continue;
         }
@@ -136,56 +137,33 @@ pub(super) fn push_merge_run_steps(
             ));
             continue;
         }
-        let Some(after_sha) = &step.after_sha else {
+        let Some(after_sha) = step.after_sha.clone() else {
             failures.push(format!("{}: no afterSha recorded", step.repo_id));
             continue;
         };
-        let checkout = resolve_stored_path(root, &step.checkout_path);
-        let head = match rev_parse(&checkout, "HEAD") {
-            Ok(head) => head,
-            Err(error) => {
-                failures.push(format!("{}: {error:#}", step.repo_id));
-                continue;
-            }
-        };
-        if head != *after_sha {
-            failures.push(format!(
-                "{}: checkout HEAD {} does not match merge run afterSha {}",
-                step.repo_id,
-                short_sha(&head),
-                short_sha(after_sha)
-            ));
-            continue;
-        }
-        // The managed checkout is detached: push its HEAD to the branch on
-        // origin. `push -u` sets nothing from a detached HEAD, so upstream
-        // tracking is recorded on the local branch by hand below.
-        let refspec = format!("HEAD:refs/heads/{}", step.target);
-        let remote = step
-            .push_remote
-            .clone()
-            .unwrap_or_else(|| "origin".to_owned());
-        match git_output(&checkout, ["push", &remote, refspec.as_str()]) {
-            Ok(_) => {
-                let now = now_iso();
-                step.pushed_at = Some(now);
+        pushable.push((index, after_sha));
+    }
+    let steps = &run.steps;
+    let results = crate::parallel::fan_out(
+        &pushable,
+        crate::parallel::git_jobs()?,
+        |(index, _)| steps[*index].repo_id.clone(),
+        |(index, after_sha)| push_merge_step(root, &steps[*index], after_sha, set_upstream),
+        |_, _| {},
+    );
+    for ((index, after_sha), result) in pushable.iter().zip(results) {
+        let step = &mut run.steps[*index];
+        match result {
+            Ok((remote, upstream)) => {
+                step.pushed_at = Some(now_iso());
                 step.pushed_sha = Some(after_sha.clone());
-                step.push_remote = Some(remote.clone());
-                if set_upstream && remote == "origin" {
-                    let repo_root = Path::new(&step.repo_path);
-                    if branch_exists(repo_root, &step.target) {
-                        let upstream = format!("--set-upstream-to=origin/{}", step.target);
-                        if let Err(error) = git_output(
-                            repo_root,
-                            ["branch", upstream.as_str(), step.target.as_str()],
-                        ) {
-                            failures.push(format!(
-                                "{}: pushed, but failed to set upstream of {}: {error:#}",
-                                step.repo_id, step.target
-                            ));
-                            continue;
-                        }
-                    }
+                step.push_remote = Some(remote);
+                if let Err(error) = upstream {
+                    failures.push(format!(
+                        "{}: pushed, but failed to set upstream of {}: {error:#}",
+                        step.repo_id, step.target
+                    ));
+                    continue;
                 }
                 println!(
                     "{}: {} origin/{} {}",
@@ -205,6 +183,44 @@ pub(super) fn push_merge_run_steps(
         bail!("Merge run has no branch-target steps to push.");
     }
     Ok(())
+}
+
+/// Push one merged step and, when asked, record upstream tracking. Returns the
+/// remote it pushed to and whether setting the upstream worked.
+fn push_merge_step(
+    root: &Path,
+    step: &MergeRunStep,
+    after_sha: &str,
+    set_upstream: bool,
+) -> Result<(String, Result<()>)> {
+    let checkout = resolve_stored_path(root, &step.checkout_path);
+    let head = rev_parse(&checkout, "HEAD")?;
+    if head != after_sha {
+        bail!(
+            "checkout HEAD {} does not match merge run afterSha {}",
+            short_sha(&head),
+            short_sha(after_sha)
+        );
+    }
+    // The managed checkout is detached: push its HEAD to the branch on
+    // origin. `push -u` sets nothing from a detached HEAD, so upstream
+    // tracking is recorded on the local branch by hand below.
+    let refspec = format!("HEAD:refs/heads/{}", step.target);
+    let remote = step
+        .push_remote
+        .clone()
+        .unwrap_or_else(|| "origin".to_owned());
+    git_output(&checkout, ["push", &remote, refspec.as_str()])?;
+    let mut upstream = Ok(());
+    if set_upstream && remote == "origin" {
+        let repo_root = Path::new(&step.repo_path);
+        if branch_exists(repo_root, &step.target) {
+            let flag = format!("--set-upstream-to=origin/{}", step.target);
+            upstream =
+                git_output(repo_root, ["branch", flag.as_str(), step.target.as_str()]).map(|_| ());
+        }
+    }
+    Ok((remote, upstream))
 }
 
 fn resolve_merge_run(
