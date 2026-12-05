@@ -661,14 +661,8 @@ pub(super) fn clone_fetched_export(
 
     // Plain Git in the fresh checkouts resolves the saved credentials from
     // here on — no manual `knit auth status` detour before the first fetch
-    // or push. A setup failure never undoes the clone; it is reported with
-    // the recovery path instead.
-    if let Err(error) = crate::commands::auth::refresh_plain_git_helper(&target_root, &project) {
-        crate::human!(
-            "{} {error:#}",
-            out::warn("plain-Git credential setup failed:")
-        );
-    }
+    // or push. A setup failure never undoes the clone; it is a warning.
+    crate::commands::auth::refresh_plain_git_helper(&target_root, &project);
 
     // Bundles localize against repos with real checkouts only: the project
     // now keeps entries for in-scope repos whose clone failed (they are the

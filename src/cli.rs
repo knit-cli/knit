@@ -2031,7 +2031,7 @@ pub enum AuthCommand {
         /// An existing credential name.
         name: String,
     },
-    /// Show per-repository assignments. --check probes Git read access without modifying repositories.
+    /// Show per-repository assignments and refresh the plain-Git credential include in the project's checkouts. --check also probes Git read access and sets the exit code.
     Status {
         #[arg(long)]
         project: Option<String>,

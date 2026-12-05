@@ -95,8 +95,7 @@ fn global_defaults_wizard() -> Result<()> {
         if choice.is_empty() {
             // Activating inside a project: plain Git picks up the saved
             // tokens here, without a separate `knit auth status` run.
-            refresh_plain_git_helper_for_cwd()
-                .context("Tokens were saved, but the plain-Git helper could not be refreshed")?;
+            refresh_plain_git_helper_for_cwd();
             println!("Done. Tokens are saved in your personal Knit store; nothing was synced.");
             return Ok(());
         }
@@ -329,10 +328,7 @@ fn setup_with_prompt(
         }
     }
     show_setup_mapping(root, project, ids)?;
-    // The wizard saved credential state above; a helper-install failure must
-    // not roll that back, but it must not look like success either.
-    refresh_plain_git_helper(root, project)
-        .context("Credential choices were saved, but the plain-Git helper could not be set up")?;
+    refresh_plain_git_helper(root, project);
     println!("Done.");
     Ok(())
 }
@@ -439,7 +435,7 @@ pub fn run(command: AuthCommand) -> Result<()> {
             Ok(())
         }
         AuthCommand::Remove { name } => {
-            let _lock = auth::lock()?;
+            let lock = auth::lock()?;
             let mut store = auth::load()?;
             if store
                 .projects
@@ -457,9 +453,8 @@ pub fn run(command: AuthCommand) -> Result<()> {
             store.scoped_credentials.remove(&name);
             auth::save(&store)?;
             auth::remove_token(&name)?;
-            refresh_plain_git_helper_for_cwd().context(
-                "The credential was removed, but the plain-Git helper could not be refreshed",
-            )?;
+            drop(lock);
+            refresh_plain_git_helper_for_cwd();
             println!("Removed credential `{name}` from this machine.");
             Ok(())
         }
@@ -469,7 +464,7 @@ pub fn run(command: AuthCommand) -> Result<()> {
             let (root, project) = auth::project_context(&cwd, project.as_deref())?;
             selected_repos(&project, &repos)?;
             let key = auth::project_key(&root, &project.id)?;
-            let _lock = auth::lock()?;
+            let lock = auth::lock()?;
             let mut store = auth::load()?;
             if repos.is_empty() {
                 store.projects.remove(&key);
@@ -486,9 +481,8 @@ pub fn run(command: AuthCommand) -> Result<()> {
             // With no credential resolving anymore, generated plain-Git entries are
             // removed and the checkouts return to inherited Git behavior. The saved
             // clearing stays in place even if the uninstall reports trouble.
-            refresh_plain_git_helper(&root, &project).context(
-        "Credential assignments were cleared, but the plain-Git helper could not be refreshed",
-    )?;
+            drop(lock);
+            refresh_plain_git_helper(&root, &project);
             println!(
                 "Cleared assignments for {}. {}",
                 project.id,
@@ -532,98 +526,79 @@ pub fn run(command: AuthCommand) -> Result<()> {
     }
 }
 
+/// What one plain-Git helper refresh did: `active` checkouts carry Knit
+/// policy, `cleared` ones just had their generated entries removed,
+/// `leftovers` are bundle worktree directories that are no longer Git
+/// checkouts, and `failed` names each checkout whose refresh failed.
+#[derive(Default)]
+pub(crate) struct RefreshReport {
+    pub(crate) active: usize,
+    pub(crate) cleared: usize,
+    pub(crate) leftovers: Vec<(String, std::path::PathBuf)>,
+    pub(crate) failed: Vec<(String, String)>,
+}
+
 /// Refresh the plain-Git credential helper for one project's source checkouts
-/// plus its materialized bundle worktrees in this workspace (never another
-/// project's). `active` counts checkouts carrying Knit policy, `cleared` only
-/// ones whose generated entries were just removed; installation errors are
-/// collected into one error noting saved credentials are unaffected.
-pub(crate) fn refresh_plain_git_helper(
-    root: &Path,
-    project: &KnitProject,
-) -> Result<(usize, usize)> {
-    let mut checkouts: Vec<(String, std::path::PathBuf)> = Vec::new();
-    for repo in &project.repos {
-        let path = Path::new(&repo.path);
-        checkouts.push((
-            repo.id.clone(),
-            if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                root.join(path)
-            },
-        ));
-    }
-    let bundles_dir = root.join(".knit/bundles");
-    if let Ok(entries) = std::fs::read_dir(&bundles_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok(bundle) = crate::store::read_json::<crate::model::ChangeGroup>(&path) else {
-                continue;
-            };
-            if bundle.project_id.as_deref() != Some(project.id.as_str()) {
-                continue;
-            }
-            for repo in &bundle.repos {
-                let Some(worktree) = &repo.worktree_path else {
-                    continue;
-                };
-                let path = Path::new(worktree);
-                checkouts.push((
-                    format!("{}/{}", bundle.id, repo.id),
-                    if path.is_absolute() {
-                        path.to_path_buf()
-                    } else {
-                        root.join(path)
-                    },
-                ));
+/// plus its open bundles' worktrees in this workspace (never another
+/// project's). Leftover directories and per-checkout failures are printed as
+/// warnings; saved credentials are never affected by either.
+pub(crate) fn refresh_plain_git_helper(root: &Path, project: &KnitProject) -> RefreshReport {
+    let inventory = crate::auth_git::live_checkouts(root, project);
+    let mut report = RefreshReport {
+        leftovers: inventory.leftovers,
+        ..RefreshReport::default()
+    };
+    match auth::load() {
+        Ok(registry) => {
+            let outcomes = crate::auth_git::refresh_checkouts(
+                &inventory.checkouts,
+                &registry,
+                (root, project),
+            );
+            for (checkout, outcome) in inventory.checkouts.iter().zip(outcomes) {
+                match outcome {
+                    Ok(crate::auth_git::InstallOutcome::Active { .. }) => report.active += 1,
+                    Ok(crate::auth_git::InstallOutcome::Cleared { changed: true }) => {
+                        report.cleared += 1
+                    }
+                    Ok(crate::auth_git::InstallOutcome::Cleared { changed: false }) => {}
+                    Err(error) => report
+                        .failed
+                        .push((checkout.name.clone(), format!("{error:#}"))),
+                }
             }
         }
+        Err(error) => report
+            .failed
+            .push(("saved credentials".into(), format!("{error:#}"))),
     }
-    checkouts.sort_by(|a, b| a.1.cmp(&b.1));
-    checkouts.dedup_by(|a, b| a.1 == b.1);
-    let mut active = 0;
-    let mut cleared = 0;
-    let mut failures: Vec<(String, anyhow::Error)> = Vec::new();
-    for (name, path) in &checkouts {
-        if !path.is_dir() {
-            continue;
-        }
-        match crate::auth_git::install_for_project(path, root, project) {
-            Ok(crate::auth_git::InstallOutcome::Active { .. }) => active += 1,
-            Ok(crate::auth_git::InstallOutcome::Cleared { changed: true }) => cleared += 1,
-            Ok(crate::auth_git::InstallOutcome::Cleared { changed: false }) => {}
-            Err(error) => failures.push((name.clone(), error)),
-        }
+    for (name, path) in &report.leftovers {
+        eprintln!(
+            "{} {} ({name}) is a leftover directory, not a Git checkout; Knit skipped it. Delete it once nothing in it is needed.",
+            crate::output::warn("Warning:"),
+            path.strip_prefix(root).unwrap_or(path).display()
+        );
     }
-    if failures.is_empty() {
-        return Ok((active, cleared));
+    for (name, error) in &report.failed {
+        eprintln!(
+            "{} plain-Git credential helper not refreshed for {name}: {error}",
+            crate::output::warn("Warning:")
+        );
     }
-    let detail = failures
-        .iter()
-        .map(|(repo, error)| format!("  {repo}: {error:#}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    bail!(
-        "plain-Git credential helper setup failed for {} checkout(s):\n{detail}\nSaved credentials are unaffected; run `knit auth status` in this project to repair the plain-Git integration.",
-        failures.len()
-    );
+    report
 }
 
 /// Refresh the plain-Git helper for the project context the process already
 /// resolves from `cwd`, when there is one. Used by credential mutations that
 /// do not carry an explicit project (`auth add`, `auth default`, `auth remove`,
 /// the global wizard's done path).
-fn refresh_plain_git_helper_for_cwd() -> Result<()> {
+fn refresh_plain_git_helper_for_cwd() {
     let Ok(cwd) = std::env::current_dir() else {
-        return Ok(());
+        return;
     };
     if let Ok((root, project)) = auth::project_context(&cwd, None) {
-        refresh_plain_git_helper(&root, &project)?;
+        refresh_plain_git_helper(&root, &project);
     }
-    Ok(())
 }
 
 fn default_host(provider: &str) -> &str {
@@ -695,7 +670,7 @@ fn add(name: &str, spec: CredentialSpec, token_stdin: bool, replace: bool) -> Re
     } else {
         None
     };
-    let _lock = auth::lock()?;
+    let lock = auth::lock()?;
     store = auth::load()?;
     if let Some(old) = store.credentials.get(name) {
         if !replace {
@@ -713,8 +688,8 @@ fn add(name: &str, spec: CredentialSpec, token_stdin: bool, replace: bool) -> Re
     // adding further tokens never displaces the chosen default.
     let becomes_default = !replace && auth::stage_default_if_absent(&mut store, &host, name);
     auth::save_credential(&store, name, token.as_deref())?;
-    refresh_plain_git_helper_for_cwd()
-        .context("The credential was saved, but the plain-Git helper could not be refreshed")?;
+    drop(lock);
+    refresh_plain_git_helper_for_cwd();
     println!("Saved `{name}` in your personal Knit credential store{}. Repository access has not been checked.{}",
         if is_env { " as an environment reference" } else { " (private file, not encrypted)" },
         if becomes_default { format!(" It is the default credential for {host}.") } else { String::new() });
@@ -726,7 +701,7 @@ fn add(name: &str, spec: CredentialSpec, token_stdin: bool, replace: bool) -> Re
 /// never touches repository assignments or tokens.
 fn set_default(name: &str) -> Result<()> {
     validate_name(name)?;
-    let _lock = auth::lock()?;
+    let lock = auth::lock()?;
     let mut store = auth::load()?;
     let host = store
         .credentials
@@ -737,8 +712,8 @@ fn set_default(name: &str) -> Result<()> {
     // An explicit global choice overrides project-only scoping.
     store.scoped_credentials.remove(name);
     auth::save(&store)?;
-    refresh_plain_git_helper_for_cwd()
-        .context("The default was recorded, but the plain-Git helper could not be refreshed")?;
+    drop(lock);
+    refresh_plain_git_helper_for_cwd();
     println!("Default credential for {host} is now `{name}`; repository assignments still win where made.");
     Ok(())
 }
@@ -771,7 +746,7 @@ pub fn assign(name: &str, project_name: Option<&str>, ids: &[String]) -> Result<
 /// workspace root (grouped setup during `knit clone`) need no cwd trickery.
 fn assign_in(root: &Path, project: &KnitProject, ids: &[String], name: &str) -> Result<()> {
     let repos = selected_repos(project, ids)?;
-    let _lock = auth::lock()?;
+    let lock = auth::lock()?;
     let mut store = auth::load()?;
     let spec = store
         .credentials
@@ -797,8 +772,8 @@ fn assign_in(root: &Path, project: &KnitProject, ids: &[String], name: &str) -> 
         bindings.insert(repo.id.clone(), name.into());
     }
     auth::save(&store)?;
-    refresh_plain_git_helper(root, project)
-        .context("The assignment was saved, but the plain-Git helper could not be refreshed")?;
+    drop(lock);
+    refresh_plain_git_helper(root, project);
     println!("Assigned `{name}` to {} in {}. Run `knit auth status --project {} --check` to check Git read access.",
         repos.iter().map(|r| r.id.as_str()).collect::<Vec<_>>().join(", "), project.id, project.id);
     Ok(())
@@ -1398,8 +1373,7 @@ pub(crate) fn guided_group_setup(
             println!("No credential changes were made.");
         }
     }
-    refresh_plain_git_helper(root, project)
-        .context("Credentials were linked, but the plain-Git helper could not be refreshed")?;
+    refresh_plain_git_helper(root, project);
     Ok(())
 }
 
@@ -1667,7 +1641,7 @@ struct RepoStatusRow {
     default_source: Option<&'static str>,
 }
 
-type Probe = dyn FnMut(&Path, &str) -> Result<()>;
+type Probe<'a> = dyn Fn(&Path, &str) -> Result<()> + Sync + 'a;
 
 /// Status against an explicitly resolved workspace, so grouped setup during
 /// `knit clone` can report on the workspace being created rather than the
@@ -1678,7 +1652,7 @@ fn status_project(
     check: bool,
     json_output: bool,
 ) -> Result<()> {
-    status_project_with(root, project, check, json_output, &mut probe_read_access)
+    status_project_with(root, project, check, json_output, &probe_read_access)
 }
 
 fn status_project_with(
@@ -1686,7 +1660,7 @@ fn status_project_with(
     project: &KnitProject,
     check: bool,
     json_output: bool,
-    probe: &mut Probe,
+    probe: &Probe<'_>,
 ) -> Result<()> {
     // Status can select a project different from the workspace fallback.
     auth::set_project_override(Some(project.id.clone()));
@@ -1715,6 +1689,7 @@ fn status_project_with(
         .collect();
     let mut failed = false;
     let mut rows: Vec<RepoStatusRow> = Vec::new();
+    let mut probes: Vec<(usize, &str)> = Vec::new();
     for repo in &project.repos {
         let target = repo
             .remote
@@ -1821,18 +1796,11 @@ fn status_project_with(
         } else {
             !explicit || covered || ambient_ok
         };
-        let state = if check && target.is_some() && probe_eligible {
-            // Use the project root and explicit remote, including when checkout does not yet exist.
-            match probe(root, repo.remote.as_deref().unwrap()) {
-                Ok(()) => "Git read access confirmed; API/write permissions unchecked".to_string(),
-                Err(_) => {
-                    failed = true;
-                    "Git read access failed; check credential and repository access".to_string()
-                }
+        if check && target.is_some() && probe_eligible {
+            if let Some(remote) = repo.remote.as_deref() {
+                probes.push((rows.len(), remote));
             }
-        } else {
-            state
-        };
+        }
         rows.push(RepoStatusRow {
             repo: repo.id.clone(),
             host: target.as_ref().map(|(h, _)| h).cloned(),
@@ -1855,6 +1823,29 @@ fn status_project_with(
                 None
             },
         });
+    }
+    // Use the project root and explicit remote, including when checkout does not yet exist.
+    let probed: std::sync::Mutex<Vec<(usize, bool)>> = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        crate::parallel::spawn_bounded(
+            scope,
+            &probes,
+            crate::parallel::git_jobs().unwrap_or(crate::parallel::DEFAULT_GIT_JOBS),
+            |(index, remote)| {
+                let ok = probe(root, remote).is_ok();
+                if let Ok(mut probed) = probed.lock() {
+                    probed.push((*index, ok));
+                }
+            },
+        );
+    });
+    for (index, ok) in probed.into_inner().unwrap_or_default() {
+        rows[index].state = if ok {
+            "Git read access confirmed; API/write permissions unchecked".to_string()
+        } else {
+            failed = true;
+            "Git read access failed; check credential and repository access".to_string()
+        };
     }
     // Group coverage is reported even while drafting: repositories no group
     // covers are allowed, but never silently assigned. Coverage follows the
@@ -1984,15 +1975,21 @@ fn status_project_with(
     }
     // Existing installs activate plain-Git credential integration here: the
     // refresh is noninteractive and uses only saved credentials, so an
-    // upgrade never asks for a token again. A failed installation must fail
-    // the status report instead of letting it claim success.
-    let (active, cleared) = refresh_plain_git_helper(root, project)?;
+    // upgrade never asks for a token again. Its problems are warnings; only
+    // `--check` decides the exit code.
+    let report = refresh_plain_git_helper(root, project);
     if !json_output {
-        if active > 0 {
-            println!("Git authentication configured for {active} checkouts.");
+        if report.active > 0 {
+            println!(
+                "Git authentication configured for {} checkouts.",
+                report.active
+            );
         }
-        if cleared > 0 {
-            println!("Git authentication removed from {cleared} checkouts.");
+        if report.cleared > 0 {
+            println!(
+                "Git authentication removed from {} checkouts.",
+                report.cleared
+            );
         }
     }
     if check && failed {
@@ -2324,12 +2321,12 @@ mod tests {
                     .collect(),
                 );
                 auth::save(&store).unwrap();
-                status_project_with(&root, &project, true, false, &mut |_, _| Ok(())).unwrap();
+                status_project_with(&root, &project, true, false, &|_, _| Ok(())).unwrap();
                 // The child's own test harness appends its summary after the
                 // JSON document; sentinel the document so the parent can
                 // slice exactly what status printed.
                 println!("<<GROUP-STATUS-JSON>>");
-                status_project_with(&root, &project, true, true, &mut |_, _| Ok(())).unwrap();
+                status_project_with(&root, &project, true, true, &|_, _| Ok(())).unwrap();
                 println!("<<GROUP-STATUS-JSON-END>>");
             }
             // Already-classified Bitbucket credentials still get their email
@@ -2490,21 +2487,22 @@ mod tests {
                 );
                 auth::save(&store).unwrap();
                 println!("<<AMBIENT-HUMAN>>");
-                status_project_with(&root, &project, false, false, &mut |_, _| Ok(())).unwrap();
+                status_project_with(&root, &project, false, false, &|_, _| Ok(())).unwrap();
                 println!("<<AMBIENT-HUMAN-END>>");
-                let probed = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
-                let recorder = probed.clone();
-                status_project_with(&root, &project, true, false, &mut move |_, remote| {
-                    recorder.borrow_mut().push(remote.to_string());
+                let probed = std::sync::Mutex::new(Vec::<String>::new());
+                status_project_with(&root, &project, true, false, &|_, remote| {
+                    probed.lock().unwrap().push(remote.to_string());
                     Ok(())
                 })
                 .unwrap();
+                let mut probed = probed.into_inner().unwrap();
+                probed.sort();
                 println!(
                     "<<AMBIENT-PROBES>>{}<<AMBIENT-PROBES-END>>",
-                    probed.borrow().join(",")
+                    probed.join(",")
                 );
                 println!("<<AMBIENT-STATUS-JSON>>");
-                status_project_with(&root, &project, true, true, &mut |_, _| Ok(())).unwrap();
+                status_project_with(&root, &project, true, true, &|_, _| Ok(())).unwrap();
                 println!("<<AMBIENT-STATUS-JSON-END>>");
                 // URL change: the recorded allowance no longer matches, so
                 // the repository fails closed again.
@@ -2520,8 +2518,7 @@ mod tests {
                     serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
                 let error = format!(
                     "{:#}",
-                    status_project_with(&root, &moved, true, false, &mut |_, _| Ok(()))
-                        .unwrap_err()
+                    status_project_with(&root, &moved, true, false, &|_, _| Ok(())).unwrap_err()
                 );
                 assert!(
                     error.contains("Some repositories need attention"),
@@ -2543,11 +2540,11 @@ mod tests {
                 let regrouped: KnitProject =
                     serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
                 println!("<<AMBIENT-REGROUPED-HUMAN>>");
-                status_project_with(&root, &regrouped, false, false, &mut |_, _| Ok(())).unwrap();
+                status_project_with(&root, &regrouped, false, false, &|_, _| Ok(())).unwrap();
                 println!("<<AMBIENT-REGROUPED-HUMAN-END>>");
                 let error = format!(
                     "{:#}",
-                    status_project_with(&root, &regrouped, true, false, &mut |_, _| Ok(()))
+                    status_project_with(&root, &regrouped, true, false, &|_, _| Ok(()))
                         .unwrap_err()
                 );
                 assert!(

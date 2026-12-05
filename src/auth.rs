@@ -261,6 +261,16 @@ pub enum DefaultSource {
 }
 
 impl AuthStore {
+    /// Whether anything here can make Knit take over a Git remote: without
+    /// credentials, defaults, assignments or Git fallbacks every selection is
+    /// ambient, so no checkout needs a generated include.
+    pub(crate) fn has_git_policy(&self) -> bool {
+        !self.credentials.is_empty()
+            || !self.defaults.is_empty()
+            || self.projects.values().any(|bindings| !bindings.is_empty())
+            || !self.git_fallbacks.is_empty()
+    }
+
     /// The default credential for one exact host: the explicit choice when
     /// there is one, else the single credential on that host (implicit
     /// compatibility). Two or more credentials on a host without an explicit

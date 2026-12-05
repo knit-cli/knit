@@ -471,17 +471,176 @@ pub enum InstallOutcome {
     Cleared { changed: bool },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckoutKind {
+    Source,
+    Worktree,
+}
+
+/// A directory that is its own Git top level, with its resolved Git directory.
+#[derive(Clone, Debug)]
+pub struct Checkout {
+    pub name: String,
+    pub path: PathBuf,
+    pub git_dir: PathBuf,
+    pub kind: CheckoutKind,
+}
+
+/// The project's live checkouts, plus bundle worktree directories that are no
+/// longer Git checkouts (name, path).
+#[derive(Debug, Default)]
+pub struct CheckoutInventory {
+    pub checkouts: Vec<Checkout>,
+    pub leftovers: Vec<(String, PathBuf)>,
+}
+
+/// The project's source checkouts plus the worktrees of its open bundles.
+/// Only bundles with a directory under `.knit/worktrees` are read, and a
+/// directory counts only when its own `.git` resolves to a Git directory.
+pub fn live_checkouts(root: &Path, project: &KnitProject) -> CheckoutInventory {
+    let mut inventory = CheckoutInventory::default();
+    for repo in &project.repos {
+        let path = resolve_from(root, &repo.path);
+        if let Some(git_dir) = checkout_git_dir(&path) {
+            inventory.checkouts.push(Checkout {
+                name: repo.id.clone(),
+                path,
+                git_dir,
+                kind: CheckoutKind::Source,
+            });
+        }
+    }
+    let worktrees = root.join(".knit/worktrees");
+    let mut bundle_ids: Vec<String> = fs::read_dir(&worktrees)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    bundle_ids.sort();
+    for bundle_id in bundle_ids {
+        let Ok(bundle) = crate::store::read_json::<crate::model::ChangeGroup>(
+            &crate::store::bundle_path(root, &bundle_id),
+        ) else {
+            continue;
+        };
+        if bundle.project_id.as_deref() != Some(project.id.as_str()) {
+            continue;
+        }
+        let open = crate::store::bundle_is_open(&bundle);
+        let container = worktrees.join(&bundle_id);
+        let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+        for repo in &bundle.repos {
+            if let Some(recorded) = &repo.worktree_path {
+                candidates.push((repo.id.clone(), resolve_from(root, recorded)));
+            }
+            candidates.push((repo.id.clone(), container.join(&repo.id)));
+        }
+        for repo in &project.repos {
+            candidates.push((repo.id.clone(), container.join(&repo.id)));
+        }
+        for (repo_id, path) in candidates {
+            if !path.is_dir() {
+                continue;
+            }
+            let name = format!("{bundle_id}/{repo_id}");
+            match checkout_git_dir(&path) {
+                Some(git_dir) if open => inventory.checkouts.push(Checkout {
+                    name,
+                    path,
+                    git_dir,
+                    kind: CheckoutKind::Worktree,
+                }),
+                Some(_) => {}
+                None => inventory.leftovers.push((name, path)),
+            }
+        }
+    }
+    inventory.checkouts.sort_by(|a, b| a.path.cmp(&b.path));
+    inventory.checkouts.dedup_by(|a, b| a.path == b.path);
+    inventory.leftovers.sort_by(|a, b| a.1.cmp(&b.1));
+    inventory.leftovers.dedup_by(|a, b| a.1 == b.1);
+    inventory
+}
+
+fn resolve_from(root: &Path, path: &str) -> PathBuf {
+    let path = Path::new(path);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    }
+}
+
+/// The Git directory of `checkout` when the checkout is its own Git top level:
+/// `.git` is a directory, or a file whose `gitdir:` target exists. Read from
+/// disk, so Git never walks up into an enclosing repository.
+fn checkout_git_dir(checkout: &Path) -> Option<PathBuf> {
+    let dot_git = checkout.join(".git");
+    let metadata = fs::metadata(&dot_git).ok()?;
+    let git_dir = if metadata.is_dir() {
+        dot_git
+    } else {
+        let text = fs::read_to_string(&dot_git).ok()?;
+        let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+        let target = Path::new(target);
+        if target.is_absolute() {
+            target.to_path_buf()
+        } else {
+            checkout.join(target)
+        }
+    };
+    let git_dir = dunce::canonicalize(git_dir).ok()?;
+    git_dir.is_dir().then(|| git_path(git_dir))
+}
+
+// Matches the forward-slash form `git rev-parse --absolute-git-dir` prints, so
+// includeIf entries written by earlier versions keep matching.
+#[cfg(windows)]
+fn git_path(path: PathBuf) -> PathBuf {
+    PathBuf::from(path.to_string_lossy().replace('\\', "/"))
+}
+
+#[cfg(not(windows))]
+fn git_path(path: PathBuf) -> PathBuf {
+    path
+}
+
+/// The shared Git directory of a checkout: a linked worktree's `commondir`
+/// target, or the Git directory itself.
+fn common_git_dir(git_dir: &Path) -> PathBuf {
+    fs::read_to_string(git_dir.join("commondir"))
+        .ok()
+        .and_then(|text| {
+            let target = Path::new(text.trim());
+            dunce::canonicalize(if target.is_absolute() {
+                target.to_path_buf()
+            } else {
+                git_dir.join(target)
+            })
+            .ok()
+        })
+        .unwrap_or_else(|| git_dir.to_path_buf())
+}
+
 /// Install (or refresh) the Knit-owned credential helper for one checkout's
 /// forge remotes, deriving the project context from the checkout itself (the
 /// normal worktree callers). See [`install_for_project`] for the explicit
 /// variant.
 pub fn install(checkout: &Path) -> Result<InstallOutcome> {
     let context = auth::optional_project_context(checkout, None)?;
-    install_with_context(
+    let git_dir = absolute_git_dir(checkout)?;
+    install_at(
         checkout,
+        &git_dir,
+        &auth::load()?,
         context
             .as_ref()
             .map(|(root, project)| (root.as_path(), project)),
+        false,
     )
 }
 
@@ -498,7 +657,73 @@ pub fn install_for_project(
     root: &Path,
     project: &KnitProject,
 ) -> Result<InstallOutcome> {
-    install_with_context(checkout, Some((root, project)))
+    let git_dir = absolute_git_dir(checkout)?;
+    install_at(
+        checkout,
+        &git_dir,
+        &auth::load()?,
+        Some((root, project)),
+        false,
+    )
+}
+
+/// Refresh every checkout against one registry snapshot. Checkouts sharing a
+/// Git config run in order on one worker, since concurrent writers would race
+/// for its lock; separate repositories run in parallel. Results follow the
+/// input order.
+pub(crate) fn refresh_checkouts(
+    checkouts: &[Checkout],
+    registry: &auth::AuthStore,
+    context: (&Path, &KnitProject),
+) -> Vec<Result<InstallOutcome>> {
+    let mut groups: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
+    for (index, checkout) in checkouts.iter().enumerate() {
+        groups
+            .entry(common_git_dir(&checkout.git_dir))
+            .or_default()
+            .push(index);
+    }
+    let groups: Vec<Vec<usize>> = groups.into_values().collect();
+    let results: std::sync::Mutex<Vec<Option<Result<InstallOutcome>>>> =
+        std::sync::Mutex::new(checkouts.iter().map(|_| None).collect());
+    let limit = crate::parallel::git_jobs().unwrap_or(crate::parallel::DEFAULT_GIT_JOBS);
+    std::thread::scope(|scope| {
+        crate::parallel::spawn_bounded(scope, &groups, limit, |group| {
+            for &index in group {
+                let checkout = &checkouts[index];
+                let outcome = install_at(
+                    &checkout.path,
+                    &checkout.git_dir,
+                    registry,
+                    Some(context),
+                    checkout.kind == CheckoutKind::Source,
+                );
+                if let Ok(mut results) = results.lock() {
+                    results[index] = Some(outcome);
+                }
+            }
+        });
+    });
+    results
+        .into_inner()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|outcome| outcome.unwrap_or_else(|| Err(anyhow::anyhow!("refresh did not run"))))
+        .collect()
+}
+
+/// Remove this checkout's generated include and its `includeIf` entry, before
+/// the checkout is deleted. Best effort; does nothing when no include exists.
+pub fn uninstall(checkout: &Path) {
+    let Some(git_dir) = checkout_git_dir(checkout) else {
+        return;
+    };
+    let include_path = git_dir.join(CREDENTIAL_INCLUDE);
+    if !include_path.exists() {
+        return;
+    }
+    let _ = fs::remove_file(&include_path);
+    config_remove_include(checkout, &git_dir);
 }
 
 /// Install (or refresh) the Knit-owned credential helper for one checkout's
@@ -514,84 +739,88 @@ pub fn install_for_project(
 /// mutation. The include lives in the checkout's actual Git directory,
 /// referenced by an exact `includeIf "gitdir:"` condition, so main checkout
 /// and linked worktrees carry independent includes; an explicit workspace/
-/// project context rides the helper arguments.
-fn install_with_context(
+/// project context rides the helper arguments. Runs one config read and,
+/// when something changes, one write; `prune_worktrees` also drops entries
+/// left by removed linked worktrees (see [`prune_removed_worktree_includes`]).
+fn install_at(
     checkout: &Path,
+    git_dir: &Path,
+    registry: &auth::AuthStore,
     context: Option<(&Path, &KnitProject)>,
+    prune_worktrees: bool,
 ) -> Result<InstallOutcome> {
-    let git_dir = absolute_git_dir(checkout)?;
-    let registry = auth::load()?;
+    let include_path = git_dir.join(CREDENTIAL_INCLUDE);
+    if !registry.has_git_policy() && !include_path.exists() {
+        return Ok(InstallOutcome::Cleared { changed: false });
+    }
+    let config = read_local_config(checkout)?;
+    if prune_worktrees {
+        prune_removed_worktree_includes(checkout, git_dir, &config);
+    }
     let mut rewrites: Vec<(String, String)> = Vec::new();
     let mut targets: Vec<String> = Vec::new();
-    for remote in all_remotes(checkout) {
-        // Raw configured URLs: `git remote get-url` would apply the very
-        // include this installer writes, so a second activation would read
-        // its own HTTPS rewrite back as the stored URL and drop the SSH
-        // mapping. `remote.<name>.pushurl` is empty unless set explicitly,
-        // in which case pushes reuse the fetch URLs already collected.
-        let urls = raw_remote_urls(checkout, &remote, false)
-            .into_iter()
-            .chain(raw_remote_urls(checkout, &remote, true));
-        for url in urls {
-            if auth::is_local_remote(&url) {
-                continue;
-            }
-            let Ok((host, path)) = auth::remote_target(&url) else {
-                continue;
-            };
-            // Metadata only: no secret is read during installation, and no
-            // process-global project override is set — explicit context goes
-            // through the pure selection function.
-            let target = (host.clone(), path);
-            let selected = auth::select_credential_with_context(&registry, context, &target);
-            // Verified ordinary Git access belongs only to a host default.
-            // Explicit repository assignments still install the strict helper.
-            if let Some(fallback) = auth::git_fallback_with_context(&registry, context, &target)
-                .ok()
-                .flatten()
-            {
-                if fallback.transport == auth::GitFallbackTransport::Ssh {
-                    if let Some(ssh) = crate::git_fallback::ssh_url(&url) {
-                        if ssh != url {
-                            rewrites.push((ssh, url));
-                        }
+    // Raw configured URLs, fetch URLs before push URLs per remote: the
+    // include this installer writes must never be read back as the stored URL.
+    for url in remote_urls_in(&config) {
+        if auth::is_local_remote(&url) {
+            continue;
+        }
+        let Ok((host, path)) = auth::remote_target(&url) else {
+            continue;
+        };
+        let target = (host.clone(), path);
+        let selected = auth::select_credential_with_context(registry, context, &target);
+        // Verified ordinary Git access belongs only to a host default.
+        // Explicit repository assignments still install the strict helper.
+        if let Some(fallback) = auth::git_fallback_with_context(registry, context, &target)
+            .ok()
+            .flatten()
+        {
+            if fallback.transport == auth::GitFallbackTransport::Ssh {
+                if let Some(ssh) = crate::git_fallback::ssh_url(&url) {
+                    if ssh != url {
+                        rewrites.push((ssh, url));
                     }
                 }
-                continue;
             }
-            // Every taken-over URL is pinned to its exact HTTP(S) target. A
-            // refused selection must not keep SSH either: the SSH agent
-            // would silently bypass the fail-closed helper. A URL with no
-            // selection contributes nothing, so ambient access survives.
-            if matches!(selected, Ok(None)) {
-                continue;
-            }
-            if let Ok((scheme, exact_host, exact_path)) = exact_target(&url) {
-                let exact_url = format!("{scheme}://{exact_host}/{exact_path}");
-                targets.push(exact_url.clone());
-                if !rewrites
-                    .iter()
-                    .any(|(target, original)| target == &exact_url && original == &url)
-                {
-                    rewrites.push((exact_url, url));
-                }
+            continue;
+        }
+        // A refused selection must not keep SSH either: the SSH agent would
+        // silently bypass the fail-closed helper. A URL with no selection
+        // contributes nothing, so ambient access survives.
+        if matches!(selected, Ok(None)) {
+            continue;
+        }
+        if let Ok((scheme, exact_host, exact_path)) = exact_target(&url) {
+            let exact_url = format!("{scheme}://{exact_host}/{exact_path}");
+            targets.push(exact_url.clone());
+            if !rewrites
+                .iter()
+                .any(|(target, original)| target == &exact_url && original == &url)
+            {
+                rewrites.push((exact_url, url));
             }
         }
     }
     rewrites.sort();
-    // One credential section per exact HTTP(S) repository URL represented by
-    // the taken-over remotes — derived from the rewrites, never the host.
     targets.sort();
     targets.dedup();
-    let include_path = git_dir.join(CREDENTIAL_INCLUDE);
+    let key = include_key(git_dir);
+    let value = include_entry_value(git_dir);
+    let linked = config
+        .iter()
+        .any(|(name, entry)| is_include_key(name, git_dir) && entry == &value);
     if targets.is_empty() && rewrites.is_empty() {
-        if !include_path.exists() {
-            config_remove_include(checkout, &git_dir);
-            return Ok(InstallOutcome::Cleared { changed: false });
+        let existed = include_path.exists();
+        if existed {
+            fs::remove_file(&include_path).context("removing generated Git credential include")?;
         }
-        fs::remove_file(&include_path).context("removing generated Git credential include")?;
-        config_remove_include(checkout, &git_dir);
-        return Ok(InstallOutcome::Cleared { changed: true });
+        if linked {
+            config_remove_include(checkout, git_dir);
+        }
+        return Ok(InstallOutcome::Cleared {
+            changed: existed || linked,
+        });
     }
     let executable = helper_executable()?;
     let executable = executable.to_string_lossy();
@@ -616,16 +845,105 @@ fn install_with_context(
             true
         }
     };
-    config_ensure_include(checkout, &git_dir)?;
+    if !linked {
+        raw_git(checkout, &["config", "--local", "--add", &key, &value])
+            .context("linking generated Git credential include")?;
+    }
     Ok(InstallOutcome::Active { changed })
 }
 
 /// The checkout's actual Git directory: the main `.git`, or a linked worktree's
 /// `.git/worktrees/<name>` — where this checkout's generated include lives.
+/// Refuses a directory that is not its own Git top level, so a stray
+/// directory inside another repository never configures that repository.
 fn absolute_git_dir(checkout: &Path) -> Result<PathBuf> {
-    let output = raw_git(checkout, &["rev-parse", "--absolute-git-dir"])
-        .context("locating the repository's Git directory")?;
-    Ok(PathBuf::from(output.trim()))
+    checkout_git_dir(checkout).with_context(|| {
+        format!(
+            "{} is not a Git checkout (it has no `.git` of its own); Knit leaves any enclosing repository alone",
+            checkout.display()
+        )
+    })
+}
+
+/// The repository-local config as (key, value) pairs, in file order, without
+/// following includes (the generated include must not be read back).
+fn read_local_config(checkout: &Path) -> Result<Vec<(String, String)>> {
+    let output = Command::new("git")
+        .args(["config", "--local", "--no-includes", "--list", "-z"])
+        .current_dir(checkout)
+        .output()
+        .context("reading the repository's Git configuration")?;
+    if !output.status.success() {
+        bail!(
+            "reading the Git configuration of {} failed: {}",
+            checkout.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(parse_config_list(&String::from_utf8_lossy(&output.stdout)))
+}
+
+fn parse_config_list(text: &str) -> Vec<(String, String)> {
+    text.split('\0')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| match entry.split_once('\n') {
+            Some((key, value)) => (key.to_owned(), value.to_owned()),
+            None => (entry.to_owned(), String::new()),
+        })
+        .collect()
+}
+
+/// Remote URLs from `remote.<name>.url`, then `remote.<name>.pushurl`, per
+/// remote in the order the remotes first appear.
+fn remote_urls_in(config: &[(String, String)]) -> Vec<String> {
+    let remote_url = |key: &str| -> Option<(String, bool)> {
+        let rest = key.strip_prefix("remote.")?;
+        if let Some(name) = rest.strip_suffix(".pushurl") {
+            return Some((name.to_owned(), true));
+        }
+        rest.strip_suffix(".url")
+            .map(|name| (name.to_owned(), false))
+    };
+    let mut remotes: Vec<String> = Vec::new();
+    for (key, _) in config {
+        if let Some((name, _)) = remote_url(key) {
+            if !remotes.contains(&name) {
+                remotes.push(name);
+            }
+        }
+    }
+    let mut urls = Vec::new();
+    for remote in &remotes {
+        for push in [false, true] {
+            urls.extend(
+                config
+                    .iter()
+                    .filter(|(key, _)| remote_url(key) == Some((remote.clone(), push)))
+                    .map(|(_, value)| value.clone()),
+            );
+        }
+    }
+    urls
+}
+
+/// Drop `includeIf` entries this source checkout's config carries for linked
+/// worktrees whose Git admin directory no longer exists: Git reuses worktree
+/// names, so a stale entry would apply to an unrelated later worktree.
+fn prune_removed_worktree_includes(checkout: &Path, git_dir: &Path, config: &[(String, String)]) {
+    let worktrees = git_dir.join("worktrees");
+    for (key, value) in config {
+        let value = Path::new(value);
+        let Some(admin) = value.parent() else {
+            continue;
+        };
+        let generated = value.file_name().and_then(|name| name.to_str())
+            == Some(CREDENTIAL_INCLUDE)
+            && admin.parent() == Some(worktrees.as_path())
+            && is_include_key(key, admin);
+        if generated && !admin.exists() {
+            config_remove_include(checkout, admin);
+        }
+    }
 }
 
 fn render_include(
@@ -745,37 +1063,20 @@ fn include_entry_value(git_dir: &Path) -> String {
         .to_string()
 }
 
-/// Link the generated include from the shared config: `git config --local`
-/// writes the common config, and the exact `includeIf` condition activates
-/// the include only for this checkout's Git directory, leaving linked
-/// worktrees free to carry their own. The draft's legacy unconditional
-/// `include.path = knit-credentials.inc` link is removed where present.
-fn config_ensure_include(checkout: &Path, git_dir: &Path) -> Result<()> {
-    let key = format!("includeIf.{}.path", include_condition(git_dir));
-    let value = include_entry_value(git_dir);
-    let present = raw_git(
-        checkout,
-        &[
-            "config",
-            "--local",
-            "--fixed-value",
-            "--get-all",
-            &key,
-            &value,
-        ],
-    )
-    .is_some_and(|values| !values.trim().is_empty());
-    if !present {
-        raw_git(checkout, &["config", "--local", "--add", &key, &value])
-            .context("linking generated Git credential include")?;
-    }
-    Ok(())
+fn include_key(git_dir: &Path) -> String {
+    format!("includeIf.{}.path", include_condition(git_dir))
+}
+
+/// Whether a key from `git config --list` (section and variable lowercased,
+/// subsection verbatim) is this Git directory's `includeIf` path.
+fn is_include_key(listed: &str, git_dir: &Path) -> bool {
+    listed == format!("includeif.{}.path", include_condition(git_dir))
 }
 
 /// Remove this checkout's conditional link by exact key and value, so any
 /// other worktree's entry in the shared config stays untouched.
 fn config_remove_include(checkout: &Path, git_dir: &Path) {
-    let key = format!("includeIf.{}.path", include_condition(git_dir));
+    let key = include_key(git_dir);
     let _ = raw_git(
         checkout,
         &[
@@ -840,19 +1141,6 @@ pub(crate) fn remote_urls(cwd: &Path, target: &str, push: bool) -> Vec<String> {
     raw_git(cwd, &args)
         .map(|urls| urls.lines().map(str::to_owned).collect())
         .unwrap_or_else(|| vec![target.to_owned()])
-}
-
-/// Configured remote URLs before any `insteadOf` rewriting: the installer
-/// must see what the user stored, not what Knit previously rewrote it to.
-fn raw_remote_urls(cwd: &Path, target: &str, push: bool) -> Vec<String> {
-    let key = if push {
-        format!("remote.{target}.pushurl")
-    } else {
-        format!("remote.{target}.url")
-    };
-    raw_git(cwd, &["config", "--get-all", &key])
-        .map(|urls| urls.lines().map(str::to_owned).collect())
-        .unwrap_or_default()
 }
 
 pub(crate) fn default_remote(cwd: &Path, push: bool) -> String {

@@ -1327,3 +1327,191 @@ fn second_project_cannot_disturb_first_worktree_credentials() {
     );
     fs::remove_dir_all(harness.root).unwrap();
 }
+
+impl PlainGitHarness {
+    fn knit_status(&self, args: &[&str], trace: Option<&Path>) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_knit"));
+        command
+            .current_dir(&self.workspace)
+            .env("KNIT_HOME", self.root.join("home"))
+            .env("GIT_CONFIG_GLOBAL", self.root.join("ambient-gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("KNIT_ADVICE", "false")
+            .env_remove("KNIT_BUNDLE")
+            .env_remove("GIT_TRACE")
+            .args(args);
+        if let Some(trace) = trace {
+            command.env("GIT_TRACE", trace);
+        }
+        command.output().unwrap()
+    }
+
+    fn save_github_default(&self) {
+        self.write_forge_auth(&json!({
+            "credentials": {"gh": {"provider": "github", "host": "github.com"}},
+            "defaults": {"github.com": "gh"}
+        }));
+        fs::write(
+            self.root.join("home/forge-secrets.json"),
+            serde_json::to_vec(&json!({"gh": "synthetic-secret"})).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+fn git_processes(trace: &Path) -> Vec<String> {
+    fs::read_to_string(trace)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains("trace: built-in: git") || line.contains("trace: exec: git"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn stray_worktree_directory_never_configures_the_enclosing_repository() {
+    let harness = plain_git_harness();
+    git(&harness.workspace, ["init", "-q"]);
+    git(
+        &harness.workspace,
+        [
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/outer/outer.git",
+        ],
+    );
+    add_project_checkout(&harness, "app", "https://github.com/org/app.git");
+    harness.save_github_default();
+    harness.knit(&harness.workspace, &["bundle", "stray", "--offline"]);
+    let worktree = harness.workspace.join(".knit/worktrees/stray/app");
+    fs::remove_file(worktree.join(".git")).unwrap();
+
+    let output = harness.knit_status(&["auth", "status"], None);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let config = fs::read_to_string(harness.workspace.join(".git/config")).unwrap();
+    assert!(!config.contains("includeIf"), "{config}");
+    assert!(!harness.workspace.join(".git/knit-credentials.inc").exists());
+    fs::remove_dir_all(harness.root).unwrap();
+}
+
+#[test]
+fn status_names_a_leftover_directory_and_still_exits_zero() {
+    let harness = plain_git_harness();
+    add_project_checkout(&harness, "app", "https://github.com/org/app.git");
+    harness.knit(&harness.workspace, &["bundle", "leftover", "--offline"]);
+    let worktree = harness.workspace.join(".knit/worktrees/leftover/app");
+    fs::remove_file(worktree.join(".git")).unwrap();
+
+    let output = harness.knit_status(&["auth", "status"], None);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(".knit/worktrees/leftover/app") && stderr.contains("not a Git checkout"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("run `knit auth status`"), "{stderr}");
+
+    let output = harness.knit_status(&["auth", "status", "--json"], None);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["project"], "demo");
+    fs::remove_dir_all(harness.root).unwrap();
+}
+
+#[test]
+fn status_with_an_empty_registry_spawns_no_git_process() {
+    let harness = plain_git_harness();
+    add_project_checkout(&harness, "app", "https://github.com/org/app.git");
+    add_project_checkout(&harness, "web", "https://github.com/org/web.git");
+    harness.knit(&harness.workspace, &["bundle", "quiet", "--offline"]);
+    let trace = harness.root.join("git-trace.log");
+
+    let output = harness.knit_status(&["auth", "status"], Some(&trace));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let processes = git_processes(&trace);
+    assert!(processes.is_empty(), "{processes:#?}");
+
+    // With a saved credential each of the four checkouts reads its config
+    // once and writes at most once; a second run has nothing to write.
+    harness.save_github_default();
+    fs::remove_file(&trace).ok();
+    assert!(harness
+        .knit_status(&["auth", "status"], Some(&trace))
+        .status
+        .success());
+    let processes = git_processes(&trace);
+    assert!(processes.len() <= 8, "{processes:#?}");
+    fs::remove_file(&trace).ok();
+    assert!(harness
+        .knit_status(&["auth", "status"], Some(&trace))
+        .status
+        .success());
+    let processes = git_processes(&trace);
+    assert_eq!(processes.len(), 4, "{processes:#?}");
+    assert!(
+        processes.iter().all(|line| line.contains("config --local")),
+        "{processes:#?}"
+    );
+    fs::remove_dir_all(harness.root).unwrap();
+}
+
+#[test]
+fn removed_worktrees_leave_no_include_entry_behind() {
+    let harness = plain_git_harness();
+    let app = add_project_checkout(&harness, "app", "https://github.com/org/app.git");
+    harness.save_github_default();
+    harness.knit(&harness.workspace, &["auth", "status"]);
+    harness.knit(&harness.workspace, &["bundle", "first", "--offline"]);
+    harness.knit(&harness.workspace, &["bundle", "second", "--offline"]);
+    let includes = |repo: &Path| {
+        git(repo, ["config", "--local", "--get-regexp", "^includeif\\."])
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(includes(&app).len(), 3, "{:#?}", includes(&app));
+
+    // Knit's own teardown removes the entry with the worktree.
+    harness.knit(
+        &harness.workspace,
+        &["bundle", "archive", "first", "--force"],
+    );
+    let remaining = includes(&app);
+    assert_eq!(remaining.len(), 2, "{remaining:#?}");
+
+    // A worktree removed behind Knit's back is pruned by the next refresh.
+    git(
+        &app,
+        [
+            "worktree",
+            "remove",
+            "--force",
+            harness
+                .workspace
+                .join(".knit/worktrees/second/app")
+                .to_str()
+                .unwrap(),
+        ],
+    );
+    harness.knit(&harness.workspace, &["auth", "status"]);
+    let remaining = includes(&app);
+    assert_eq!(remaining.len(), 1, "{remaining:#?}");
+    assert!(
+        !remaining[0].contains("/worktrees/"),
+        "only the main checkout's entry may remain: {remaining:#?}"
+    );
+    fs::remove_dir_all(harness.root).unwrap();
+}
