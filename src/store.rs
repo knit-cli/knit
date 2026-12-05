@@ -29,6 +29,10 @@ impl ActiveBundle {
             _lock: None,
         }
     }
+
+    pub fn holds_lock(&self) -> bool {
+        self._lock.is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -319,10 +323,10 @@ pub(crate) fn acquire_history_lock(root: &Path, project_id: &str) -> Result<Knit
 pub(crate) fn acquire_lock(root: &Path, name: &str, wait: Duration) -> Result<KnitLock> {
     // Debug builds only: lets tests exercise the timeout without waiting a minute.
     #[cfg(debug_assertions)]
-    let wait = env::var("KNIT_LOCK_WAIT_SECONDS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .map_or(wait, Duration::from_secs);
+    let wait = match env::var("KNIT_LOCK_WAIT_SECONDS") {
+        Ok(value) if !wait.is_zero() => value.parse().map_or(wait, Duration::from_secs),
+        _ => wait,
+    };
     let dir = root.join(".knit/locks");
     fs::create_dir_all(&dir)
         .with_context(|| format!("failed to create Knit lock directory {}", dir.display()))?;
@@ -365,6 +369,18 @@ pub(crate) fn acquire_lock(root: &Path, name: &str, wait: Duration) -> Result<Kn
         std::thread::sleep(pause.min(wait.saturating_sub(waited)));
         pause = (pause * 2).min(Duration::from_millis(100));
     }
+}
+
+/// Take `.knit/locks/<name>.lock` only when nobody holds it; `None` when someone does.
+pub(crate) fn try_named_lock(root: &Path, name: &str) -> Result<Option<KnitLock>> {
+    if let Ok(lock) = acquire_lock(root, name, Duration::ZERO) {
+        return Ok(Some(lock));
+    }
+    let path = root.join(".knit/locks").join(format!("{name}.lock"));
+    if held_lock_holder(&path)?.is_some() {
+        return Ok(None);
+    }
+    acquire_lock(root, name, Duration::ZERO).map(Some)
 }
 
 /// Describe who holds the lock at `path`, or `None` when nobody holds it right now.
@@ -511,20 +527,11 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8], mode: WriteMode) -> Result
         let _ = fs::remove_file(&temp_path);
         return Err(error).with_context(|| format!("failed to write {}", temp_path.display()));
     }
-    match through_a_replace(|| fs::rename(&temp_path, path)) {
-        Ok(()) => {}
-        // Windows refuses to rename over an existing file; fall back to
-        // replace-then-rename, accepting the tiny non-atomic window there.
-        Err(_) if cfg!(windows) && path.exists() => {
-            fs::remove_file(path)
-                .with_context(|| format!("failed to replace {}", path.display()))?;
-            fs::rename(&temp_path, path)
-                .with_context(|| format!("failed to write {}", path.display()))?;
-        }
-        Err(error) => {
-            let _ = fs::remove_file(&temp_path);
-            return Err(error).with_context(|| format!("failed to write {}", path.display()));
-        }
+    // rename replaces the destination on Windows too; a failed rename leaves
+    // the previous file in place.
+    if let Err(error) = through_a_replace(|| fs::rename(&temp_path, path)) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error).with_context(|| format!("failed to write {}", path.display()));
     }
     // The rename is durable only once the directory entry reaches the disk.
     #[cfg(unix)]

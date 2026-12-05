@@ -738,8 +738,11 @@ pub(crate) fn mergeability_checks(
         Ok(limit) => limit,
         Err(error) => return (checks, vec![format!("{error:#}")]),
     };
-    let mut results: Vec<(usize, Option<MergeCheck>, Option<String>)> =
-        super::super::in_order(&repos, limit, |(_, pending)| {
+    let mut results: Vec<(usize, Option<MergeCheck>, Option<String>)> = super::super::in_order(
+        &repos,
+        limit,
+        |(repo, _)| repo.to_string(),
+        |(_, pending)| {
             pending
                 .iter()
                 .map(|step| {
@@ -751,10 +754,11 @@ pub(crate) fn mergeability_checks(
                     (index, check, error)
                 })
                 .collect::<Vec<_>>()
-        })
-        .into_iter()
-        .flatten()
-        .collect();
+        },
+    )
+    .into_iter()
+    .flatten()
+    .collect();
     results.sort_by_key(|(index, _, _)| *index);
     for (_, check, error) in results {
         checks.extend(check);

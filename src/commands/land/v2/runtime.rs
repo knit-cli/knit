@@ -141,9 +141,12 @@ pub(super) fn preflight(
         .iter()
         .filter(|step| matches!(step["type"].as_str(), Some("merge_pr" | "wait_checks")))
         .collect();
-    super::super::in_order(&reviews, crate::parallel::forge_jobs()?, |step| {
-        preflight_review(step, plan, bundle, roots, existing)
-    })
+    super::super::in_order(
+        &reviews,
+        crate::parallel::forge_jobs()?,
+        |step| step["id"].as_str().unwrap_or_default().to_string(),
+        |step| preflight_review(step, plan, bundle, roots, existing),
+    )
     .into_iter()
     .collect()
 }
@@ -615,32 +618,26 @@ pub(super) fn forward(
                 }
             }
             pending = rest;
-            let results = std::thread::scope(|scope| {
-                let handles: Vec<_> = batch
-                    .into_iter()
-                    .map(|s| {
-                        scope.spawn(move || {
-                            let result = forward_step(s, plan, bundle, roots, journal);
-                            if let Some(e) = result.as_ref().err().filter(|e| {
-                                e.downcast_ref::<super::gates::LandingPaused>().is_none()
-                            }) {
-                                journal.edit_step(s["id"].as_str().unwrap(), |r| {
-                                    r["status"] = json!("failed");
-                                    r["error"] = json!(format!("{e:#}"));
-                                })?;
-                            }
-                            result
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join()
-                            .unwrap_or_else(|_| Err(anyhow::anyhow!("landing worker panicked")))
-                    })
-                    .collect::<Vec<_>>()
-            });
+            let results = crate::parallel::fan_out(
+                &batch,
+                batch.len(),
+                |s| s["id"].as_str().unwrap_or_default().to_string(),
+                |s| {
+                    let result = forward_step(s, plan, bundle, roots, journal);
+                    if let Some(e) = result
+                        .as_ref()
+                        .err()
+                        .filter(|e| e.downcast_ref::<super::gates::LandingPaused>().is_none())
+                    {
+                        journal.edit_step(s["id"].as_str().unwrap(), |r| {
+                            r["status"] = json!("failed");
+                            r["error"] = json!(format!("{e:#}"));
+                        })?;
+                    }
+                    result
+                },
+                |_, _| {},
+            );
             // Joining the entire batch is mandatory before compensation. A
             // real failure outranks a gate that paused in the same batch.
             let mut paused = None;

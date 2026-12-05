@@ -886,7 +886,22 @@ impl Drop for PreparedPrivate {
 }
 
 fn write_private<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    prepare_private(path, value)?.commit()
+    let mut bytes = serde_json::to_vec_pretty(value).context("Cannot serialize forge config")?;
+    bytes.push(b'\n');
+    create_private_dir(path)?;
+    crate::store::atomic_write(path, &bytes, crate::store::WriteMode::Private)
+        .context("Cannot save private forge config")
+}
+
+fn create_private_dir(path: &Path) -> Result<()> {
+    let parent = path.parent().context("private config has no parent")?;
+    fs::create_dir_all(parent).context("Cannot create personal forge credential directory")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 fn prepare_private<T: Serialize>(path: &Path, value: &T) -> Result<PreparedPrivate> {
@@ -897,13 +912,7 @@ fn prepare_private<T: Serialize>(path: &Path, value: &T) -> Result<PreparedPriva
 
 fn prepare_private_bytes(path: &Path, bytes: &[u8]) -> Result<PreparedPrivate> {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
-    let parent = path.parent().context("private config has no parent")?;
-    fs::create_dir_all(parent).context("Cannot create personal forge credential directory")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-    }
+    create_private_dir(path)?;
     let temporary = path.with_extension(format!(
         "{}.{}.tmp",
         std::process::id(),

@@ -4,7 +4,7 @@
 //! config, or disk. Persistent helper installation lives in
 //! `super::helpers`; clone and fetch rely on those installed helpers.
 
-use super::client::request;
+use super::client::SyncClient;
 use crate::model::KnitRemote;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -50,9 +50,7 @@ pub(crate) fn request_forge_credential(
         host,
         path,
     })?;
-    let response = request(
-        remote,
-        token,
+    let response = SyncClient::new("", remote, Some(token.to_string())).request(
         "POST",
         "/me/forge-credentials/git",
         Some(&payload),

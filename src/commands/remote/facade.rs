@@ -14,7 +14,7 @@ use super::history::{pull_history_from_remote, push_history_to_remote};
 use super::pull::pull_views_from_remote;
 use super::push::{
     push_all_bundles_to_remote, push_architecture_to_remote, push_bundle_to_remote,
-    push_kg_graph_to_remote, push_views_to_remote,
+    push_kg_graph_to_remote, push_views_to_remote, SweepSummary,
 };
 use crate::commands::push::PushForce;
 use crate::output as out;
@@ -160,11 +160,11 @@ pub fn sync_push(
             // One honest total: the resolved bundle's own push plus the
             // sweep's. Reporting the sweep's count alone said "pushed 0
             // bundle artifact(s)" right under "pushed <bundle>".
-            let mut pushed = 0usize;
+            let mut summary = SweepSummary::default();
             match &active_id {
                 Some(_) => match push_bundle_to_remote(remote, None, force) {
-                    Ok(()) => pushed += 1,
-                    Err(error) => failures.push(format!("{remote} bundle: {error:#}")),
+                    Ok(()) => summary.pushed += 1,
+                    Err(error) => summary.failures.push(format!("{error:#}")),
                 },
                 None => {
                     if let Err(error) = push_history_to_remote(project, remote) {
@@ -173,10 +173,28 @@ pub fn sync_push(
                 }
             }
             match push_all_bundles_to_remote(remote, None, active_id, force) {
-                Ok(swept) => pushed += swept,
+                Ok(swept) => {
+                    summary.pushed += swept.pushed;
+                    summary.unchanged += swept.unchanged;
+                    summary.busy += swept.busy;
+                    summary.failures.extend(swept.failures);
+                }
                 Err(error) => failures.push(format!("{remote} bundles: {error:#}")),
             }
-            println!("{} {pushed} bundle artifact(s)", out::movement("pushed"));
+            println!(
+                "{} {} bundle artifact(s), {} unchanged, {} skipped busy, {} failed",
+                out::movement("pushed"),
+                summary.pushed,
+                summary.unchanged,
+                summary.busy,
+                summary.failures.len()
+            );
+            failures.extend(
+                summary
+                    .failures
+                    .into_iter()
+                    .map(|failure| format!("{remote} bundle {failure}")),
+            );
         } else if targets.history {
             if let Err(error) = push_history_to_remote(project, remote) {
                 failures.push(format!("{remote} history: {error:#}"));

@@ -2032,11 +2032,7 @@ fn handle_fake_remote_bundle_request(
             }
         }
         ("GET", ["api", "v1", "bundles", bundle_id]) => {
-            let record = dir.join("artifact-fetches.txt");
-            let mut fetched = fs::read_to_string(&record).unwrap_or_default();
-            fetched.push_str(bundle_id);
-            fetched.push('\n');
-            fs::write(&record, fetched).unwrap();
+            append_line_locked(&dir.join("artifact-fetches.txt"), bundle_id).unwrap();
             match fs::read_to_string(dir.join(format!("bundle-{bundle_id}.json"))) {
                 Ok(body) => (200, body),
                 Err(_) => (
@@ -2170,6 +2166,14 @@ fn respond_with_json(stream: &mut std::net::TcpStream, body: &str) -> std::io::R
 /// - `enforce-fast-forward`: POSTs without `force: true` are refused with a
 ///   plain 409, like a remote whose ledger is ahead
 /// - `reject-node-type`: artifact POSTs containing this node type fail with 503
+/// - `fail-artifact-<slug>`: that bundle's artifact POSTs answer with the HTTP
+///   status the file holds
+/// - `hold-artifact-<slug>`: that bundle's artifact POST writes
+///   `held-artifact-<slug>` and answers only once `release-artifact-<slug>`
+///   exists
+///
+/// Every request is appended to `<dir>/requests.log` as `METHOD /path`; read
+/// them with [`recorded_requests`].
 pub fn spawn_fake_remote_push_api(dir: &Path) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -2227,6 +2231,7 @@ fn handle_fake_remote_push_request(
         .trim_start_matches('/')
         .to_string();
     let segments: Vec<&str> = path.split('/').collect();
+    record_request(dir, &method, &path)?;
     if method == "PATCH" && matches!(segments.as_slice(), ["api", "v1", "projects", _]) {
         let record = dir.join("project-shape-writes.jsonl");
         let mut existing = fs::read_to_string(&record).unwrap_or_default();
@@ -2237,6 +2242,11 @@ fn handle_fake_remote_push_request(
     let (status, response) = match (method.as_str(), segments.as_slice()) {
         ("GET" | "PUT", ["api", "v1", "projects", _, "landing-recipes"]) => {
             fake_recipe_request(dir, &method, &body)?
+        }
+        ("GET", ["api", "v1", "projects", _, "landing-artifacts"])
+            if dir.join("landing-plans.json").exists() =>
+        {
+            (200, fs::read_to_string(dir.join("landing-plans.json"))?)
         }
         ("GET", ["api", "v1", "me", "access-token"]) => (
             200,
@@ -2415,6 +2425,10 @@ fn handle_fake_remote_push_request(
         }
         ("POST", ["api", "v1", "bundles", bundle_id, "artifacts"]) => {
             let slug = bundle_id.trim_start_matches("rb-");
+            if dir.join(format!("hold-artifact-{slug}")).exists() {
+                fs::write(dir.join(format!("held-artifact-{slug}")), "")?;
+                wait_for_path(&dir.join(format!("release-artifact-{slug}")));
+            }
             let state = body["payload"]["state"].as_str().unwrap_or("unset");
             let record = dir.join(format!("artifact-{slug}.states"));
             let mut existing = fs::read_to_string(&record).unwrap_or_default();
@@ -2457,7 +2471,15 @@ fn handle_fake_remote_push_request(
                         .any(|node| node["type"].as_str() == Some(kind.trim()))
                 })
             });
-            let result = if reject {
+            let injected = fs::read_to_string(dir.join(format!("fail-artifact-{slug}")))
+                .ok()
+                .and_then(|status| status.trim().parse::<u16>().ok());
+            let result = if let Some(status) = injected {
+                (
+                    status,
+                    format!(r#"{{"error":{{"message":"stub refused /{path}"}}}}"#),
+                )
+            } else if reject {
                 (503, r#"{"error":{"kind":"unavailable","message":"injected artifact publication failure"}}"#.to_string())
             } else if let Some(expected) = expected {
                 // Compare-and-swap: accept only when the lease matches the
@@ -2509,6 +2531,47 @@ fn handle_fake_remote_push_request(
         response.len()
     )?;
     stream.flush()
+}
+
+fn record_request(dir: &Path, method: &str, path: &str) -> std::io::Result<()> {
+    append_line_locked(&dir.join("requests.log"), &format!("{method} /{path}"))
+}
+
+/// Append one line to a log several stub request threads write at once.
+fn append_line_locked(path: &Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOG_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    writeln!(log, "{line}")
+}
+
+/// The requests a fake sync remote received, as `METHOD /path` lines.
+pub fn recorded_requests(dir: &Path) -> Vec<String> {
+    fs::read_to_string(dir.join("requests.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Block until `path` exists. Panics after two minutes so a broken handshake
+/// fails the test instead of hanging the suite.
+pub fn wait_for_path(path: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !path.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 /// Run knit capturing stdout and stderr separately: `--json` commands put the

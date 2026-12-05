@@ -1329,23 +1329,18 @@ fn safe_timestamp() -> String {
 }
 
 /// Run `work` over `jobs`, at most `limit` at a time, and return the results
-/// in job order.
+/// in job order. `label` names a job in its retry notes.
 pub(crate) fn in_order<T: Sync, R: Send>(
     jobs: &[T],
     limit: usize,
-    work: impl Fn(&T) -> R + Send + Sync,
+    label: impl Fn(&T) -> String,
+    work: impl Fn(&T) -> R + Sync,
 ) -> Vec<R> {
-    let indexed: Vec<(usize, &T)> = jobs.iter().enumerate().collect();
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let mut results: Vec<(usize, R)> = std::thread::scope(|scope| {
-        crate::parallel::spawn_bounded(scope, &indexed, limit, move |&(index, job)| {
-            // The receiver outlives every worker; a send cannot fail.
-            let _ = sender.send((index, work(job)));
-        });
-        receiver.iter().collect()
-    });
-    results.sort_by_key(|(index, _)| *index);
-    results.into_iter().map(|(_, result)| result).collect()
+    crate::parallel::fan_out(jobs, limit, label, |job| Ok(work(job)), |_, _| {})
+        .into_iter()
+        // A job only fails by panicking; keep that a panic here.
+        .map(|result| result.unwrap_or_else(|error| panic!("{error:#}")))
+        .collect()
 }
 
 #[cfg(test)]

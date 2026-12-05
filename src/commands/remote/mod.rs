@@ -8,6 +8,7 @@
 //! - [`pull`] pulling/fetching recorded bundle state and remote bundle cleanup
 //! - [`history`] project history event sync
 
+mod apply;
 mod client;
 mod clone;
 mod credentials;
@@ -38,8 +39,7 @@ pub use pull::{
 };
 pub use push::sync_remote_helpers_command;
 pub use push::{
-    add_remote, list_remotes, maybe_sync_bundle_to_remote,
-    maybe_sync_bundle_to_remote_with_history, planned_sync_remote_names,
+    add_remote, list_remotes, maybe_sync_bundle_to_remote, planned_sync_remote_names,
     push_all_bundles_to_remote, push_bundle_to_remote, push_project_to_remote,
     push_views_to_remote, remove_remote, set_remote_token, show_remote,
     sync_active_bundle_to_remote_if_enabled, sync_bundle_to_remote_after_push,
@@ -127,6 +127,10 @@ struct RemoteProjectExport {
     /// instead of silently presenting a partial project as the whole thing.
     #[serde(default)]
     omitted_repository_count: Option<u64>,
+    /// Hash of the project's landing recipes as exported, when the export
+    /// carries the project document.
+    #[serde(skip)]
+    landing_recipe_hash: Option<String>,
 }
 
 impl RemoteProjectExport {

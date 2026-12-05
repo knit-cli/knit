@@ -64,37 +64,6 @@ pub(crate) fn env_number(name: &str, default: u64, allow_zero: bool) -> Result<u
     }
 }
 
-/// Run `run` over every job on at most `limit` threads, inside the caller's
-/// [`std::thread::scope`]. Prefer [`fan_out`], which also collects results,
-/// streams them and survives a panicking job.
-pub fn spawn_bounded<'scope, 'env, T, F>(
-    scope: &'scope std::thread::Scope<'scope, 'env>,
-    jobs: &'env [T],
-    limit: usize,
-    run: F,
-) where
-    T: Sync + 'env,
-    F: Fn(&'env T) + Send + Sync + 'env,
-{
-    if jobs.is_empty() {
-        return;
-    }
-    let workers = limit.clamp(1, jobs.len());
-    let next = Arc::new(AtomicUsize::new(0));
-    let run = Arc::new(run);
-    for _ in 0..workers {
-        let next = Arc::clone(&next);
-        let run = Arc::clone(&run);
-        scope.spawn(move || loop {
-            let index = next.fetch_add(1, Ordering::Relaxed);
-            let Some(job) = jobs.get(index) else {
-                return;
-            };
-            run(job);
-        });
-    }
-}
-
 enum Event {
     Note(usize, String),
     Done(usize),
@@ -250,25 +219,6 @@ mod tests {
     }
 
     #[test]
-    fn bounded_pool_runs_every_job_without_exceeding_the_limit() {
-        let jobs: Vec<usize> = (0..50).collect();
-        let done = AtomicUsize::new(0);
-        let live = AtomicI64::new(0);
-        let peak = AtomicI64::new(0);
-        std::thread::scope(|scope| {
-            spawn_bounded(scope, &jobs, 4, |_job| {
-                let now = live.fetch_add(1, Ordering::SeqCst) + 1;
-                peak.fetch_max(now, Ordering::SeqCst);
-                std::thread::sleep(std::time::Duration::from_millis(2));
-                done.fetch_add(1, Ordering::SeqCst);
-                live.fetch_sub(1, Ordering::SeqCst);
-            });
-        });
-        assert_eq!(done.load(Ordering::SeqCst), 50);
-        assert!(peak.load(Ordering::SeqCst) <= 4, "{peak:?}");
-    }
-
-    #[test]
     fn fan_out_returns_input_order_and_streams_in_completion_order() {
         let jobs = vec![0usize, 1];
         let second_done = AtomicBool::new(false);
@@ -376,13 +326,5 @@ mod tests {
             |_, _| {},
         );
         assert_eq!(results[0].as_ref().unwrap(), &caller);
-    }
-
-    #[test]
-    fn bounded_pool_tolerates_no_jobs() {
-        let jobs: Vec<usize> = Vec::new();
-        std::thread::scope(|scope| {
-            spawn_bounded(scope, &jobs, 4, |_job| unreachable!());
-        });
     }
 }

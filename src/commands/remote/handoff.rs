@@ -29,18 +29,18 @@ impl HandoffExport {
         if global_remote.url.trim_end_matches('/') != remote.url.trim_end_matches('/') {
             bail!("Workspace and global sync remote URLs differ; correct the remote before handing off.");
         }
-        let _: serde_json::Value =
-            client::request_json(&remote, &token, "GET", "/me/access-token", None)
-                .context("Sync remote token validation failed")?;
-        let export = client::fetch_project_export(&remote, Some(&token), project)?;
+        let sync = client::SyncClient::new(&name, &remote, Some(token.clone()));
+        let _: serde_json::Value = sync
+            .request_json("GET", "/me/access-token", None)
+            .context("Sync remote token validation failed")?;
+        let export = client::fetch_project_export(&sync, project)?;
         let entry = export.bundles.iter().find(|b| b.slug == slug);
         let unpublished = entry.is_none();
         let (bundle, artifact_hash, remote_bundle_id, remote_web_url) = if let Some(entry) = entry {
             if entry.lifecycle_state != "open" {
                 bail!("Bundle `{slug}` is not open.");
             }
-            let (bundle, hash) =
-                client::resolve_export_bundle_payload(&remote, Some(&token), entry)?;
+            let (bundle, hash) = client::resolve_export_bundle_payload(&sync, entry)?;
             (bundle, hash, entry.id.clone(), entry.web_url.clone())
         } else if allow_unpublished {
             let mut bundle = ChangeGroup::new(slug.into(), slug.into(), crate::time::now_iso());
@@ -205,7 +205,7 @@ impl HandoffExport {
             if let Some(local) = &local {
                 // A previous acceptance may have learned the hosted URL;
                 // keep it when the incoming copy predates it.
-                localized.inherit_missing_sync_target_web_urls(local);
+                localized.inherit_local_sync_targets(local);
             }
             store::write_json(&path, &localized)?;
             drop(_lock);
@@ -254,8 +254,9 @@ pub(super) fn ensure_bundle_repositories(
                     repo.id
                 )
             })?;
-        let (_, path) = clone::clone_one_export_repository(root, record)?;
-        let mut entry = clone::project_repo_entry_from_export(record, &path);
+        let checkout = clone::clone_one_export_repository(root, record)?;
+        checkout.report();
+        let mut entry = clone::project_repo_entry_from_export(record, &checkout.path);
         if let Some(existing) = project.repos.iter().find(|r| r.id == repo.id) {
             if !existing.base_branch.trim().is_empty() {
                 entry.base_branch = existing.base_branch.clone();

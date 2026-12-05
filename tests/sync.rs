@@ -576,7 +576,7 @@ fn push_force_with_lease_checks_push_url_without_a_receipt() {
 }
 
 #[test]
-fn push_skips_missing_implicit_sync_remote_after_git_branch_push() {
+fn push_fails_when_the_configured_sync_remote_is_missing_after_the_branch_push() {
     let root = unique_temp_dir();
     let (remote, backend, _collaborator) = init_remote_repo(&root, "backend");
     let workspace = root.join("workspace");
@@ -604,9 +604,13 @@ fn push_skips_missing_implicit_sync_remote_after_git_branch_push() {
     )
     .unwrap();
 
-    let push = knit(&workspace, ["push", "backend"]);
+    let push = knit_fails(&workspace, ["push", "backend"]);
     assert!(push.contains("backend"), "{push}");
-    assert!(push.contains("remote sync skipped (remote):"), "{push}");
+    assert!(
+        push.contains("branches pushed; bundle not synced to remote:"),
+        "{push}"
+    );
+    assert!(push.contains("knit sync push --bundles"), "{push}");
     assert_eq!(
         git(&remote, ["rev-parse", "refs/heads/knit/stale-remote"]),
         sha
@@ -1845,9 +1849,10 @@ fn sync_push_bundles_sweeps_open_and_archived_artifacts() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        pushed_body["payload"]["syncTargets"][0]["bundleId"],
-        "rb-alpha-work"
+    // Sync targets are this workspace's own record; the artifact leaves without them.
+    assert!(
+        pushed_body["payload"].get("syncTargets").is_none(),
+        "{pushed_body}"
     );
 
     // The open bundle's feature branch went to git origin with the artifact;
@@ -2633,7 +2638,7 @@ fn sync_pull_terminal_landing_archives_existing_bundle_and_preserves_dirty_workt
     let mut locked_env = env.to_vec();
     locked_env.push(("KNIT_LOCK_WAIT_SECONDS", "1"));
     let before_locked_pull = fs::read(&artifact_path).unwrap();
-    let blocked = knit_fails_with_env(
+    let blocked = knit_with_env(
         &workspace,
         [
             "--bundle",
@@ -2647,7 +2652,7 @@ fn sync_pull_terminal_landing_archives_existing_bundle_and_preserves_dirty_workt
         ],
         &locked_env,
     );
-    assert!(blocked.contains("Gave up after 1s"), "{blocked}");
+    assert!(blocked.contains("busy, skipped"), "{blocked}");
     assert_eq!(fs::read(&artifact_path).unwrap(), before_locked_pull);
     assert_eq!(
         fs::read_to_string(feature.join("app.txt")).unwrap(),
@@ -4146,13 +4151,9 @@ fn sync_push_sweep_records_and_retains_the_hosted_bundle_url() {
         serde_json::json!(hosted_url),
         "{sibling}"
     );
-    // The artifact body the server received already carries the URL.
+    // The server owns the URL; the artifact does not repeat it.
     let body = last_artifact_body(&fake_dir, "hosted-url-work");
-    assert_eq!(
-        body["payload"]["syncTargets"][0]["webUrl"],
-        serde_json::json!(hosted_url),
-        "{body}"
-    );
+    assert!(body["payload"].get("syncTargets").is_none(), "{body}");
 
     // An older server that stops reporting a URL must not erase the known
     // one on the next sweep.
@@ -5266,6 +5267,451 @@ fn root_status_names_how_to_update_each_stale_source_checkout() {
     }
     assert!(git(backend, ["status", "--porcelain"]).contains(" M app.txt"));
     assert_eq!(git(frontend, ["branch", "--show-current"]).trim(), "topic");
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn bundle_sweep_keeps_a_commit_made_while_its_artifact_is_uploading() {
+    let (root, workspace, fake_dir) = force_push_scaffold(&["held work", "other work"]);
+    let env = [("KNIT_REMOTE_TOKEN", "test-token")];
+    fs::write(fake_dir.join("hold-artifact-held-work"), "").unwrap();
+
+    let sweep = knit_command(&workspace, ["sync", "push", "--bundles"], &env)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_path(&fake_dir.join("held-artifact-held-work"));
+
+    let checkout = workspace.join(".knit/worktrees/held-work/backend");
+    append_line(&checkout.join("app.txt"), "work during sync");
+    knit(&checkout, ["commit", "--all", "-m", "Work during sync"]);
+    fs::write(fake_dir.join("release-artifact-held-work"), "").unwrap();
+
+    let output = sweep.wait_with_output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{text}");
+    let bundle: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(workspace.join(".knit/bundles/held-work.bundle.json")).unwrap(),
+    )
+    .unwrap();
+    let groups = bundle["commitGroups"].as_array().unwrap();
+    assert!(
+        groups
+            .iter()
+            .any(|group| group["message"] == "Work during sync"),
+        "the sweep erased the commit made during its upload: {bundle:#}"
+    );
+    assert_eq!(bundle["syncTargets"][0]["bundleId"], "rb-held-work");
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn bundle_sweep_skips_a_bundle_another_command_holds() {
+    let (root, workspace, fake_dir) = force_push_scaffold(&["busy work", "free work"]);
+    let env = [("KNIT_REMOTE_TOKEN", "test-token")];
+    let held = hold_knit_lock(&workspace.join(".knit/locks/busy-work.lock"));
+
+    let output = knit_with_env(&workspace, ["sync", "push", "--bundles"], &env);
+    drop(held);
+    assert!(output.contains("busy-work"), "{output}");
+    assert!(output.contains("busy, skipped"), "{output}");
+    assert!(
+        output.contains("pushed 1 bundle artifact(s), 0 unchanged, 1 skipped busy, 0 failed"),
+        "{output}"
+    );
+    assert!(!fake_dir.join("artifact-busy-work.states").exists());
+    assert!(fake_dir.join("artifact-free-work.states").exists());
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn sync_pull_sweep_goes_on_past_a_bundle_it_cannot_fetch() {
+    let root = unique_temp_dir();
+    let (_remote, backend, _collaborator) = init_remote_repo(&root, "backend");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["init", "demo"]);
+    knit(
+        &workspace,
+        ["project", "add", "backend", backend.to_str().unwrap()],
+    );
+    knit(&workspace, ["bundle", "remote made", "--repo", "backend"]);
+    let artifact_path = workspace.join(".knit/bundles/remote-made.bundle.json");
+    let payload: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&artifact_path).unwrap()).unwrap();
+    fs::remove_file(&artifact_path).unwrap();
+    fs::remove_dir_all(workspace.join(".knit/worktrees/remote-made")).unwrap();
+
+    let fake_dir = root.join("fake-remote");
+    fs::create_dir_all(&fake_dir).unwrap();
+    let mut records = Vec::new();
+    for index in 1..=3 {
+        let slug = format!("bundle-{index}");
+        records.push(serde_json::json!({
+            "id": format!("rb-{index}"), "slug": slug, "lifecycleState": "open",
+            "currentArtifact": {"artifactHash": format!("hash-{index}"), "sizeBytes": 42},
+        }));
+        if index == 2 {
+            continue;
+        }
+        let mut staged = payload.clone();
+        staged["id"] = serde_json::json!(slug);
+        fs::write(
+            fake_dir.join(format!("bundle-rb-{index}.json")),
+            serde_json::json!({"data": {
+                "id": format!("rb-{index}"), "slug": slug,
+                "currentArtifact": {"artifactHash": format!("hash-{index}"), "payload": staged},
+            }})
+            .to_string(),
+        )
+        .unwrap();
+    }
+    fs::write(
+        fake_dir.join("export.json"),
+        serde_json::json!({"data": {
+            "project": {"slug": "demo"}, "knitProject": null, "repositories": [],
+            "bundles": records, "historyEvents": [],
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let base_url = spawn_fake_remote_bundle_api(&fake_dir);
+    knit(&workspace, ["remote", "add", "hosted", &base_url]);
+
+    let output = expect_failure(knit_command(
+        &workspace,
+        ["sync", "pull", "--bundles", "--remote", "hosted"],
+        &[("KNIT_REMOTE_TOKEN", "test-token")],
+    ));
+    assert!(
+        workspace
+            .join(".knit/bundles/bundle-1.bundle.json")
+            .exists(),
+        "{output}"
+    );
+    assert!(
+        workspace
+            .join(".knit/bundles/bundle-3.bundle.json")
+            .exists(),
+        "{output}"
+    );
+    assert!(
+        !workspace
+            .join(".knit/bundles/bundle-2.bundle.json")
+            .exists(),
+        "{output}"
+    );
+    assert!(
+        output.contains("1 bundle(s) could not be pulled from hosted"),
+        "{output}"
+    );
+    assert!(
+        output.contains("bundle-2: failed to fetch bundle"),
+        "{output}"
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn push_exits_non_zero_when_the_artifact_is_refused_after_the_branches_moved() {
+    let root = unique_temp_dir();
+    let (remote, backend, _collaborator) = init_remote_repo(&root, "backend");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["init", "demo"]);
+    knit(
+        &workspace,
+        ["project", "add", "backend", backend.to_str().unwrap()],
+    );
+    let fake_dir = root.join("fake-remote");
+    let base_url = spawn_fake_remote_push_api(&fake_dir);
+    knit(&workspace, ["remote", "add", "stub", &base_url]);
+    let env = [("KNIT_REMOTE_TOKEN", "test-token")];
+    knit(&workspace, ["bundle", "refused copy", "--repo", "backend"]);
+    let feature = workspace.join(".knit/worktrees/refused-copy/backend");
+    append_line(&feature.join("app.txt"), "pushed work");
+    knit(&workspace, ["commit", "--all", "-m", "Pushed work"]);
+    fs::write(fake_dir.join("fail-artifact-refused-copy"), "422").unwrap();
+
+    let push = expect_failure(knit_command(&workspace, ["push"], &env));
+    assert!(
+        push.contains("branches pushed; bundle not synced to stub: Sync remote returned HTTP 422"),
+        "{push}"
+    );
+    assert!(
+        push.contains("Run `knit push` again, or `knit sync push --bundles`."),
+        "{push}"
+    );
+    assert_eq!(
+        git(&remote, ["rev-parse", "refs/heads/knit/refused-copy"]),
+        git(&feature, ["rev-parse", "HEAD"])
+    );
+
+    let skipped = knit_with_env(&workspace, ["push", "--no-remote"], &env);
+    assert!(!skipped.contains("not synced"), "{skipped}");
+
+    fs::remove_file(fake_dir.join("fail-artifact-refused-copy")).unwrap();
+    knit_with_env(&workspace, ["push"], &env);
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// `git` first on PATH that logs each invocation's arguments to `log`.
+#[cfg(unix)]
+fn logging_git(dir: &Path, log: &Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let real = run({
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "command -v git"]);
+        command
+    });
+    fs::create_dir_all(dir).unwrap();
+    let wrapper = dir.join("git");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexec {} \"$@\"\n",
+            shell_quote(log.to_str().unwrap()),
+            shell_quote(real.trim())
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&path)))
+        .unwrap()
+        .into_string()
+        .unwrap()
+}
+
+#[cfg(unix)]
+fn network_git_calls(log: &Path) -> Vec<String> {
+    fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| {
+            line.split_whitespace()
+                .take(4)
+                .any(|word| matches!(word, "ls-remote" | "fetch" | "push" | "clone"))
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sync_push_with_nothing_new_posts_no_artifact_and_asks_each_origin_once() {
+    const BUNDLES: usize = 4;
+    let root = unique_temp_dir();
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["init", "demo"]);
+    for label in ["backend", "frontend", "docs"] {
+        let (_remote, local, _) = init_remote_repo(&root, label);
+        knit(
+            &workspace,
+            ["project", "add", label, local.to_str().unwrap()],
+        );
+    }
+    let fake_dir = root.join("fake-remote");
+    let base_url = spawn_fake_remote_push_api(&fake_dir);
+    knit(&workspace, ["remote", "add", "hosted", &base_url]);
+    for index in 0..BUNDLES {
+        knit(&workspace, ["bundle", &format!("work {index}")]);
+    }
+    let env = [("KNIT_REMOTE_TOKEN", "test-token")];
+    knit_with_env(&workspace, ["sync", "push", "--bundles"], &env);
+
+    fs::remove_file(fake_dir.join("requests.log")).unwrap();
+    let git_log = root.join("git.log");
+    let path = logging_git(&root.join("bin"), &git_log);
+    let started = std::time::Instant::now();
+    let output = knit_with_env(
+        &workspace,
+        ["sync", "push", "--bundles"],
+        &[("KNIT_REMOTE_TOKEN", "test-token"), ("PATH", &path)],
+    );
+    let elapsed = started.elapsed();
+    let requests = recorded_requests(&fake_dir);
+    let artifact_posts = requests
+        .iter()
+        .filter(|line| line.starts_with("POST") && line.ends_with("/artifacts"))
+        .count();
+    let network = network_git_calls(&git_log);
+    eprintln!(
+        "no-op sync push of {BUNDLES} bundles: {} requests ({artifact_posts} artifact POSTs), {} network git calls, {} git calls, {elapsed:?}",
+        requests.len(),
+        network.len(),
+        fs::read_to_string(&git_log).unwrap_or_default().lines().count(),
+    );
+    assert_eq!(artifact_posts, 0, "{requests:#?}\n{output}");
+    assert!(network.len() <= 3, "{network:#?}");
+    assert!(
+        output.contains(&format!("pushed 0 bundle artifact(s), {BUNDLES} unchanged")),
+        "{output}"
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Three repositories with origins, `bundles` open bundles pushed to the
+/// stub, and an export that lists them all as up to date.
+fn pulled_bundles_scaffold(bundles: usize) -> (PathBuf, PathBuf, PathBuf) {
+    let root = unique_temp_dir();
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["init", "demo"]);
+    for label in ["backend", "frontend", "docs"] {
+        let (_remote, local, _) = init_remote_repo(&root, label);
+        knit(
+            &workspace,
+            ["project", "add", label, local.to_str().unwrap()],
+        );
+    }
+    let fake_dir = root.join("fake-remote");
+    let base_url = spawn_fake_remote_push_api(&fake_dir);
+    knit(&workspace, ["remote", "add", "hosted", &base_url]);
+    let mut slugs = Vec::new();
+    for index in 0..bundles {
+        knit(&workspace, ["bundle", &format!("work {index}")]);
+        slugs.push(format!("work-{index}"));
+    }
+    let env = [("KNIT_REMOTE_TOKEN", "test-token")];
+    knit_with_env(&workspace, ["sync", "push", "--bundles"], &env);
+
+    let project: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(workspace.join(".knit/projects/demo.project.json")).unwrap(),
+    )
+    .unwrap();
+    let repositories: Vec<serde_json::Value> = project["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|repo| {
+            serde_json::json!({
+                "localId": repo["id"], "name": repo["id"], "remoteUrl": repo["remote"], "metadata": {},
+            })
+        })
+        .collect();
+    let bundles: Vec<serde_json::Value> = slugs
+        .iter()
+        .map(|slug| {
+            serde_json::json!({
+                "id": format!("rb-{slug}"), "slug": slug, "lifecycleState": "open",
+                "currentArtifact": {"artifactHash": "fakehash", "sizeBytes": 42},
+            })
+        })
+        .collect();
+    fs::write(
+        fake_dir.join("export.json"),
+        serde_json::json!({"data": {
+            "project": {"slug": "demo"},
+            "knitProject": project,
+            "repositories": repositories,
+            "bundles": bundles,
+            "historyEvents": [],
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    (root, workspace, fake_dir)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bundle_pull_with_nothing_new_fetches_each_repository_once() {
+    const BUNDLES: usize = 4;
+    let (root, workspace, fake_dir) = pulled_bundles_scaffold(BUNDLES);
+    fs::write(
+        fake_dir.join("landing-plans.json"),
+        r#"{"data":{"plans":[],"runs":[]}}"#,
+    )
+    .unwrap();
+
+    fs::remove_file(fake_dir.join("requests.log")).unwrap();
+    let git_log = root.join("git.log");
+    let path = logging_git(&root.join("bin"), &git_log);
+    let started = std::time::Instant::now();
+    let output = knit_with_env(
+        &workspace,
+        ["pull", "--bundles"],
+        &[("KNIT_REMOTE_TOKEN", "test-token"), ("PATH", &path)],
+    );
+    let elapsed = started.elapsed();
+    let requests = recorded_requests(&fake_dir);
+    let network = network_git_calls(&git_log);
+    eprintln!(
+        "no-op bundle pull of {BUNDLES} bundles: {} requests, {} network git calls, {} git calls, {elapsed:?}\n{requests:#?}",
+        requests.len(),
+        network.len(),
+        fs::read_to_string(&git_log).unwrap_or_default().lines().count(),
+    );
+    assert!(network.len() <= 3, "{network:#?}\n{output}");
+    assert!(
+        requests
+            .iter()
+            .filter(|line| line.ends_with("/landing-artifacts"))
+            .count()
+            <= 1,
+        "{requests:#?}"
+    );
+    // The export says the recipes did not move.
+    assert!(
+        !requests
+            .iter()
+            .any(|line| line.ends_with("/landing-recipes")),
+        "{requests:#?}"
+    );
+    assert!(output.contains("0 failed"), "{output}");
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_bundle_pull_fetches_the_other_branches_when_origin_lost_one() {
+    let (root, workspace, fake_dir) = pulled_bundles_scaffold(3);
+    fs::write(
+        fake_dir.join("landing-plans.json"),
+        r#"{"data":{"plans":[],"runs":[]}}"#,
+    )
+    .unwrap();
+    git(&root.join("frontend.git"), ["branch", "-D", "knit/work-1"]);
+    let backend = root.join("backend");
+    let worktree = workspace.join(".knit/worktrees/work-2/backend");
+    fs::write(backend.join("moved.txt"), "moved\n").unwrap();
+    git(
+        &backend,
+        ["checkout", "-q", "-b", "moved", "origin/knit/work-2"],
+    );
+    git(&backend, ["add", "moved.txt"]);
+    git(&backend, ["commit", "-q", "-m", "moved"]);
+    git(&backend, ["push", "-q", "origin", "HEAD:knit/work-2"]);
+
+    let output = expect_failure(knit_command(
+        &workspace,
+        ["pull", "--bundles"],
+        &[("KNIT_REMOTE_TOKEN", "test-token")],
+    ));
+    assert!(
+        output.contains("couldn't find remote ref knit/work-1"),
+        "{output}"
+    );
+    assert!(output.contains("1 failed"), "{output}");
+    assert_eq!(
+        git(&worktree, ["rev-parse", "HEAD"]),
+        git(&backend, ["rev-parse", "HEAD"]),
+        "{output}"
+    );
 
     fs::remove_dir_all(root).unwrap();
 }

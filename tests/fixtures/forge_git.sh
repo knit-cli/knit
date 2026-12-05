@@ -18,9 +18,11 @@ done
 if [ -z "$op" ]; then
   exec "$real_git" "$@"
 fi
-n=$(cat "$root/git-seq" 2>/dev/null || echo 0)
-n=$((n + 1))
-printf '%s\n' "$n" > "$root/git-seq"
+# Clones run in parallel: claim the next call number atomically.
+n=1
+while ! (set -C; : > "$root/git-seq-$n") 2>/dev/null; do
+  n=$((n + 1))
+done
 d="$root/git-call-$n"
 mkdir -p "$d"
 printf '%s\n' "$@" > "$d/args"

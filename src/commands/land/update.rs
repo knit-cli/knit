@@ -55,16 +55,21 @@ pub(super) fn run_branch_update(
             }
         }
     } else {
-        let fetched = super::in_order(&targets, crate::parallel::git_jobs()?, |target| {
-            let repo = &active.bundle.repos[target.repo_index];
-            target.base.fetch(&target.cwd, repo).with_context(|| {
-                format!(
-                    "{}: failed to fetch {}",
-                    target.repo_id,
-                    target.base.label()
-                )
-            })
-        });
+        let fetched = super::in_order(
+            &targets,
+            crate::parallel::git_jobs()?,
+            |target| target.repo_id.clone(),
+            |target| {
+                let repo = &active.bundle.repos[target.repo_index];
+                target.base.fetch(&target.cwd, repo).with_context(|| {
+                    format!(
+                        "{}: failed to fetch {}",
+                        target.repo_id,
+                        target.base.label()
+                    )
+                })
+            },
+        );
         for (target, reference) in targets.iter().zip(fetched) {
             match reference
                 .and_then(|reference| merge_base_into_feature(&mut active, target, &reference))
@@ -362,9 +367,12 @@ fn append_land_update_node(active: &mut ActiveBundle, changes: Vec<RepoChange>) 
 
 fn push_update_targets(targets: &[LandUpdateTarget], set_upstream: bool) -> Result<()> {
     let mut failures = Vec::new();
-    let pushed = super::in_order(targets, crate::parallel::git_jobs()?, |target| {
-        push_update_target(target, set_upstream)
-    });
+    let pushed = super::in_order(
+        targets,
+        crate::parallel::git_jobs()?,
+        |target| target.repo_id.clone(),
+        |target| push_update_target(target, set_upstream),
+    );
     for (target, pushed) in targets.iter().zip(pushed) {
         match pushed {
             Ok(sha) => println!(
@@ -412,20 +420,25 @@ fn refresh_update_publications(
     for target in targets {
         active.bundle.repos[target.repo_index].head_sha = Some(rev_parse(&target.cwd, "HEAD")?);
     }
-    let viewed = super::in_order(targets, crate::parallel::forge_jobs()?, |target| {
-        let repo = &active.bundle.repos[target.repo_index];
-        let forge = providers::for_repo(repo)?;
-        let pr_target = crate::contribution::target(
-            &target.cwd,
-            repo,
-            forge.as_ref(),
-            &target.base.branch,
-            false,
-        )?;
-        forge
-            .view(&pr_target, &target.publication_url)
-            .with_context(|| format!("{}: failed to refresh PR metadata", target.repo_id))
-    });
+    let viewed = super::in_order(
+        targets,
+        crate::parallel::forge_jobs()?,
+        |target| target.repo_id.clone(),
+        |target| {
+            let repo = &active.bundle.repos[target.repo_index];
+            let forge = providers::for_repo(repo)?;
+            let pr_target = crate::contribution::target(
+                &target.cwd,
+                repo,
+                forge.as_ref(),
+                &target.base.branch,
+                false,
+            )?;
+            forge
+                .view(&pr_target, &target.publication_url)
+                .with_context(|| format!("{}: failed to refresh PR metadata", target.repo_id))
+        },
+    );
     for (target, pr) in targets.iter().zip(viewed) {
         let pr = pr?;
         let repo = active.bundle.repos[target.repo_index].clone();

@@ -8,7 +8,7 @@
 //! over a same-named template. Each entry carries its `source` so drivers can
 //! label template entries as shared.
 
-use super::client::{fetch_project_export, request_json};
+use super::client::{fetch_project_export, SyncClient};
 use super::clone::{parse_clone_reference, resolve_remote_for_clone_classified};
 use super::{print_json_error_envelope, RemoteErrorKind, RemoteViews};
 use crate::model::{ProjectView, ViewBase, ViewSource};
@@ -86,6 +86,7 @@ fn fetch_remote_views_document(
             "No remote token configured. Set KNIT_REMOTE_<NAME>_TOKEN or KNIT_REMOTE_TOKEN, or run `knit remote token <name> <token>`.",
         )
         .map_err(|error| (RemoteErrorKind::NoToken, error))?;
+    let client = &SyncClient::new(&remote_name, &remote, Some(token));
     let (owner, slug) = super::client::split_project_identifier(&reference.project_identifier);
     // The views endpoint resolves a bare slug without an owner namespace, so
     // an `owner/slug` reference must first be pinned to the immutable project
@@ -93,20 +94,15 @@ fn fetch_remote_views_document(
     // ambiguous across owners.
     let views_project_id = match owner {
         Some(owner) => {
-            let export = fetch_project_export(&remote, Some(&token), &format!("{owner}/{slug}"))
+            let export = fetch_project_export(client, &format!("{owner}/{slug}"))
                 .map_err(|error| (RemoteErrorKind::Http, error))?;
             export.project.id.unwrap_or_else(|| slug.clone())
         }
         None => slug.clone(),
     };
-    let views: RemoteViews = request_json(
-        &remote,
-        &token,
-        "GET",
-        &format!("/projects/{views_project_id}/view"),
-        None,
-    )
-    .map_err(|error| (RemoteErrorKind::Http, error))?;
+    let views: RemoteViews = client
+        .request_json("GET", &format!("/projects/{views_project_id}/view"), None)
+        .map_err(|error| (RemoteErrorKind::Http, error))?;
     let default_view = views.default_view.clone();
     let effective = effective_entries(views);
     Ok(RemoteViewsDocument {

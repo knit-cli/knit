@@ -213,27 +213,21 @@ pub(crate) fn assess_all(
     active: &ActiveBundle,
     publications: &[(usize, String)],
 ) -> Result<Vec<LandReadiness>> {
-    let limit = crate::parallel::forge_jobs()?;
-    let results = std::sync::Mutex::new(Vec::with_capacity(publications.len()));
-    std::thread::scope(|scope| {
-        let results = &results;
-        crate::parallel::spawn_bounded(scope, publications, limit, move |(index, url)| {
-            let readiness = assess_landing_readiness(active, &active.bundle.repos[*index], url);
-            results
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push((*index, readiness));
-        });
-    });
-    let mut results = results
-        .into_inner()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let order = |index: &usize| publications.iter().position(|(i, _)| i == index);
-    results.sort_by_key(|(index, _)| order(index));
-    Ok(results
-        .into_iter()
-        .map(|(_, readiness)| readiness)
-        .collect())
+    crate::parallel::fan_out(
+        publications,
+        crate::parallel::forge_jobs()?,
+        |(index, _)| active.bundle.repos[*index].id.clone(),
+        |(index, url)| {
+            Ok(assess_landing_readiness(
+                active,
+                &active.bundle.repos[*index],
+                url,
+            ))
+        },
+        |_, _| {},
+    )
+    .into_iter()
+    .collect()
 }
 
 /// Fetch a publication's live PR state and classify its landing readiness. Forge
