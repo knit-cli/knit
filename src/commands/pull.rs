@@ -430,7 +430,7 @@ fn aggregate_pull(
     } else {
         Vec::new()
     };
-    let remote_context = if bundles {
+    let mut remote_context = if bundles {
         prepare_remote_pull(remote, no_remote)?
     } else {
         None
@@ -471,6 +471,13 @@ fn aggregate_pull(
     }
     if !bundle_ids.is_empty() {
         println!("{}", out::heading("Bundles:"));
+        if let Some(context) = remote_context.as_mut() {
+            if let Err(error) = context.prefetch(&root, &bundle_ids) {
+                print_outcome("landing plans", &Outcome::Failed(condense(&error)));
+                totals.failed += 1;
+                failed_sections.push("landing plans".to_string());
+            }
+        }
         let outcomes = run_section(&bundle_ids, Clone::clone, |id| {
             let paths = bundle_repo_paths.get(id).cloned().unwrap_or_default();
             // The workspace's pointed-at bundle gets the deep refresh:

@@ -8,7 +8,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -912,14 +912,57 @@ pub(super) fn pull_plans_scoped(
     bundle_slug: Option<&str>,
 ) -> Result<()> {
     let (root, config) = effective_workspace_config()?;
-    let _lock = crate::store::acquire_named_lock(&root, "landing-sync")?;
     let project = resolve_project_id(&root, &config, project)?;
     let client = &SyncClient::resolve(&config, remote_name)?;
+    let only = bundle_slug.map(|slug| BTreeSet::from([slug.to_string()]));
+    pull_plans_from(
+        &root,
+        &project,
+        client,
+        required,
+        bundle_slug,
+        only.as_ref(),
+        None,
+    )
+}
+
+/// The landing plans and runs of `bundles` with one request, for a pull that
+/// walks many bundles. The project's recipes are only fetched when
+/// `remote_recipe_hash`, read from the project export, says they moved.
+pub(super) fn pull_bundle_plans(
+    root: &Path,
+    project: &str,
+    client: &SyncClient,
+    bundles: &BTreeSet<String>,
+    remote_recipe_hash: Option<&str>,
+) -> Result<()> {
+    pull_plans_from(
+        root,
+        project,
+        client,
+        false,
+        None,
+        Some(bundles),
+        remote_recipe_hash,
+    )
+}
+
+fn pull_plans_from(
+    root: &Path,
+    project: &str,
+    client: &SyncClient,
+    required: bool,
+    query_slug: Option<&str>,
+    only: Option<&BTreeSet<String>>,
+    remote_recipe_hash: Option<&str>,
+) -> Result<()> {
+    let remote_name = client.name.as_str();
+    let _lock = crate::store::acquire_named_lock(root, "landing-sync")?;
     let response = client.request(
         "GET",
         &format!(
             "/projects/{project}/landing-artifacts{}",
-            bundle_slug
+            query_slug
                 .map(|slug| format!(
                     "?{}",
                     url::form_urlencoded::Serializer::new(String::new())
@@ -940,33 +983,43 @@ pub(super) fn pull_plans_scoped(
         return Ok(());
     }
     let mut artifacts: Artifacts = super::client::decode_response(response)?;
-    if let Some(slug) = bundle_slug {
-        artifacts.plans.retain(|r| r.bundle_slug == slug);
-        artifacts.runs.retain(|r| r.bundle_slug == slug);
+    if let Some(only) = only {
+        artifacts.plans.retain(|r| only.contains(&r.bundle_slug));
+        artifacts.runs.retain(|r| only.contains(&r.bundle_slug));
     }
-    let mut index = load_index(&root, &project, remote_name)?;
+    let mut index = load_index(root, project, remote_name)?;
     let mut errors = Vec::new();
-    let recipes: RecipeRecord =
-        client.request_json("GET", &format!("/projects/{project}/landing-recipes"), None)?;
-    match install_recipes(&root, &mut index, recipes) {
-        Ok(true) => crate::commands::refresh_agents(Some(&project))?,
-        Ok(false) => (),
-        Err(error) => errors.push(error.to_string()),
+    let unchanged = match remote_recipe_hash {
+        Some(hash) if index.recipe_hash.as_deref() == Some(hash) => true,
+        Some(hash) if document_hash(&local_recipes(root, project)?.1) == hash => {
+            index.recipe_hash = Some(hash.to_string());
+            true
+        }
+        _ => false,
+    };
+    if !unchanged {
+        let recipes: RecipeRecord =
+            client.request_json("GET", &format!("/projects/{project}/landing-recipes"), None)?;
+        match install_recipes(root, &mut index, recipes) {
+            Ok(true) => crate::commands::refresh_agents(Some(project))?,
+            Ok(false) => (),
+            Err(error) => errors.push(error.to_string()),
+        }
     }
     // Newest first; older revisions are retained only in server history.
     let mut plans = artifacts.plans;
     plans.sort_by_key(|p| std::cmp::Reverse(p.revision));
     for record in &plans {
-        if let Err(error) = install_plan(&root, &mut index, record) {
+        if let Err(error) = install_plan(root, &mut index, record) {
             errors.push(error.to_string());
         }
     }
     for record in &artifacts.runs {
-        if let Err(error) = install_run(&root, &mut index, record) {
+        if let Err(error) = install_run(root, &mut index, record) {
             errors.push(error.to_string());
         }
     }
-    save(&index_path(&root, &project, remote_name), &index)?;
+    save(&index_path(root, project, remote_name), &index)?;
     if !errors.is_empty() {
         bail!(
             "Landing sync needs conflict resolution:\n{}",

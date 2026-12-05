@@ -2296,7 +2296,7 @@ fn select_active_bundle(
 pub(super) fn materialize_imported_bundle(root: &Path, bundle_id: &str) -> Result<()> {
     let bundle_path = bundle_path(root, bundle_id);
     let bundle: ChangeGroup = read_json(&bundle_path)?;
-    prepare_feature_branches(&bundle)?;
+    prepare_feature_branches(&bundle, None)?;
     let mut active = ActiveBundle::unlocked(root.to_path_buf(), bundle_path, bundle);
     materialize_repos(&mut active, None)?;
     fast_forward_feature_checkouts(&mut active)?;
@@ -2402,7 +2402,7 @@ mod tests {
         bundle.repos.push(serde_json::from_value(serde_json::json!({
             "id": "app", "path": checkout, "baseBranch": "main", "featureBranch": "knit/deleted-feature"
         })).unwrap());
-        let error = super::super::client::prepare_feature_branches(&bundle).unwrap_err();
+        let error = super::super::client::prepare_feature_branches(&bundle, None).unwrap_err();
         let message = format!("{error:#}");
         assert!(message.contains("couldn't find remote ref"), "{message}");
         assert!(!message.contains(NO_ACCESS_HINT), "{message}");

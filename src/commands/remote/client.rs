@@ -23,7 +23,7 @@ use anyhow::{bail, Context, Result};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -227,7 +227,21 @@ pub(super) fn fetch_project_export(
         }
         None => format!("/projects/{slug}/export?artifacts=none&history=false"),
     };
-    let mut export: RemoteProjectExport = client.request_json("GET", &path, None)?;
+    let raw: Value = client.request_json("GET", &path, None)?;
+    let landing_recipe_hash = raw
+        .get("knitProject")
+        .filter(|project| project.is_object())
+        .map(|project| {
+            let landing = project
+                .get("landing")
+                .filter(|landing| !matches!(landing, Value::Null | Value::Bool(false)))
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            super::landing::document_hash(&landing)
+        });
+    let mut export: RemoteProjectExport =
+        serde_json::from_value(raw).context("failed to decode the project export")?;
+    export.landing_recipe_hash = landing_recipe_hash;
     drop_records_contradicting_membership(&mut export);
     Ok(export)
 }
@@ -428,19 +442,97 @@ impl std::fmt::Display for MissingRemoteBranches {
 
 impl std::error::Error for MissingRemoteBranches {}
 
-// Confirm the exact Git diagnostic against the remote before allowing clone to recover.
-fn origin_lacks_branch(repo_path: &Path, branch: &str, fetch_error: &str) -> bool {
-    let wrapper = format!(
-        "git fetch origin {branch} failed in {}: ",
-        repo_path.display()
-    );
-    let Some(stderr_text) = fetch_error.strip_prefix(&wrapper) else {
-        return false;
-    };
-    let fatal = format!("fatal: couldn't find remote ref {branch}");
-    if !stderr_text.lines().any(|line| line.trim() == fatal) {
-        return false;
+/// Feature branches fetched from origin before a pull walks its bundles: one
+/// `git fetch` per source repository instead of one per bundle and repository.
+#[derive(Default)]
+pub(super) struct FetchedBranches(BTreeMap<PathBuf, BTreeMap<String, Option<String>>>);
+
+impl FetchedBranches {
+    pub(super) fn fetch(bundles: &[ChangeGroup]) -> Result<Self> {
+        let mut wanted: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+        for repo in bundles.iter().flat_map(|bundle| &bundle.repos) {
+            if crate::contribution::configured(repo) {
+                continue;
+            }
+            if let Some(branch) = repo.feature_branch.as_deref() {
+                wanted
+                    .entry(PathBuf::from(&repo.path))
+                    .or_default()
+                    .insert(branch.to_string());
+            }
+        }
+        let jobs: Vec<(PathBuf, BTreeSet<String>)> = wanted.into_iter().collect();
+        let results = crate::parallel::fan_out(
+            &jobs,
+            crate::parallel::git_jobs()?,
+            |(path, _)| path.display().to_string(),
+            |(path, branches)| Ok(fetch_origin_branches(path, branches)),
+            |_, _| {},
+        );
+        Ok(Self(
+            jobs.into_iter()
+                .zip(results)
+                .filter_map(|((path, _), result)| Some((path, result.ok()?)))
+                .collect(),
+        ))
     }
+
+    /// `Some(None)` when `branch` arrived, `Some(Some(detail))` when origin
+    /// lacks it, `None` when it was not fetched here.
+    fn get(&self, repo_path: &Path, branch: &str) -> Option<Option<&str>> {
+        self.0
+            .get(repo_path)?
+            .get(branch)
+            .map(|outcome| outcome.as_deref())
+    }
+}
+
+/// One `git fetch origin <branches>`; a branch origin lacks fails the whole
+/// fetch, so it is set aside and the rest fetched again. Branches left out of
+/// the result are fetched by each bundle on its own, which reports the error.
+fn fetch_origin_branches(
+    repo_path: &Path,
+    branches: &BTreeSet<String>,
+) -> BTreeMap<String, Option<String>> {
+    let mut outcome = BTreeMap::new();
+    if git_output(repo_path, ["remote", "get-url", "origin"]).is_err() {
+        return outcome;
+    }
+    let mut pending: Vec<&str> = branches.iter().map(String::as_str).collect();
+    while !pending.is_empty() {
+        let mut args = vec!["fetch", "origin"];
+        args.extend(&pending);
+        let detail = match git_output_with_env(repo_path, args, &[("LC_ALL", "C")]) {
+            Ok(_) => {
+                outcome.extend(pending.iter().map(|branch| (branch.to_string(), None)));
+                break;
+            }
+            Err(error) => format!("{error:#}"),
+        };
+        let absent: Vec<&str> = pending
+            .iter()
+            .copied()
+            .filter(|branch| {
+                let fatal = format!("fatal: couldn't find remote ref {branch}");
+                detail.lines().any(|line| line.trim() == fatal)
+                    && origin_lacks_ref(repo_path, branch)
+            })
+            .collect();
+        if absent.is_empty() {
+            break;
+        }
+        for branch in &absent {
+            outcome.insert(
+                branch.to_string(),
+                Some(format!("fatal: couldn't find remote ref {branch}")),
+            );
+        }
+        pending.retain(|branch| !absent.contains(branch));
+    }
+    outcome
+}
+
+fn origin_lacks_ref(repo_path: &Path, branch: &str) -> bool {
     match git_output_with_env(
         repo_path,
         [
@@ -455,7 +547,25 @@ fn origin_lacks_branch(repo_path: &Path, branch: &str, fetch_error: &str) -> boo
     }
 }
 
-pub(super) fn prepare_feature_branches(bundle: &ChangeGroup) -> Result<()> {
+// Confirm the exact Git diagnostic against the remote before allowing clone to recover.
+fn origin_lacks_branch(repo_path: &Path, branch: &str, fetch_error: &str) -> bool {
+    let wrapper = format!(
+        "git fetch origin {branch} failed in {}: ",
+        repo_path.display()
+    );
+    let Some(stderr_text) = fetch_error.strip_prefix(&wrapper) else {
+        return false;
+    };
+    let fatal = format!("fatal: couldn't find remote ref {branch}");
+    stderr_text.lines().any(|line| line.trim() == fatal) && origin_lacks_ref(repo_path, branch)
+}
+
+/// Fetch and create each repository's feature branch. Branches in `fetched`
+/// are not fetched again.
+pub(super) fn prepare_feature_branches(
+    bundle: &ChangeGroup,
+    fetched: Option<&FetchedBranches>,
+) -> Result<()> {
     crate::contribution::validate_bundle(bundle)?;
     // Fetch every repo before creating local branches: a skipped bundle stays unmaterialized.
     let mut missing = Vec::new();
@@ -471,26 +581,40 @@ pub(super) fn prepare_feature_branches(bundle: &ChangeGroup) -> Result<()> {
         if git_output(&repo_path, ["remote", "get-url", "origin"]).is_err() {
             continue;
         }
-
-        // Authentication comes from the installed Git credential helpers.
-        if let Err(error) =
-            git_output_with_env(&repo_path, ["fetch", "origin", branch], &[("LC_ALL", "C")])
-        {
-            let detail = format!("{error:#}");
-            if origin_lacks_branch(&repo_path, branch, &detail) {
+        match fetched.and_then(|fetched| fetched.get(&repo_path, branch)) {
+            Some(Some(detail)) => {
                 missing.push(MissingRemoteBranch {
                     repo_id: repo.id.clone(),
                     branch: branch.to_string(),
-                    detail,
+                    detail: detail.to_string(),
                 });
                 continue;
             }
-            let error = if super::clone::is_auth_shaped_failure(&detail) {
-                anyhow::anyhow!("{error:#}; {}", super::credentials::NO_ACCESS_HINT)
-            } else {
-                error
-            };
-            return Err(error.context(format!("{}: failed to fetch origin/{branch}", repo.id)));
+            Some(None) => {}
+            // Authentication comes from the installed Git credential helpers.
+            None => {
+                if let Err(error) =
+                    git_output_with_env(&repo_path, ["fetch", "origin", branch], &[("LC_ALL", "C")])
+                {
+                    let detail = format!("{error:#}");
+                    if origin_lacks_branch(&repo_path, branch, &detail) {
+                        missing.push(MissingRemoteBranch {
+                            repo_id: repo.id.clone(),
+                            branch: branch.to_string(),
+                            detail,
+                        });
+                        continue;
+                    }
+                    let error = if super::clone::is_auth_shaped_failure(&detail) {
+                        anyhow::anyhow!("{error:#}; {}", super::credentials::NO_ACCESS_HINT)
+                    } else {
+                        error
+                    };
+                    return Err(
+                        error.context(format!("{}: failed to fetch origin/{branch}", repo.id))
+                    );
+                }
+            }
         }
         let remote_ref = format!("origin/{branch}");
         if !ref_exists(&repo_path, &remote_ref) {
@@ -1107,7 +1231,7 @@ mod tests {
             .repos
             .push(repo_entry("gone-repo", &gone, "knit/gone"));
 
-        let error = prepare_feature_branches(&bundle).unwrap_err();
+        let error = prepare_feature_branches(&bundle, None).unwrap_err();
         let missing = error
             .downcast_ref::<MissingRemoteBranches>()
             .map(|missing| missing.0.as_slice())
@@ -1163,11 +1287,10 @@ mod tests {
             ],
         );
 
-        let error = prepare_feature_branches(&bundle_with(repo_entry(
-            "app",
-            &checkout,
-            "knit/example-feature",
-        )))
+        let error = prepare_feature_branches(
+            &bundle_with(repo_entry("app", &checkout, "knit/example-feature")),
+            None,
+        )
         .unwrap_err();
         assert!(
             error

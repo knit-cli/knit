@@ -6,7 +6,7 @@ use super::client::{
     ensure_remote_bundle_fast_forward, fast_forward_feature_checkouts, fetch_bundle_artifact,
     fetch_project_export, first_available_client, load_project_if_present, localize_bundle,
     prepare_feature_branches, resolve_export_bundle_payload, resolve_project_id,
-    resolve_sync_remote_name, with_first_available_remote, SyncClient,
+    resolve_sync_remote_name, with_first_available_remote, FetchedBranches, SyncClient,
 };
 use super::clone::{
     apply_membership_base_branches, clone_export_repositories, export_repo_forge_missing,
@@ -105,10 +105,7 @@ pub struct RemotePullContext {
     /// bundles on parallel threads, and bounded server memory — one payload
     /// built at a time — is the entire point of the incremental fetch.
     fetch_gate: Mutex<()>,
-    /// Serializes per-bundle landing plan syncs. Each takes the workspace
-    /// `landing-sync` file lock, which refuses a second holder outright, even
-    /// a sibling thread of this same pull.
-    plans_gate: Mutex<()>,
+    fetched: FetchedBranches,
 }
 
 impl RemotePullContext {
@@ -122,16 +119,31 @@ impl RemotePullContext {
         resolve_export_bundle_payload(&self.client, entry)
     }
 
-    fn pull_bundle_plans(&self, bundle_id: &str) -> Result<()> {
-        let _gate = self
-            .plans_gate
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        super::landing::pull_plans_scoped(
-            Some(&self.project.id),
-            &self.client.name,
-            false,
-            Some(bundle_id),
+    /// Fetch the feature branches of `bundle_ids` once per source
+    /// repository and pull their landing plans with one request, ahead of
+    /// the per-bundle pulls.
+    pub fn prefetch(&mut self, root: &Path, bundle_ids: &[String]) -> Result<()> {
+        let bundles: Vec<ChangeGroup> = bundle_ids
+            .iter()
+            .filter_map(|id| read_json(&bundle_path(root, id)).ok())
+            .collect();
+        self.fetched = FetchedBranches::fetch(&bundles)?;
+        let on_remote: BTreeSet<String> = self
+            .export
+            .bundles
+            .iter()
+            .filter(|bundle| bundle.current_artifact.is_some() && bundle_ids.contains(&bundle.slug))
+            .map(|bundle| bundle.slug.clone())
+            .collect();
+        if on_remote.is_empty() {
+            return Ok(());
+        }
+        super::landing::pull_bundle_plans(
+            root,
+            &self.project.id,
+            &self.client,
+            &on_remote,
+            self.export.landing_recipe_hash.as_deref(),
         )
     }
 }
@@ -221,7 +233,7 @@ pub fn prepare_remote_pull(
                     export,
                     client,
                     fetch_gate: Mutex::new(()),
-                    plans_gate: Mutex::new(()),
+                    fetched: FetchedBranches::default(),
                 }));
             }
             Err(error) => {
@@ -1188,14 +1200,13 @@ pub fn pull_bundle_remote_state(
             "no remote artifact".to_string(),
         ));
     };
-    context.pull_bundle_plans(bundle_id)?;
     // The export only carries artifact metadata. When its hash is the one this
     // artifact was last reconciled with, the remote holds nothing new and the
     // payload is never downloaded — only the checkouts are refreshed.
     if artifact.payload.is_none()
         && local.synced_artifact_hash(&context.client.name) == Some(artifact.artifact_hash.as_str())
     {
-        return refresh_bundle_checkouts(root, path, local, materialize, "up to date");
+        return refresh_bundle_checkouts(root, path, local, context, materialize, "up to date");
     }
     let (remote_payload, artifact_hash) = context.bundle_payload(remote_bundle)?;
     match ledger_relation(
@@ -1205,7 +1216,7 @@ pub fn pull_bundle_remote_state(
         LedgerRelation::Equal => {
             let local =
                 record_synced_artifact(&path, local, context, remote_bundle, &artifact_hash)?;
-            return refresh_bundle_checkouts(root, path, local, materialize, "up to date");
+            return refresh_bundle_checkouts(root, path, local, context, materialize, "up to date");
         }
         LedgerRelation::LocalAhead => {
             let local =
@@ -1214,6 +1225,7 @@ pub fn pull_bundle_remote_state(
                 root,
                 path,
                 local,
+                context,
                 materialize,
                 "local is ahead of remote",
             );
@@ -1226,7 +1238,7 @@ pub fn pull_bundle_remote_state(
         }
         LedgerRelation::Diverged => {
             let localized = localize_bundle(remote_payload, &context.project)?;
-            prepare_feature_branches(&localized)?;
+            prepare_feature_branches(&localized, Some(&context.fetched))?;
             crate::contribution::compatible(&local, &localized)?;
             let mut merged = merge_ledgers(&local, &localized, now_iso());
             merged.record_sync_target_with_web_url(
@@ -1270,7 +1282,7 @@ pub fn pull_bundle_remote_state(
     // The replaced artifact knew this remote already; keep its hosted URL
     // when the incoming copy predates it.
     localized.inherit_local_sync_targets(&local);
-    prepare_feature_branches(&localized)?;
+    prepare_feature_branches(&localized, Some(&context.fetched))?;
     ensure_remote_bundle_fast_forward(&local, &localized)?;
     let mut active = ActiveBundle::unlocked(root.to_path_buf(), path, localized);
     materialize_repos(&mut active, None)?;
@@ -1313,6 +1325,7 @@ fn refresh_bundle_checkouts(
     root: &Path,
     path: std::path::PathBuf,
     bundle: ChangeGroup,
+    context: &RemotePullContext,
     materialize: bool,
     reason: &str,
 ) -> Result<RemoteBundleOutcome> {
@@ -1352,7 +1365,7 @@ fn refresh_bundle_checkouts(
         .iter()
         .map(|(_, dir)| checkout_head(dir))
         .collect();
-    prepare_feature_branches(&bundle)?;
+    prepare_feature_branches(&bundle, Some(&context.fetched))?;
     let mut active = ActiveBundle::unlocked(root.to_path_buf(), path, bundle);
     let mut created = 0usize;
     if !to_materialize.is_empty() {
@@ -1413,10 +1426,11 @@ fn recorded_checkout_dir(
 }
 
 pub fn pull_remote_state(remote_name: Option<&str>, skip_remote: bool, merge: bool) -> Result<()> {
-    let Some(context) = prepare_remote_pull(remote_name, skip_remote)? else {
+    let Some(mut context) = prepare_remote_pull(remote_name, skip_remote)? else {
         return Ok(());
     };
     let active = load_active_bundle()?;
+    context.prefetch(&active.root, std::slice::from_ref(&active.bundle.id))?;
     match pull_bundle_remote_state(&active.root, &context, &active.bundle.id, merge, true)? {
         RemoteBundleOutcome::Pulled(hash) => println!(
             "{} {} {}",

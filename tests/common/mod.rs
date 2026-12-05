@@ -2236,6 +2236,11 @@ fn handle_fake_remote_push_request(
         ("GET" | "PUT", ["api", "v1", "projects", _, "landing-recipes"]) => {
             fake_recipe_request(dir, &method, &body)?
         }
+        ("GET", ["api", "v1", "projects", _, "landing-artifacts"])
+            if dir.join("landing-plans.json").exists() =>
+        {
+            (200, fs::read_to_string(dir.join("landing-plans.json"))?)
+        }
         ("GET", ["api", "v1", "me", "access-token"]) => (
             200,
             r#"{"data":{"scopes":["bundle:push","bundle:read"]}}"#.to_string(),

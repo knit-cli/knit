@@ -127,6 +127,10 @@ struct RemoteProjectExport {
     /// instead of silently presenting a partial project as the whole thing.
     #[serde(default)]
     omitted_repository_count: Option<u64>,
+    /// Hash of the project's landing recipes as exported, when the export
+    /// carries the project document.
+    #[serde(skip)]
+    landing_recipe_hash: Option<String>,
 }
 
 impl RemoteProjectExport {
