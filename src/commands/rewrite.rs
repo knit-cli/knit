@@ -379,7 +379,17 @@ fn persist(path: &Path, state: &RewriteState) -> Result<()> {
 }
 
 fn clean(path: &Path) -> Result<()> {
-    if !git_output(path, ["status", "--porcelain", "--untracked-files=no"])?.is_empty() {
+    if !git_output(
+        path,
+        [
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+        ],
+    )?
+    .is_empty()
+    {
         bail!(
             "{}: tracked staged/unstaged changes must be committed or stashed first",
             path.display()
@@ -539,14 +549,28 @@ fn start_selected(
             }
             bases.push(base);
         }
-        for ((index, state), base) in selected.iter().zip(&mut repos).zip(bases) {
+        let jobs: Vec<_> = selected.iter().zip(&repos).zip(&bases).collect();
+        let references = crate::parallel::fan_out(
+            &jobs,
+            crate::parallel::git_jobs()?,
+            |((index, _), _)| active.bundle.repos[**index].id.clone(),
+            |((index, state), base)| {
+                let repo = &active.bundle.repos[**index];
+                if offline {
+                    base.tracking_ref(repo)
+                } else {
+                    base.fetch(&state.path, repo)
+                        .with_context(|| format!("{}: failed to fetch {}", repo.id, base.label()))
+                }
+            },
+            |_, _| {},
+        );
+        drop(jobs);
+        for (((index, state), base), reference) in
+            selected.iter().zip(&mut repos).zip(bases).zip(references)
+        {
             let repo = &active.bundle.repos[*index];
-            let reference = if offline {
-                base.tracking_ref(repo)?
-            } else {
-                base.fetch(&state.path, repo)
-                    .with_context(|| format!("{}: failed to fetch {}", repo.id, base.label()))?
-            };
+            let reference = reference?;
             state.new_base = match ref_commit_sha(&state.path, &reference)? {
                 Some(sha) => sha,
                 None if offline && (base.is_origin() || base.review_url.is_none()) => {

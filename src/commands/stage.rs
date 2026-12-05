@@ -51,46 +51,38 @@ pub fn stage_paths(
         return Ok(());
     }
 
-    let results: Vec<(String, Result<String>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = targets
-            .iter()
-            .map(|target| {
-                let target = target.clone();
-                let repo_id = target.repo_id.clone();
-                scope.spawn(move || {
-                    let result = (|| {
-                        run_git_add(
-                            &target.worktree_abs,
-                            &target.pathspecs,
-                            target.intent_to_add,
-                            target.update,
-                        )?;
-                        let short_status = git_output(&target.worktree_abs, ["status", "--short"])?;
-                        Ok(status_label(&short_status).to_string())
-                    })();
-                    (repo_id, result)
-                })
-            })
-            .collect();
-
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("stage worker thread panicked"))
-            .collect()
-    });
-
     let mut failures = Vec::new();
-    for (repo_id, result) in results {
-        match result {
+    crate::parallel::fan_out(
+        &targets,
+        crate::parallel::local_jobs()?,
+        |target| target.repo_id.clone(),
+        |target| {
+            run_git_add(
+                &target.worktree_abs,
+                &target.pathspecs,
+                target.intent_to_add,
+                target.update,
+            )?;
+            let short_status = git_output(
+                &target.worktree_abs,
+                ["--no-optional-locks", "status", "--short"],
+            )?;
+            Ok(status_label(&short_status).to_string())
+        },
+        |target, result| match result {
             Ok(status) => {
-                println!("{}: {}", out::repo(&repo_id), out::status(&status));
+                println!("{}: {}", out::repo(&target.repo_id), out::status(status));
             }
             Err(error) => {
-                println!("{}: {}", out::repo(&repo_id), out::danger("add failed"));
-                failures.push(format!("{repo_id}: {error:#}"));
+                println!(
+                    "{}: {}",
+                    out::repo(&target.repo_id),
+                    out::danger("add failed")
+                );
+                failures.push(format!("{}: {error:#}", target.repo_id));
             }
-        }
-    }
+        },
+    );
 
     if !failures.is_empty() {
         bail!("add failed:\n{}", failures.join("\n"));

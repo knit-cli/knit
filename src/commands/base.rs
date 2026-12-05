@@ -1,8 +1,6 @@
 //! Configured-base discovery, snapshotting, and safe local fast-forwards.
 
-use crate::git::{
-    current_branch, git_output, git_output_optional, git_root, is_ancestor, ref_commit_sha,
-};
+use crate::git::{git_output, git_output_optional, git_root, is_ancestor, ref_commit_sha};
 use anyhow::{bail, Context, Result};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -21,16 +19,6 @@ pub enum BundleBaseMode {
 pub struct BaseSnapshot {
     pub sha: String,
     pub source_ref: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct BaseInspection {
-    pub current_branch: String,
-    pub dirty: bool,
-    pub local_sha: Option<String>,
-    pub remote_sha: Option<String>,
-    pub ahead: Option<u64>,
-    pub behind: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -168,36 +156,6 @@ pub fn fetch_base(repo_root: &Path, base_branch: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn inspect_base(repo_path: &Path, base_branch: &str) -> Result<BaseInspection> {
-    let repo_root = git_root(repo_path)?;
-    let current_branch = current_branch(&repo_root)?.unwrap_or_else(|| "(detached)".to_string());
-    let dirty = !git_output(&repo_root, ["status", "--short"])?
-        .trim()
-        .is_empty();
-    let remote_ref = format!("origin/{base_branch}");
-    let local_sha = ref_commit_sha(&repo_root, base_branch)?;
-    let remote_sha = ref_commit_sha(&repo_root, &remote_ref)?;
-    let (ahead, behind) = match (&local_sha, &remote_sha) {
-        (Some(_), Some(_)) => {
-            let range = format!("{base_branch}...{remote_ref}");
-            let counts = git_output(&repo_root, ["rev-list", "--left-right", "--count", &range])?;
-            let mut fields = counts.split_whitespace();
-            let ahead = fields.next().and_then(|value| value.parse::<u64>().ok());
-            let behind = fields.next().and_then(|value| value.parse::<u64>().ok());
-            (ahead, behind)
-        }
-        _ => (None, None),
-    };
-    Ok(BaseInspection {
-        current_branch,
-        dirty,
-        local_sha,
-        remote_sha,
-        ahead,
-        behind,
-    })
-}
-
 /// Fetch and fast-forward the configured local base without switching the
 /// source checkout. If the base is checked out, its worktree must be clean.
 pub fn advance_local_base(repo_path: &Path, base_branch: &str) -> Result<BaseAdvance> {
@@ -231,7 +189,7 @@ pub fn advance_local_base(repo_path: &Path, base_branch: &str) -> Result<BaseAdv
     }
 
     if let Some(checkout) = branch_checkout(&repo_root, base_branch)? {
-        let status = git_output(&checkout, ["status", "--short"])?;
+        let status = git_output(&checkout, ["--no-optional-locks", "status", "--short"])?;
         if !status.trim().is_empty() {
             bail!(
                 "configured base `{base_branch}` is checked out with uncommitted changes in {}",

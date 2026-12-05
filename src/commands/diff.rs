@@ -9,6 +9,13 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+macro_rules! emit {
+    ($text:expr, $($arg:tt)*) => {{
+        $text.push_str(&format!($($arg)*));
+        $text.push('\n');
+    }};
+}
+
 pub fn show_diff(selectors: &[String], stat: bool, published: bool) -> Result<()> {
     let active = load_active_bundle()?;
     if active.bundle.repos.is_empty() {
@@ -22,85 +29,167 @@ pub fn show_diff(selectors: &[String], stat: bool, published: bool) -> Result<()
     );
 
     let repos = resolve_repos(&active, selectors)?;
-    if published {
-        let mut shown = 0usize;
-        for repo in repos {
-            match show_published_diff(&active, repo, stat)
-                .with_context(|| format!("{}: published diff failed", repo.id))?
-            {
-                Some(()) => shown += 1,
-                None if selectors.is_empty() => println!(
-                    "{}",
-                    out::muted(format!("{}: not published (no recorded PR/MR)", repo.id))
-                ),
-                None => bail!("{}: published diff failed: no recorded PR/MR", repo.id),
+    let selected = !selectors.is_empty();
+    let limit = if published {
+        crate::parallel::forge_jobs()?
+    } else {
+        crate::parallel::local_jobs()?
+    };
+    let rendered = crate::parallel::fan_out(
+        &repos,
+        limit,
+        |repo| repo.id.clone(),
+        |repo| {
+            if published {
+                render_published(&active, repo, stat, selected)
+            } else {
+                render_repo_diff(&active, repo, stat, selected)
+            }
+        },
+        |_, _| {},
+    );
+    let mut shown = 0usize;
+    let mut failed = 0usize;
+    for (repo, result) in repos.iter().zip(rendered) {
+        match result {
+            Ok(diff) => {
+                print!("{}", diff.text);
+                shown += usize::from(diff.shown);
+            }
+            Err(error) => {
+                failed += 1;
+                println!(
+                    "{}: {} {}",
+                    out::repo(&repo.id),
+                    out::danger("diff failed:"),
+                    format!("{error:#}").lines().next().unwrap_or_default()
+                );
+                println!("  {}", diff_repair(&active, repo));
             }
         }
-        if shown == 0 {
+    }
+
+    if shown == 0 && !selected && failed == 0 {
+        if published {
             println!(
                 "No published reviews recorded in bundle {}",
                 out::node(&active.bundle.id)
             );
-        }
-        return Ok(());
-    }
-    let mut shown = 0usize;
-    // An archived bundle is finished: its change is what was committed, not
-    // what a kept worktree or an in-place source checkout holds now.
-    let archived = active.bundle.state == Some(BundleState::Archived);
-
-    for repo in repos {
-        let checkout = if archived {
-            None
         } else {
-            checkout_dir(&active, repo)
-        };
-        let Some(checkout) = checkout else {
-            if show_committed_diff(&active, repo, stat, !selectors.is_empty())? {
-                shown += 1;
-            }
-            continue;
-        };
-        let base = diff_base(repo, &checkout)?;
-        let output = run_diff(&checkout, &base, stat)
-            .with_context(|| format!("{}: failed to diff against {base}", repo.id))?;
-
-        if output.trim().is_empty() {
-            if selectors.is_empty() {
-                continue;
-            }
-            println!("{}: {}", out::repo(&repo.id), out::muted("no diff"));
-            print_no_diff_context(repo, &checkout)?;
-            continue;
+            println!(
+                "{} {}",
+                out::ok("No diffs found in bundle"),
+                out::node(&active.bundle.id)
+            );
         }
-
-        shown += 1;
-        println!(
-            "== {} {} {} ==",
-            out::repo(&repo.id),
-            out::muted("against"),
-            out::sha(short_sha(&base))
-        );
-        println!(
-            "{} {}",
-            out::muted("checkout:"),
-            out::path(checkout_display_path(repo))
-        );
-        println!("{output}");
     }
-
-    if shown == 0 && selectors.is_empty() {
-        println!(
-            "{} {}",
-            out::ok("No diffs found in bundle"),
-            out::node(&active.bundle.id)
-        );
+    match failed {
+        0 => Ok(()),
+        1 => bail!("1 repository could not be diffed; its lines above say why."),
+        _ => bail!("{failed} repositories could not be diffed; their lines above say why."),
     }
-
-    Ok(())
 }
 
-fn show_published_diff(active: &ActiveBundle, repo: &RepoEntry, stat: bool) -> Result<Option<()>> {
+/// One repository's part of `knit diff`, rendered without printing so the
+/// repositories can be read in parallel and still print in bundle order.
+struct RenderedDiff {
+    text: String,
+    shown: bool,
+}
+
+/// What to run when a repository's diff could not be read.
+fn diff_repair(active: &ActiveBundle, repo: &RepoEntry) -> String {
+    if !Path::new(&repo.path).exists() {
+        format!(
+            "Its source repository {} is missing; move it back there (`knit doctor` lists every missing path).",
+            repo.path
+        )
+    } else if repo.worktree_path.is_some() && checkout_dir(active, repo).is_none() {
+        format!(
+            "Its worktree is missing; run `knit --bundle {} bundle worktree`.",
+            active.bundle.id
+        )
+    } else {
+        "Run `knit doctor` to diagnose.".to_string()
+    }
+}
+
+fn render_published(
+    active: &ActiveBundle,
+    repo: &RepoEntry,
+    stat: bool,
+    selected: bool,
+) -> Result<RenderedDiff> {
+    let mut text = String::new();
+    let shown = show_published_diff(&mut text, active, repo, stat)
+        .with_context(|| format!("{}: published diff failed", repo.id))?
+        .is_some();
+    if !shown {
+        if selected {
+            bail!("{}: published diff failed: no recorded PR/MR", repo.id);
+        }
+        emit!(
+            text,
+            "{}",
+            out::muted(format!("{}: not published (no recorded PR/MR)", repo.id))
+        );
+    }
+    Ok(RenderedDiff { text, shown })
+}
+
+fn render_repo_diff(
+    active: &ActiveBundle,
+    repo: &RepoEntry,
+    stat: bool,
+    selected: bool,
+) -> Result<RenderedDiff> {
+    let mut text = String::new();
+    // An archived bundle is finished: its change is what was committed, not
+    // what a kept worktree or an in-place source checkout holds now.
+    let checkout = if active.bundle.state == Some(BundleState::Archived) {
+        None
+    } else {
+        checkout_dir(active, repo)
+    };
+    let Some(checkout) = checkout else {
+        let shown = show_committed_diff(&mut text, active, repo, stat, selected)?;
+        return Ok(RenderedDiff { text, shown });
+    };
+    let base = diff_base(repo, &checkout)?;
+    let output = run_diff(&checkout, &base, stat)
+        .with_context(|| format!("{}: failed to diff against {base}", repo.id))?;
+
+    if output.trim().is_empty() {
+        if selected {
+            emit!(text, "{}: {}", out::repo(&repo.id), out::muted("no diff"));
+            print_no_diff_context(&mut text, repo, &checkout)?;
+        }
+        return Ok(RenderedDiff { text, shown: false });
+    }
+
+    emit!(
+        text,
+        "== {} {} {} ==",
+        out::repo(&repo.id),
+        out::muted("against"),
+        out::sha(short_sha(&base))
+    );
+    emit!(
+        text,
+        "{} {}",
+        out::muted("checkout:"),
+        out::path(checkout_display_path(repo))
+    );
+    emit!(text, "{output}");
+    Ok(RenderedDiff { text, shown: true })
+}
+
+fn show_published_diff(
+    text: &mut String,
+    active: &ActiveBundle,
+    repo: &RepoEntry,
+    stat: bool,
+) -> Result<Option<()>> {
     let checkout = checkout_dir(active, repo).context("bundle checkout unavailable")?;
     if crate::git::git_root(&checkout).ok() != canonical(&checkout) {
         bail!("bundle checkout unavailable: not a Git checkout root");
@@ -165,12 +254,13 @@ fn show_published_diff(active: &ActiveBundle, repo: &RepoEntry, stat: bool) -> R
     }
     args.extend([OsString::from(sha), OsString::from("--")]);
     let output = git_output(&checkout, args)?;
-    println!("== {} against published ==", out::repo(&repo.id));
-    println!("review: {}", publication.url);
-    println!("published: {sha}");
-    println!("local HEAD: {local_head}");
-    println!("checkout: {}", out::path(checkout_display_path(repo)));
-    println!(
+    emit!(text, "== {} against published ==", out::repo(&repo.id));
+    emit!(text, "review: {}", publication.url);
+    emit!(text, "published: {sha}");
+    emit!(text, "local HEAD: {local_head}");
+    emit!(text, "checkout: {}", out::path(checkout_display_path(repo)));
+    emit!(
+        text,
         "{}",
         if output.trim().is_empty() {
             "no diff"
@@ -212,16 +302,17 @@ fn published_target(
     Ok(target)
 }
 
-fn print_no_diff_context(repo: &RepoEntry, checkout: &Path) -> Result<()> {
-    println!(
+fn print_no_diff_context(text: &mut String, repo: &RepoEntry, checkout: &Path) -> Result<()> {
+    emit!(
+        text,
         "  {} {}",
         out::muted("bundle checkout:"),
         out::path(checkout.display())
     );
 
-    let checkout_status = git_output(checkout, ["status", "--short"])?;
+    let checkout_status = git_output(checkout, ["--no-optional-locks", "status", "--short"])?;
     if checkout_status.lines().any(|line| line.starts_with("??")) {
-        println!(
+        emit!(text,
             "  {} bundle checkout has untracked files; `knit diff` follows `git diff` and does not include them",
             out::warn("Note:")
         );
@@ -232,7 +323,7 @@ fn print_no_diff_context(repo: &RepoEntry, checkout: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let source_status = git_output(&source, ["status", "--short"])?;
+    let source_status = git_output(&source, ["--no-optional-locks", "status", "--short"])?;
     let source_head = git_output(&source, ["rev-parse", "HEAD"])?;
     let checkout_head = git_output(checkout, ["rev-parse", "HEAD"])?;
     if source_status.trim().is_empty() && source_head == checkout_head {
@@ -246,7 +337,8 @@ fn print_no_diff_context(repo: &RepoEntry, checkout: &Path) -> Result<()> {
     } else {
         "modified"
     };
-    println!(
+    emit!(
+        text,
         "  {} source checkout {} is {} on {} at {}; bundle checkout is on {} at {}",
         out::warn("Note:"),
         out::path(source.display()),
@@ -271,6 +363,7 @@ const LOCAL_OBJECTS_ONLY: [(&str, &str); 2] =
 /// there, reading only local objects and never fetching. Returns whether
 /// anything about the repository was printed besides "checkout missing".
 fn show_committed_diff(
+    text: &mut String,
     active: &ActiveBundle,
     repo: &RepoEntry,
     stat: bool,
@@ -282,7 +375,8 @@ fn show_committed_diff(
         .then(|| committed_tip(active, repo, &source))
         .flatten();
     let Some((tip, tip_label)) = tip else {
-        println!(
+        emit!(
+            text,
             "{}: {}",
             out::repo(&repo.id),
             out::danger("checkout missing")
@@ -292,7 +386,8 @@ fn show_committed_diff(
     let base = diff_base(repo, &source)?;
     for sha in [&tip, &base] {
         if !local_commit_exists(&source, sha) {
-            println!(
+            emit!(
+                text,
                 "{}: {}",
                 out::repo(&repo.id),
                 out::danger(format!(
@@ -301,7 +396,7 @@ fn show_committed_diff(
                     source.display()
                 ))
             );
-            println!("  {}", fetch_hint(&source, sha));
+            emit!(text, "  {}", fetch_hint(&source, sha));
             return Ok(true);
         }
     }
@@ -319,23 +414,25 @@ fn show_committed_diff(
         .with_context(|| format!("{}: failed to diff {base}...{tip}", repo.id))?;
     if output.trim().is_empty() {
         if selected {
-            println!("{}: {}", out::repo(&repo.id), out::muted("no diff"));
+            emit!(text, "{}: {}", out::repo(&repo.id), out::muted("no diff"));
         }
         return Ok(false);
     }
-    println!(
+    emit!(
+        text,
         "== {} {} {} ==",
         out::repo(&repo.id),
         out::muted("against"),
         out::sha(short_sha(&base))
     );
-    println!(
+    emit!(
+        text,
         "{} none; committed change up to {} ({tip_label}), read from {}",
         out::muted("checkout:"),
         out::sha(short_sha(&tip)),
         out::path(source.display())
     );
-    println!("{output}");
+    emit!(text, "{output}");
     Ok(true)
 }
 

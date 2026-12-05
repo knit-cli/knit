@@ -1,16 +1,16 @@
 use crate::checkout::{checkout_dir, ensure_expected_branch, ensure_mutable_checkouts};
-use crate::git::{commit_author, commit_details, git_output, git_output_optional, rev_parse};
+use crate::git::{git_output, git_output_with_env};
 use crate::ids::{commit_group_id, short_sha};
 use crate::model::{
     BundleNode, CommitAuthor, CommitDetail, CommitGroup, CommitRef, Movement, RepoChange, RepoEntry,
 };
 use crate::output as out;
-use crate::status::has_staged_changes;
+use crate::status::{has_staged_changes, RepoSnapshot};
 use crate::store::{
     load_active_bundle_for_update, load_effective_config, save_active_bundle, ActiveBundle,
 };
 use crate::time::now_iso;
-use crate::tracking::{behind_note, detect_behind_checkouts, sync_note, sync_observed_changes};
+use crate::tracking::{behind_note, sync_note, sync_observed_changes_and_behind};
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -51,7 +51,7 @@ fn commit_selected(
     selection: Option<&[usize]>,
 ) -> Result<String> {
     ensure_mutable_checkouts(active)?;
-    let observed = sync_observed_changes(active)?;
+    let (observed, behind) = sync_observed_changes_and_behind(active, None)?;
     for change in &observed {
         crate::human!(
             "{}: {}",
@@ -61,7 +61,7 @@ fn commit_selected(
     }
     // Committing on a checkout that is behind forks the branch from commits
     // made elsewhere. Git allows it, so this only warns.
-    for checkout in &detect_behind_checkouts(active)? {
+    for checkout in &behind {
         crate::human!(
             "{}: {}",
             out::repo(&checkout.repo_id),
@@ -98,35 +98,37 @@ fn commit_selected(
     let mut commits = Vec::new();
     let mut repo_changes = Vec::new();
 
-    let results: Vec<(String, Result<CommitOutcome>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = repos_to_commit
-            .iter()
-            .map(|target| {
-                let target = target.clone();
-                let repo_id = target.repo_id.clone();
-                let message = commit_message.clone();
-                scope.spawn(move || (repo_id, run_commit(&target, &message)))
-            })
-            .collect();
-
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("commit worker thread panicked"))
-            .collect()
-    });
-
-    let mut failures = Vec::new();
-    let mut group_author: Option<CommitAuthor> = None;
-    for (repo_id, result) in results {
-        match result {
+    let results = crate::parallel::fan_out(
+        &repos_to_commit,
+        crate::parallel::local_jobs()?,
+        |target| target.repo_id.clone(),
+        |target| run_commit(target, &commit_message),
+        |target, result| match result {
             Ok(outcome) => {
                 crate::human!(
                     "{}: {} {}",
-                    out::repo(&repo_id),
+                    out::repo(&target.repo_id),
                     out::movement("committed"),
                     out::sha(short_sha(&outcome.sha))
                 );
                 report::print_committed(&outcome.report);
+            }
+            Err(_) => {
+                crate::human!(
+                    "{}: {}",
+                    out::repo(&target.repo_id),
+                    out::danger("commit failed")
+                );
+            }
+        },
+    );
+
+    let mut failures = Vec::new();
+    let mut group_author: Option<CommitAuthor> = None;
+    for (target, result) in repos_to_commit.iter().zip(results) {
+        let repo_id = target.repo_id.clone();
+        match result {
+            Ok(outcome) => {
                 group_author.get_or_insert_with(|| outcome.author.clone());
                 commits.push(CommitRef {
                     repo_id: repo_id.clone(),
@@ -148,10 +150,7 @@ fn commit_selected(
                 });
                 active.bundle.repos[outcome.repo_index].head_sha = Some(outcome.sha);
             }
-            Err(error) => {
-                crate::human!("{}: {}", out::repo(&repo_id), out::danger("commit failed"));
-                failures.push(format!("{repo_id}: {error:#}"));
-            }
+            Err(error) => failures.push(format!("{repo_id}: {error:#}")),
         }
     }
 
@@ -211,11 +210,8 @@ fn run_commit(target: &CommitTarget, commit_message: &str) -> Result<CommitOutco
         ],
     )
     .with_context(|| format!("{}: git commit failed", target.repo_id))?;
-    let sha = rev_parse(&target.worktree_abs, "HEAD")
-        .with_context(|| format!("{}: failed to read commit sha", target.repo_id))?;
-    let author = commit_author(&target.worktree_abs, &sha)
-        .with_context(|| format!("{}: failed to read commit author", target.repo_id))?;
-    let detail = commit_details(&target.worktree_abs, std::slice::from_ref(&sha)).remove(&sha);
+    let (sha, author, detail) = new_commit(&target.worktree_abs)
+        .with_context(|| format!("{}: failed to read the new commit", target.repo_id))?;
     let report = report::committed(&target.worktree_abs, &target.before_sha, &sha);
     Ok(CommitOutcome {
         repo_index: target.repo_index,
@@ -225,6 +221,37 @@ fn run_commit(target: &CommitTarget, commit_message: &str) -> Result<CommitOutco
         detail,
         report,
     })
+}
+
+/// The commit just made: its sha, author, and the subject and author date the
+/// ledger records, read in one git call.
+fn new_commit(worktree: &Path) -> Result<(String, CommitAuthor, Option<CommitDetail>)> {
+    // Author dates are pinned to UTC in the ledger's form, as `commit_details` does.
+    let output = git_output_with_env(
+        worktree,
+        [
+            "show",
+            "-s",
+            "--date=format-local:%Y-%m-%dT%H:%M:%SZ",
+            "--format=%H%x00%an%x00%ae%x00%ad%x00%s",
+            "HEAD",
+        ],
+        &[("TZ", "UTC")],
+    )?;
+    let mut fields = output.trim_end_matches('\n').split('\0');
+    let mut next = || fields.next().unwrap_or_default().to_string();
+    let (sha, name, email, authored_at, subject) = (next(), next(), next(), next(), next());
+    if sha.is_empty() {
+        bail!("git show printed no commit");
+    }
+    Ok((
+        sha,
+        CommitAuthor { name, email },
+        Some(CommitDetail {
+            subject,
+            authored_at,
+        }),
+    ))
 }
 
 /// Refuse before any repository is committed when one of them has no git
@@ -243,25 +270,19 @@ fn stage_all_tracked(active: &ActiveBundle, selection: Option<&[usize]>) -> Resu
         return Ok(());
     }
 
-    let failures: Vec<String> = std::thread::scope(|scope| {
-        let handles: Vec<_> = targets
-            .iter()
-            .map(|target| {
-                let repo_id = target.repo_id.clone();
-                let worktree_abs = target.worktree_abs.clone();
-                scope.spawn(move || {
-                    git_output(&worktree_abs, ["add", "-A"])
-                        .with_context(|| format!("{repo_id}: failed to stage changes"))
-                        .map_err(|error| format!("{error:#}"))
-                })
-            })
-            .collect();
-
-        handles
-            .into_iter()
-            .filter_map(|handle| handle.join().expect("stage worker thread panicked").err())
-            .collect()
-    });
+    let failures: Vec<String> = crate::parallel::fan_out(
+        &targets,
+        crate::parallel::local_jobs()?,
+        |target| target.repo_id.clone(),
+        |target| {
+            git_output(&target.worktree_abs, ["add", "-A"])
+                .with_context(|| format!("{}: failed to stage changes", target.repo_id))
+        },
+        |_, _| {},
+    )
+    .into_iter()
+    .filter_map(|result| result.err().map(|error| format!("{error:#}")))
+    .collect();
 
     if !failures.is_empty() {
         bail!("stage failed:\n{}", failures.join("\n"));
@@ -283,6 +304,8 @@ struct WorktreeTarget {
     worktree_abs: PathBuf,
 }
 
+/// Checkouts `knit commit --all` stages. Their branches were checked when the
+/// commit plan was read.
 fn worktree_targets(
     active: &ActiveBundle,
     selection: Option<&[usize]>,
@@ -295,7 +318,6 @@ fn worktree_targets(
         let Some(worktree_abs) = checkout_dir(active, repo) else {
             continue;
         };
-        ensure_expected_branch(repo, &worktree_abs)?;
         targets.push(WorktreeTarget {
             repo_id: repo.id.clone(),
             worktree_abs,
@@ -323,24 +345,15 @@ fn repos_with_staged_changes(
         return Ok(Vec::new());
     }
 
-    let results: Vec<Result<Option<CommitTarget>>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = candidates
-            .iter()
-            .map(|(repo_index, worktree_abs)| {
-                let repo_index = *repo_index;
-                let worktree_abs = worktree_abs.clone();
-                scope.spawn(move || {
-                    let repo = &active.bundle.repos[repo_index];
-                    scan_staged_changes(repo_index, repo, &worktree_abs)
-                })
-            })
-            .collect();
-
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("scan worker thread panicked"))
-            .collect()
-    });
+    let results = crate::parallel::fan_out(
+        &candidates,
+        crate::parallel::local_jobs()?,
+        |(repo_index, _)| active.bundle.repos[*repo_index].id.clone(),
+        |(repo_index, worktree_abs)| {
+            scan_staged_changes(*repo_index, &active.bundle.repos[*repo_index], worktree_abs)
+        },
+        |_, _| {},
+    );
 
     let mut repos_to_commit = Vec::new();
     for result in results {
@@ -358,13 +371,12 @@ fn scan_staged_changes(
     worktree_abs: &Path,
 ) -> Result<Option<CommitTarget>> {
     ensure_expected_branch(repo, worktree_abs)?;
-    let short_status = git_output(worktree_abs, ["status", "--short"])?;
-    let merge_in_progress =
-        git_output_optional(worktree_abs, ["rev-parse", "-q", "--verify", "MERGE_HEAD"])?.is_some();
-    if !has_staged_changes(&short_status) && !merge_in_progress {
+    let snapshot = RepoSnapshot::read(worktree_abs)?;
+    if !has_staged_changes(&snapshot.short_status) && !snapshot.merging() {
         return Ok(None);
     }
-    let before_sha = rev_parse(worktree_abs, "HEAD")
+    let before_sha = snapshot
+        .head
         .with_context(|| format!("{}: failed to read current HEAD", repo.id))?;
     Ok(Some(CommitTarget {
         repo_index,
@@ -453,37 +465,30 @@ fn commit_plan(
         .filter(|(repo_index, _)| is_selected(selection, *repo_index))
         .map(|(_, repo)| (repo, checkout_dir(active, repo)))
         .collect();
-    let results: Vec<Result<Option<PlannedCommit>>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = candidates
-            .iter()
-            .map(|(repo, worktree_abs)| {
-                scope.spawn(move || {
-                    let repo_id = repo.id.clone();
-                    let Some(worktree_abs) = worktree_abs else {
-                        return Ok(named.then_some(PlannedCommit::NoCheckout { repo_id }));
-                    };
-                    let files = count_files_to_commit(repo, worktree_abs, stage_first)?;
-                    let merge_in_progress = git_output_optional(
-                        worktree_abs,
-                        ["rev-parse", "-q", "--verify", "MERGE_HEAD"],
-                    )?
-                    .is_some();
-                    if files == 0 && !merge_in_progress {
-                        return Ok(named.then_some(PlannedCommit::Nothing { repo_id }));
-                    }
-                    Ok(Some(PlannedCommit::Files {
-                        repo_id,
-                        files,
-                        merge_in_progress,
-                    }))
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("plan worker thread panicked"))
-            .collect()
-    });
+    let results = crate::parallel::fan_out(
+        &candidates,
+        crate::parallel::local_jobs()?,
+        |(repo, _)| repo.id.clone(),
+        |(repo, worktree_abs)| {
+            let repo_id = repo.id.clone();
+            let Some(worktree_abs) = worktree_abs else {
+                return Ok(named.then_some(PlannedCommit::NoCheckout { repo_id }));
+            };
+            ensure_expected_branch(repo, worktree_abs)?;
+            let snapshot = RepoSnapshot::read_all_untracked(worktree_abs)?;
+            let files = count_files_to_commit(&snapshot.short_status, stage_first);
+            let merge_in_progress = snapshot.merging();
+            if files == 0 && !merge_in_progress {
+                return Ok(named.then_some(PlannedCommit::Nothing { repo_id }));
+            }
+            Ok(Some(PlannedCommit::Files {
+                repo_id,
+                files,
+                merge_in_progress,
+            }))
+        },
+        |_, _| {},
+    );
     let mut plan = Vec::new();
     for result in results {
         plan.extend(result?);
@@ -493,27 +498,14 @@ fn commit_plan(
 
 /// Staged files, or with `--all` every path `git add -A` would stage:
 /// changed, deleted and untracked files that are not ignored.
-fn count_files_to_commit(
-    repo: &RepoEntry,
-    worktree_abs: &Path,
-    stage_first: bool,
-) -> Result<usize> {
-    ensure_expected_branch(repo, worktree_abs)?;
-    if stage_first {
-        let status = git_output(
-            worktree_abs,
-            ["status", "--porcelain", "--untracked-files=all"],
-        )?;
-        return Ok(status.lines().filter(|line| !line.is_empty()).count());
-    }
-    let status = git_output(
-        worktree_abs,
-        ["status", "--porcelain", "--untracked-files=no"],
-    )?;
-    Ok(status
+fn count_files_to_commit(short_status: &str, stage_first: bool) -> usize {
+    short_status
         .lines()
-        .filter(|line| !matches!(line.as_bytes().first(), None | Some(b' ' | b'?' | b'!')))
-        .count())
+        .filter(|line| !line.is_empty())
+        .filter(|line| {
+            stage_first || !matches!(line.as_bytes().first(), None | Some(b' ' | b'?' | b'!'))
+        })
+        .count()
 }
 
 fn print_commit_plan(plan: &[PlannedCommit], stage_first: bool) {
