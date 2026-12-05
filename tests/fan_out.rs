@@ -65,11 +65,10 @@ fn commit_runs_pre_commit_hooks_at_most_local_jobs_at_a_time() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// A `git` wrapper first on PATH that logs one line per process into the
+/// returned log file. Returns the PATH to run Knit with and the log.
 #[cfg(unix)]
-#[test]
-fn status_reads_each_repository_with_at_most_two_git_processes() {
-    let root = unique_temp_dir();
-    let (workspace, _) = three_repo_bundle(&root);
+fn logging_git(root: &Path) -> (std::ffi::OsString, PathBuf) {
     let real_git = run({
         let mut command = std::process::Command::new("sh");
         command.args(["-c", "command -v git"]);
@@ -83,7 +82,7 @@ fn status_reads_each_repository_with_at_most_two_git_processes() {
     fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\necho x >> {}\nexec {} \"$@\"\n",
+            "#!/bin/sh\necho \"$*\" >> {}\nexec {} \"$@\"\n",
             shell_quote(&log.to_string_lossy()),
             shell_quote(real_git.trim())
         ),
@@ -97,6 +96,15 @@ fn status_reads_each_repository_with_at_most_two_git_processes() {
         std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap();
+    (path, log)
+}
+
+#[cfg(unix)]
+#[test]
+fn status_reads_each_repository_with_at_most_two_git_processes() {
+    let root = unique_temp_dir();
+    let (workspace, _) = three_repo_bundle(&root);
+    let (path, log) = logging_git(&root);
 
     let mut command = knit_command(&workspace, ["--bundle", "feat", "status"], &[]);
     command.env("PATH", path);
@@ -107,6 +115,54 @@ fn status_reads_each_repository_with_at_most_two_git_processes() {
     assert!(
         calls <= 2 * REPOS.len() + 2,
         "knit status ran {calls} git processes for {} repositories:\n{output}",
+        REPOS.len()
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn fetch_runs_at_most_five_git_processes_per_repository() {
+    let root = unique_temp_dir();
+    let (workspace, sources) = three_repo_bundle(&root);
+    for (id, source) in REPOS.iter().zip(&sources) {
+        let bare = root.join(format!("{id}.git"));
+        git(
+            &root,
+            [
+                "clone",
+                "--bare",
+                "-q",
+                source.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+        git(source, ["remote", "add", "origin", bare.to_str().unwrap()]);
+    }
+    let (path, log) = logging_git(&root);
+
+    let mut command = knit_command(
+        &workspace,
+        ["--bundle", "feat", "fetch", "--mode", "git"],
+        &[],
+    );
+    command.env("PATH", path);
+    let (ok, output) = run(command);
+    assert!(ok, "{output}");
+
+    let calls = fs::read_to_string(&log).unwrap_or_default();
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.starts_with("fetch"))
+            .count(),
+        REPOS.len(),
+        "{calls}"
+    );
+    assert!(
+        calls.lines().count() <= 5 * REPOS.len(),
+        "knit fetch ran {} git processes for {} repositories:\n{calls}",
+        calls.lines().count(),
         REPOS.len()
     );
     fs::remove_dir_all(root).unwrap();

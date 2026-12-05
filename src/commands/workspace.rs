@@ -216,6 +216,12 @@ fn counts(cwd: &Path, from: &str, to: &str) -> Result<Option<(u64, u64)>> {
 fn review_base_notes(repo: &ProjectRepoEntry, bundles: &[ChangeGroup]) -> Result<Vec<String>> {
     let cwd = Path::new(&repo.path);
     let origin_ref = format!("refs/remotes/origin/{}", repo.base_branch);
+    let origin_url = std::cell::OnceCell::new();
+    let origin = || {
+        origin_url
+            .get_or_init(|| review_base::origin_url(cwd))
+            .clone()
+    };
     let mut notes = Vec::new();
     for bundle in bundles {
         let Some(entry) = bundle.repos.iter().find(|entry| entry.id == repo.id) else {
@@ -225,14 +231,14 @@ fn review_base_notes(repo: &ProjectRepoEntry, bundles: &[ChangeGroup]) -> Result
             continue;
         };
         let review = base.review_url.as_deref().unwrap_or_default();
-        if let Some(repository) = base.review_outside_origin(cwd) {
+        if let Some(repository) = base.review_outside(origin) {
             notes.push(format!(
                 "{}: {review} is in {repository}, but the bundle records no contribution target, so its base is unknown here; `knit --bundle {} rebase` explains how to record it",
                 bundle.id, bundle.id
             ));
             continue;
         }
-        if base.is_origin_branch(cwd, &repo.base_branch) {
+        if base.is_origin_branch(origin, &repo.base_branch) {
             continue;
         }
         let mut note = format!("{}: {review} targets {}", bundle.id, base.label());
