@@ -152,6 +152,62 @@ fn settle_mergeability_within(
     Ok(pr)
 }
 
+/// Knit could not read a review's checks, so the checks gate is open rather
+/// than passed. The text says why and what to grant or set.
+#[derive(Debug)]
+pub struct ChecksNotRead(pub String);
+
+impl std::fmt::Display for ChecksNotRead {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "checks not read: {}", self.0)
+    }
+}
+
+impl std::error::Error for ChecksNotRead {}
+
+/// The checks gate when reading the checks failed. A [`ChecksNotRead`] needs
+/// the user to grant or set something; any other failure may pass by itself.
+pub(crate) fn unread_checks_gate(error: &anyhow::Error) -> Gate {
+    match error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ChecksNotRead>())
+    {
+        Some(unread) => gates::gate(
+            "checks",
+            crate::model::GateState::Unknown,
+            crate::model::GateActor::You,
+            unread.to_string(),
+        ),
+        None => gates::gate(
+            "checks",
+            crate::model::GateState::Unknown,
+            crate::model::GateActor::Host,
+            "checks could not be read".to_string(),
+        ),
+    }
+}
+
+/// Most pages of checks Knit reads for one review before it gives up.
+pub(crate) const MAX_CHECK_PAGES: u32 = 20;
+
+/// Read numbered pages of checks; `read` returns a page's items and whether
+/// another page follows. Running out of pages leaves the checks unread.
+pub(crate) fn read_check_pages<T>(
+    mut read: impl FnMut(u32) -> Result<(Vec<T>, bool)>,
+) -> Result<Vec<T>> {
+    let mut items = Vec::new();
+    for page in 1..=MAX_CHECK_PAGES {
+        let (found, more) = read(page)?;
+        items.extend(found);
+        if !more {
+            return Ok(items);
+        }
+    }
+    Err(anyhow::Error::new(ChecksNotRead(format!(
+        "the host lists more than {MAX_CHECK_PAGES} pages of checks for this review, and Knit stops reading there"
+    ))))
+}
+
 /// A single status/check result for a review object.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -340,9 +396,17 @@ pub trait Forge {
 
     /// What still stands between an open review and its merge.
     fn gates(&self, target: &PrTarget, pr: &PullRequest) -> Result<Vec<Gate>> {
-        let runs = self.check_runs(target, &pr.url, true).ok();
+        let runs = self.check_runs(target, &pr.url, true);
         let can_merge = self.can_merge(target).ok().flatten();
-        Ok(gates::from_review(pr, runs.as_deref(), can_merge))
+        let mut gates = gates::from_review(pr, runs.as_deref().ok(), can_merge);
+        if let Err(error) = &runs {
+            if let Some(gate) = gates.iter_mut().find(|gate| {
+                gate.kind == "checks" && gate.state == crate::model::GateState::Unknown
+            }) {
+                *gate = unread_checks_gate(error);
+            }
+        }
+        Ok(gates)
     }
 
     /// Poll `check_runs` until checks pass, fail, or time out. Shared by all adapters.
@@ -359,14 +423,9 @@ pub trait Forge {
         let interval = Duration::from_secs(interval_seconds.max(1));
 
         loop {
-            let runs = match self.check_runs(target, selector, required_only) {
-                Ok(runs) => runs,
-                // The lenient access-error fallback matches gh-shaped error
-                // text; other forges embed raw response bodies, so treating
-                // their failures as "no checks" would skip the CI gate.
-                Err(err) if self.id() == "github" && is_gh_checks_access_error(&err) => Vec::new(),
-                Err(err) => return Err(err),
-            };
+            let runs = self
+                .check_runs(target, selector, required_only)
+                .with_context(|| format!("cannot land {selector} without its checks"))?;
             match checks_state(&runs) {
                 ChecksState::NoChecks => {
                     return Ok(CheckWaitSummary {
@@ -634,14 +693,14 @@ pub fn pr_number_from_url(url: &str) -> Option<u64> {
     url.rsplit('/').next()?.parse().ok()
 }
 
-enum ChecksState {
+pub(crate) enum ChecksState {
     NoChecks,
     Passed,
     Pending,
     Failed(String),
 }
 
-fn checks_state(runs: &[CheckRun]) -> ChecksState {
+pub(crate) fn checks_state(runs: &[CheckRun]) -> ChecksState {
     if runs.is_empty() {
         return ChecksState::NoChecks;
     }
@@ -711,6 +770,23 @@ pub(crate) fn target_credential(
         }
     }
     Ok(credential)
+}
+
+/// The hint under a 401/403 from a forge API: the saved credential that was
+/// sent, by name, or else the environment variables Knit read the token from.
+pub(crate) fn rejected_token_hint(
+    credential: Option<&crate::auth::ResolvedCredential>,
+    variables: &str,
+) -> String {
+    match credential {
+        Some(credential) => format!(
+            "Hint: {} rejected the saved credential `{}`. Replace its token with `knit auth add {} --provider {} --host {} --replace`.",
+            credential.host, credential.name, credential.name, credential.provider, credential.host
+        ),
+        None => format!(
+            "Hint: the token in {variables} was rejected. Set it to a token that can access this repository."
+        ),
+    }
 }
 
 /// Bound secrets only go to the expected API origin: the credential's host and
@@ -896,12 +972,147 @@ where
     // dropped connection) is given another chance. Anything the host actually
     // decided — bad credentials, a missing repo, a rejected payload — is
     // returned on the first attempt.
+    let call = CliCall::new(bin, target, &args)?;
     crate::retry::retry_transient(
         &cli_action_label(bin, &args),
         crate::retry::FORGE_ATTEMPTS,
-        crate::retry::classify_forge,
-        || cli_output_once(bin, &target.cwd, &args, stdin, credential.as_ref()),
+        |error| match error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<ForgeCliTimeout>())
+        {
+            Some(timeout) if timeout.writes => crate::retry::Retryable::No,
+            Some(_) => crate::retry::Retryable::Yes {
+                reason: "a timeout".to_string(),
+                retry_after: None,
+            },
+            None => crate::retry::classify_forge(error),
+        },
+        || cli_output_once(bin, &target.cwd, &args, stdin, credential.as_ref(), &call),
     )
+}
+
+/// The default deadline for one forge CLI call; merges get longer because
+/// hosts may run merge checks synchronously.
+const FORGE_CLI_TIMEOUT_SECONDS: u64 = 120;
+const FORGE_CLI_MERGE_TIMEOUT_SECONDS: u64 = 600;
+
+/// How one forge CLI call is named in errors and how long it may run.
+struct CliCall {
+    action: String,
+    repository: String,
+    writes: bool,
+    timeout: Duration,
+}
+
+impl CliCall {
+    fn new(bin: &str, target: &PrTarget, args: &[OsString]) -> Result<Self> {
+        let words: Vec<String> = args
+            .iter()
+            .map(|arg| arg.to_string_lossy().to_string())
+            .collect();
+        let api = words.first().is_some_and(|word| word == "api");
+        let flag_value = |names: &[&str]| {
+            words
+                .iter()
+                .position(|word| names.contains(&word.as_str()))
+                .and_then(|at| words.get(at + 1))
+        };
+        let endpoint = api
+            .then(|| {
+                let mut rest = words.iter().skip(1);
+                while let Some(word) = rest.next() {
+                    if word.starts_with('-') {
+                        if !word.contains('=') {
+                            rest.next();
+                        }
+                        continue;
+                    }
+                    return Some(word.split('?').next().unwrap_or(word).to_string());
+                }
+                None
+            })
+            .flatten();
+        let writes = if api {
+            match flag_value(&["--method", "-X"]) {
+                Some(method) => !method.eq_ignore_ascii_case("GET"),
+                None => words.iter().any(|word| {
+                    matches!(
+                        word.as_str(),
+                        "--input" | "-f" | "-F" | "--field" | "--raw-field"
+                    )
+                }),
+            }
+        } else {
+            !matches!(
+                words.get(1).map(String::as_str),
+                Some("list" | "view" | "checks" | "status" | "diff")
+            )
+        };
+        let merge = if api {
+            endpoint
+                .as_deref()
+                .is_some_and(|endpoint| endpoint.ends_with("/merge"))
+        } else {
+            words.get(1).is_some_and(|word| word == "merge")
+        };
+        let action = match &endpoint {
+            Some(endpoint) => format!("{bin} api {endpoint}"),
+            None => cli_action_label(bin, args),
+        };
+        let repository = flag_value(&["--repo", "-R"])
+            .cloned()
+            .or_else(|| target.repo_full_name.clone())
+            .unwrap_or_else(|| target.cwd.display().to_string());
+        let seconds = crate::parallel::env_number(
+            "KNIT_FORGE_CLI_TIMEOUT",
+            if merge {
+                FORGE_CLI_MERGE_TIMEOUT_SECONDS
+            } else {
+                FORGE_CLI_TIMEOUT_SECONDS
+            },
+            false,
+        )?;
+        Ok(Self {
+            action,
+            repository,
+            writes,
+            timeout: Duration::from_secs(seconds),
+        })
+    }
+}
+
+/// A forge CLI call that ran past its deadline and was stopped.
+#[derive(Debug)]
+pub struct ForgeCliTimeout {
+    pub action: String,
+    pub repository: String,
+    pub seconds: u64,
+    pub writes: bool,
+}
+
+impl std::fmt::Display for ForgeCliTimeout {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "`{}` for {} timed out after {}s and was stopped.",
+            self.action, self.repository, self.seconds
+        )?;
+        if self.writes {
+            formatter.write_str(" The host may still have applied it; running the same knit command again picks up what the host made instead of repeating it.")?;
+        }
+        formatter.write_str(" Set KNIT_FORGE_CLI_TIMEOUT=<seconds> to allow slower calls.")
+    }
+}
+
+impl std::error::Error for ForgeCliTimeout {}
+
+/// Whether a forge write was stopped at its deadline, so the host may have
+/// applied it without Knit hearing back.
+pub(crate) fn is_write_timeout(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<ForgeCliTimeout>())
+        .any(|timeout| timeout.writes)
 }
 
 /// How a retried forge call names itself in the streamed retry line:
@@ -926,11 +1137,12 @@ fn cli_output_once(
     args: &[OsString],
     stdin: Option<&str>,
     credential: Option<&crate::auth::ResolvedCredential>,
+    call: &CliCall,
 ) -> Result<String> {
-    match run_cli_output(bin, cwd, args, stdin, false, credential) {
+    match run_cli_output(bin, cwd, args, stdin, false, credential, call) {
         Ok(output) => Ok(output),
         Err(first) if credential.is_none() && should_retry_gh_without_env_token(bin, &first) => {
-            match run_cli_output(bin, cwd, args, stdin, true, None) {
+            match run_cli_output(bin, cwd, args, stdin, true, None, call) {
                 Ok(output) => {
                     warn_gh_env_token_override();
                     Ok(output)
@@ -989,7 +1201,11 @@ fn run_cli_output(
     stdin: Option<&str>,
     strip_host_tokens: bool,
     credential: Option<&crate::auth::ResolvedCredential>,
+    call: &CliCall,
 ) -> Result<String> {
+    use crate::commands::land::process as children;
+    use std::io::Read;
+
     let mut command = forge_cli_command(bin);
     command
         .args(args)
@@ -1001,6 +1217,12 @@ fn run_cli_output(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Its own group lets a timeout or Ctrl-C stop everything the CLI started.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     if bin == "gh" {
         command
             .env("GH_PROMPT_DISABLED", "1")
@@ -1012,6 +1234,7 @@ fn run_cli_output(
     if let Some(credential) = credential {
         configure_cli_credential(&mut command, bin, credential)?;
     }
+    children::ensure_cancellation_handler()?;
     let mut child = command
         .spawn()
         .with_context(|| {
@@ -1021,30 +1244,90 @@ fn run_cli_output(
                 cwd.display()
             )
         })?;
+    let registered = children::ActiveChild::register(child.id());
 
-    if let Some(input) = stdin {
-        let mut child_stdin = child
-            .stdin
+    let writer = stdin.map(|input| {
+        let pipe = child.stdin.take();
+        let input = input.to_string();
+        thread::spawn(move || -> std::io::Result<()> {
+            if let Some(mut pipe) = pipe {
+                pipe.write_all(input.as_bytes())?;
+            }
+            Ok(())
+        })
+    });
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        thread::spawn(move || {
+            let mut buffer = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buffer);
+            }
+            buffer
+        })
+    };
+    let stdout_reader = drain(
+        child
+            .stdout
             .take()
-            .with_context(|| format!("failed to open stdin for `{bin}`"))?;
-        child_stdin
-            .write_all(input.as_bytes())
-            .with_context(|| format!("failed to write input to `{bin}`"))?;
-        drop(child_stdin);
+            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+    );
+    let stderr_reader = drain(
+        child
+            .stderr
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+    );
+
+    let deadline = Instant::now() + call.timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = children::terminate_process_tree(&mut child);
+                #[cfg(unix)]
+                // SAFETY: the child leads its own process group, so the
+                // negative id signals only what this call started.
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                let _ = child.wait();
+                drop(registered);
+                // A grandchild that escaped the group could hold the pipes
+                // open, so the readers are left to finish on their own.
+                return Err(anyhow::Error::new(ForgeCliTimeout {
+                    action: call.action.clone(),
+                    repository: call.repository.clone(),
+                    seconds: call.timeout.as_secs(),
+                    writes: call.writes,
+                }));
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error)
+                    .with_context(|| format!("failed to wait for `{bin} {}`", display_args(args)));
+            }
+        }
+    };
+    drop(registered);
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    let written = writer.map(|writer| {
+        writer
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("stdin writer panicked")))
+    });
+
+    if status.success() {
+        if let Some(Err(error)) = written {
+            return Err(error).with_context(|| format!("failed to write input to `{bin}`"));
+        }
+        return Ok(String::from_utf8_lossy(&stdout).trim_end().to_string());
     }
 
-    let output = child
-        .wait_with_output()
-        .with_context(|| format!("failed to wait for `{bin} {}`", display_args(args)))?;
-
-    if output.status.success() {
-        return Ok(String::from_utf8_lossy(&output.stdout)
-            .trim_end()
-            .to_string());
-    }
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&stderr);
+    let stdout = String::from_utf8_lossy(&stdout);
     let detail = if stderr.trim().is_empty() {
         stdout.trim()
     } else {
@@ -1084,17 +1367,6 @@ pub(crate) fn is_existing_review_error(error: &anyhow::Error) -> bool {
     let message = format!("{error:#}").to_ascii_lowercase();
     message.contains("already exists")
         || message.contains("a pull request for these commits already exists")
-}
-
-pub(crate) fn is_gh_checks_access_error(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        let message = cause.to_string().to_ascii_lowercase();
-        message.contains("statuscheckrollup")
-            || message.contains("resource not accessible")
-            || message.contains("insufficient_scope")
-            || (message.contains("graphql") && message.contains("not accessible"))
-            || (message.contains("gh pr checks") && message.contains("failed"))
-    })
 }
 
 fn looks_like_gh_auth_failure(detail: &str) -> bool {
@@ -1194,6 +1466,84 @@ fn display_args(args: &[OsString]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rejected_saved_credential_is_named_with_the_command_that_replaces_it() {
+        let credential = crate::auth::ResolvedCredential {
+            name: "work-gitlab".to_string(),
+            provider: "gitlab".to_string(),
+            host: "gitlab.example.test".to_string(),
+            username: String::new(),
+            token_type: None,
+            token: "secret".to_string(),
+            plain_http: false,
+        };
+        let hint = rejected_token_hint(Some(&credential), "KNIT_GITLAB_TOKEN or GITLAB_TOKEN");
+        assert!(hint.contains("saved credential `work-gitlab`"), "{hint}");
+        assert!(
+            hint.contains(
+                "knit auth add work-gitlab --provider gitlab --host gitlab.example.test --replace"
+            ),
+            "{hint}"
+        );
+        assert!(!hint.contains("GITLAB_TOKEN"), "{hint}");
+        let hint = rejected_token_hint(None, "KNIT_GITLAB_TOKEN or GITLAB_TOKEN");
+        assert!(hint.contains("KNIT_GITLAB_TOKEN or GITLAB_TOKEN"), "{hint}");
+    }
+
+    #[test]
+    fn forge_cli_calls_are_classified_as_reads_or_writes() {
+        let target = PrTarget::explicit(".", "acme/backend");
+        let call = |bin: &str, args: &[&str]| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            CliCall::new(bin, &target, &args).unwrap()
+        };
+        let list = call("gh", &["pr", "list", "--head", "knit/x"]);
+        assert!(!list.writes);
+        assert_eq!(list.timeout, Duration::from_secs(FORGE_CLI_TIMEOUT_SECONDS));
+        assert_eq!(list.repository, "acme/backend");
+        assert!(call("gh", &["pr", "create", "--title", "t"]).writes);
+        let merge = call("gh", &["pr", "merge", "7", "--merge"]);
+        assert!(merge.writes);
+        assert_eq!(
+            merge.timeout,
+            Duration::from_secs(FORGE_CLI_MERGE_TIMEOUT_SECONDS)
+        );
+        let get = call(
+            "glab",
+            &[
+                "api",
+                "--method",
+                "GET",
+                "projects/1/merge_requests?state=all",
+            ],
+        );
+        assert!(!get.writes);
+        assert_eq!(get.action, "glab api projects/1/merge_requests");
+        let put = call(
+            "gh",
+            &[
+                "api",
+                "--method",
+                "PUT",
+                "repos/acme/backend/pulls/7/merge",
+                "--input",
+                "-",
+            ],
+        );
+        assert!(put.writes);
+        assert_eq!(
+            put.timeout,
+            Duration::from_secs(FORGE_CLI_MERGE_TIMEOUT_SECONDS)
+        );
+        assert!(
+            !call(
+                "tea",
+                &["api", "--method", "GET", "--login", "work", "version"]
+            )
+            .writes
+        );
+    }
 
     fn publication_bundle() -> (ChangeGroup, RepoEntry) {
         let bundle: ChangeGroup = serde_json::from_value(serde_json::json!({

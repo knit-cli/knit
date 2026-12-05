@@ -20,6 +20,7 @@ const WAIT_INTERVAL: Duration = Duration::from_millis(50);
 const TERMINATION_GRACE: Duration = Duration::from_secs(2);
 const TRUNCATION_NOTICE: &[u8] = b"[... earlier output truncated by Knit ...]\n";
 static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
+static EXECUTING: AtomicBool = AtomicBool::new(false);
 static ACTIVE_CHILDREN: OnceLock<Mutex<BTreeSet<u32>>> = OnceLock::new();
 static CANCELLATION_HANDLER: OnceLock<std::result::Result<(), String>> = OnceLock::new();
 
@@ -34,6 +35,7 @@ pub(super) struct StreamedCommandOutput {
 pub(super) fn begin_execution() -> Result<()> {
     ensure_cancellation_handler()?;
     CANCEL_REQUESTED.store(false, Ordering::SeqCst);
+    EXECUTING.store(true, Ordering::SeqCst);
     Ok(())
 }
 
@@ -41,9 +43,15 @@ pub(super) fn cancellation_requested() -> bool {
     CANCEL_REQUESTED.load(Ordering::SeqCst)
 }
 
-fn ensure_cancellation_handler() -> Result<()> {
+pub(crate) fn ensure_cancellation_handler() -> Result<()> {
     let installed = CANCELLATION_HANDLER.get_or_init(|| {
         ctrlc::set_handler(|| {
+            // Outside a landing run nothing waits for the cancellation flag,
+            // so stop the registered children and exit as Ctrl-C would.
+            if !EXECUTING.load(Ordering::SeqCst) {
+                terminate_active_children(true);
+                std::process::exit(130);
+            }
             let force = CANCEL_REQUESTED.swap(true, Ordering::SeqCst);
             terminate_active_children(force);
         })
@@ -284,12 +292,12 @@ impl Drop for ForegroundTerminal {
     }
 }
 
-struct ActiveChild {
+pub(crate) struct ActiveChild {
     pid: u32,
 }
 
 impl ActiveChild {
-    fn register(pid: u32) -> Self {
+    pub(crate) fn register(pid: u32) -> Self {
         active_children()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -477,7 +485,7 @@ impl BoundedCapture {
     }
 }
 
-fn terminate_process_tree(child: &mut Child) -> Result<()> {
+pub(crate) fn terminate_process_tree(child: &mut Child) -> Result<()> {
     #[cfg(unix)]
     let descendants = unix_descendants(child.id());
     #[cfg(unix)]

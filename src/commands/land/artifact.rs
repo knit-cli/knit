@@ -328,13 +328,9 @@ pub fn apply_land_from_artifact(
         )?;
         ensure_open_and_ready(&repo.id, &pr)?;
 
-        let checks_detail = match forge.wait_for_checks(&target, &publication.url, true, 1800, 10) {
-            Ok(summary) => summary.status,
-            Err(err) if forge.id() == "github" && providers::is_gh_checks_access_error(&err) => {
-                "passed (checks unavailable)".to_string()
-            }
-            Err(err) => return Err(err),
-        };
+        let checks_detail = forge
+            .wait_for_checks(&target, &publication.url, true, 1800, 10)?
+            .status;
         println!(
             "{} {} {}",
             out::ok("checks"),

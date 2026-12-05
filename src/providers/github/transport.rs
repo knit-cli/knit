@@ -106,6 +106,11 @@ pub(super) fn native_github_api_output(
         Some(value) => crate::providers::bound_api_base(value)?,
         None => github_api_base(target)?,
     };
+    // GitHub Enterprise serves GraphQL beside the REST base, not under it.
+    let base = match base.strip_suffix("/api/v3") {
+        Some(root) if endpoint == "graphql" => format!("{root}/api"),
+        _ => base,
+    };
     let url = format!("{}/{}", base, endpoint.trim_start_matches('/'));
     let operation = format!("{method} /{}", endpoint.trim_start_matches('/'));
 
@@ -148,7 +153,11 @@ pub(super) fn native_github_api_output(
             let detail = detail.trim();
             if status == 401 || looks_like_github_auth_failure(detail) {
                 bail!(
-                    "GitHub API request failed during {operation}: HTTP {status}: {detail}\nHint: GitHub rejected GH_TOKEN/GITHUB_TOKEN. Replace the saved GitHub credential with an active token that can access this repository, then retry."
+                    "GitHub API request failed during {operation}: HTTP {status}: {detail}\n{}",
+                    crate::providers::rejected_token_hint(
+                        credential.as_ref(),
+                        "GH_TOKEN or GITHUB_TOKEN"
+                    )
                 );
             }
             Err(anyhow::Error::new(crate::retry::HttpFailure {
