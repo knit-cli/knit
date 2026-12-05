@@ -5030,3 +5030,52 @@ fn land_apply_wait_can_be_interrupted_without_landing() {
 
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn land_apply_blocks_when_the_checks_cannot_be_read() {
+    let root = unique_temp_dir();
+    let (_backend_remote, backend, _backend_collaborator) = init_remote_repo(&root, "backend");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["bundle", "docs cleanup"]);
+    knit(&workspace, ["bundle", "add", backend.to_str().unwrap()]);
+    append_line(
+        &workspace.join(".knit/worktrees/docs-cleanup/backend/app.txt"),
+        "unread checks",
+    );
+    knit(&workspace, ["commit", "--all", "-m", "Docs cleanup"]);
+    let fake_gh_dir = root.join("fake-gh");
+    let fake_bin = root.join("fake-bin");
+    write_fake_gh(&fake_bin, &fake_gh_dir);
+    knit_with_fake_gh(
+        &workspace,
+        ["publish", "create", "--github", "--no-sync"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    knit_with_fake_gh(&workspace, ["land"], &fake_bin, &fake_gh_dir);
+    let forbidden = [("GH_FAKE_CHECKS_FORBIDDEN", "1")];
+
+    let status = knit_with_fake_gh_env(
+        &workspace,
+        ["--bundle", "docs-cleanup", "land", "status"],
+        &fake_bin,
+        &fake_gh_dir,
+        &forbidden,
+    );
+    assert!(status.contains("checks not read"), "{status}");
+    assert!(!status.contains("passed (no required checks)"), "{status}");
+
+    let apply = knit_fails_with_fake_gh_env(
+        &workspace,
+        ["land", "apply"],
+        &fake_bin,
+        &fake_gh_dir,
+        &forbidden,
+    );
+    assert!(apply.contains("checks not read"), "{apply}");
+    assert!(apply.contains("Commit statuses"), "{apply}");
+    assert!(!fake_gh_dir.join("merge-order.txt").exists(), "{apply}");
+
+    fs::remove_dir_all(root).unwrap();
+}

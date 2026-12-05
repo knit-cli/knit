@@ -285,12 +285,7 @@ pub(super) fn gates(target: &PrTarget, pr: &PullRequest) -> Result<Vec<Gate>> {
             !awaiting.is_empty(),
         )),
         Ok(runs) => gates.extend(common::checks(&runs)),
-        Err(_) => gates.push(gate(
-            "checks",
-            GateState::Unknown,
-            GateActor::Host,
-            "checks could not be read".to_string(),
-        )),
+        Err(error) => gates.push(crate::providers::unread_checks_gate(&error)),
     }
 
     let maintainers_merge = matches!(can_merge(target, &repo), Ok(Some(false)));

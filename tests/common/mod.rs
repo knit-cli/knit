@@ -589,6 +589,54 @@ where
     run(command)
 }
 
+/// The command `knit_with_fake_gh_env` runs, for tests that drive the
+/// process themselves (timing it, signalling it).
+pub fn knit_command_with_fake_gh<I, S>(
+    cwd: &Path,
+    args: I,
+    fake_bin: &Path,
+    fake_gh_dir: &Path,
+    env: &[(&str, &str)],
+) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let old_path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(fake_bin.to_path_buf()).chain(std::env::split_paths(&old_path)),
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_knit"));
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env("KNIT_HOME", isolated_knit_home())
+        .env("GIT_CONFIG_GLOBAL", isolated_git_config_global())
+        .env_remove("KNIT_BUNDLE")
+        .env_remove("KNIT_SESSION")
+        .env("PATH", path)
+        .env("GH_FAKE_DIR", fake_gh_dir);
+    scrub_ambient_git_identity(&mut command);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command
+}
+
+/// Whether a process with this pid still runs (a zombie counts as gone).
+#[cfg(unix)]
+pub fn process_alive(pid: &str) -> bool {
+    Command::new("ps")
+        .args(["-o", "stat=", "-p", pid.trim()])
+        .output()
+        .map(|output| {
+            let stat = String::from_utf8_lossy(&output.stdout);
+            output.status.success() && !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+        })
+        .unwrap_or(false)
+}
+
 pub fn knit_fails_with_fake_gh<I, S>(
     cwd: &Path,
     args: I,
@@ -996,6 +1044,14 @@ case "$sub" in
     printf 'x\n' >> "$GH_FAKE_DIR/create-attempts-$repo"
     printf 'pr-create-%s\n' "$repo" >> "$GH_FAKE_DIR/order-log.txt"
     touch "$GH_FAKE_DIR/create-attempted-$repo"
+    # A host that never answers: record who is waiting so a test can check
+    # that nothing outlives the timeout.
+    if [ -f "$GH_FAKE_DIR/create-hang-$repo" ]; then
+      printf '%s\n' "$$" > "$GH_FAKE_DIR/create-hang-$repo.pid"
+      sleep 30 &
+      printf '%s\n' "$!" > "$GH_FAKE_DIR/create-hang-$repo.sleep"
+      wait "$!"
+    fi
     if [ -f "$GH_FAKE_DIR/create-gate-$repo" ]; then
       sh "$GH_FAKE_DIR/create-gate-$repo"
     fi
@@ -1021,6 +1077,20 @@ case "$sub" in
     tail="${url#https://github.com/acme/}"
     pr_repo="${tail%%/*}"
     number="${url##*/}"
+    # `view-rendezvous` holds a repo count: each view waits (bounded) for that
+    # many views to be in flight at once and records whether they met.
+    if [ -f "$GH_FAKE_DIR/view-rendezvous" ]; then
+      : > "$GH_FAKE_DIR/view-arrived-$pr_repo"
+      want="$(cat "$GH_FAKE_DIR/view-rendezvous")"
+      tries=0
+      while [ "$(ls "$GH_FAKE_DIR" | grep -c '^view-arrived-')" -lt "$want" ] && [ "$tries" -lt 200 ]; do
+        sleep 0.05
+        tries=$((tries + 1))
+      done
+      if [ "$(ls "$GH_FAKE_DIR" | grep -c '^view-arrived-')" -ge "$want" ]; then
+        : > "$GH_FAKE_DIR/view-met-$pr_repo"
+      fi
+    fi
     base="main"
     if [ -f "$GH_FAKE_DIR/create-$pr_repo.base" ]; then
       base="$(cat "$GH_FAKE_DIR/create-$pr_repo.base")"
@@ -1152,6 +1222,10 @@ case "$sub" in
     printf 'https://github.com/acme/%s/pull/%s\n' "$pr_repo" "$number"
     ;;
   checks)
+    if [ "${GH_FAKE_CHECKS_FORBIDDEN:-0}" = "1" ]; then
+      echo "GraphQL: Resource not accessible by personal access token (repository.pullRequest.statusCheckRollup)" >&2
+      exit 1
+    fi
     if [ "${GH_FAKE_NO_REQUIRED_CHECKS_ERROR:-0}" = "1" ]; then
       echo "no required checks reported" >&2
       exit 1
@@ -1334,6 +1408,22 @@ pub fn write_fake_tea(fake_bin: &Path, fake_dir: &Path) {
         r##"#!/bin/sh
 set -eu
 repo="$(basename "$PWD")"
+if [ "$1" = "api" ]; then
+  endpoint="$4"
+  case "$endpoint" in
+    version) printf '{"version":"1.21.0"}\n' ;;
+    "repos/{owner}/{repo}/pulls/main/"*)
+      if [ -f "$FORGE_FAKE_DIR/tea-created" ]; then
+        printf '{"number":4,"html_url":"https://codeberg.org/acme/%s/pulls/4","state":"open","title":"feature","head":{"ref":"%s","sha":"deadbeef"},"base":{"ref":"main"}}\n' "$repo" "${endpoint#repos/\{owner\}/\{repo\}/pulls/main/}"
+      else
+        echo "Error: 404 Not Found" >&2
+        exit 1
+      fi
+      ;;
+    *) echo "unexpected tea api endpoint: $endpoint" >&2; exit 1 ;;
+  esac
+  exit 0
+fi
 [ "$1" = "pr" ] || { echo "unexpected tea command: $*" >&2; exit 1; }
 sub="$2"
 case "$sub" in
@@ -1647,6 +1737,30 @@ fn handle_fake_github_request(stream: &mut std::net::TcpStream, dir: &Path) -> s
         }
         ("GET", ["repos", "acme", _, "commits", _, "status"]) => {
             (200, "{\"state\":\"success\",\"statuses\":[]}".to_string())
+        }
+        // Required checks, read the way `gh pr checks --required` does; the
+        // same CI markers as the check-runs route mark one required run.
+        ("POST", ["graphql"]) => {
+            let request: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            let repo = request["variables"]["name"].as_str().unwrap_or_default();
+            let conclusion = if dir.join(format!("ci-fail-{repo}")).exists() {
+                Some("FAILURE")
+            } else if dir.join(format!("ci-pass-{repo}")).exists() {
+                Some("SUCCESS")
+            } else {
+                None
+            };
+            let nodes: Vec<serde_json::Value> = conclusion
+                .map(|conclusion| {
+                    serde_json::json!({"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": conclusion, "isRequired": true})
+                })
+                .into_iter()
+                .collect();
+            let reply = serde_json::json!({"data": {"repository": {"pullRequest": {"commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
+                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                "nodes": nodes,
+            }}}}]}}}}});
+            (200, reply.to_string())
         }
         _ => (
             404,

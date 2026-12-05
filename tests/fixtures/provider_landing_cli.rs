@@ -67,6 +67,11 @@ fn run() -> Result<()> {
         ("tea", ["api", "--method", "GET", "repos/{owner}/{repo}/pulls/4"]) => {
             reply(&state, if applied { "merged" } else { "open" })?;
         }
+        ("tea", ["api", "--method", "GET", endpoint])
+            if endpoint.starts_with("repos/{owner}/{repo}/commits/") =>
+        {
+            println!("{{\"statuses\":[{{\"context\":\"ci\",\"state\":\"success\"}}],\"total_count\":1}}");
+        }
         (
             "tea",
             ["pr", "list", "--state", "all", "--fields", "index,state,title,head,base,url", "--output", "json"],
