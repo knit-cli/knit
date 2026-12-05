@@ -542,7 +542,13 @@ fn clean_archived_bundle_worktrees(force: bool, leftovers: bool) -> Result<()> {
         if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
             continue;
         }
-        let bundle: ChangeGroup = read_json(&path)?;
+        let bundle: ChangeGroup = match read_json(&path) {
+            Ok(bundle) => bundle,
+            Err(error) => {
+                eprintln!("skipped {}: {error:#}", path.display());
+                continue;
+            }
+        };
         let state = crate::commands::bundle::bundle_state(&bundle);
         // `Landed` is derived from the ledger and never written to the
         // artifact, so a landed bundle whose worktrees were kept (for example

@@ -685,6 +685,7 @@ pub fn sync_publications_from_artifact(
     crate::contribution::validate_bundle(&bundle)?;
     let failures = sync_publications_for_indexes_from_artifact(&cwd, &mut bundle, &indexes)?;
     if !failures.is_empty() {
+        write_bundle_artifact_output(&bundle, out_path)?;
         bail!("PR sync completed with failures:\n{}", failures.join("\n"));
     }
     let plan: Option<serde_json::Value> = plan_path.map(crate::store::read_json).transpose()?;
