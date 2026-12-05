@@ -653,7 +653,7 @@ fn transfer_info_attributes(root: &Path, tmp: &Path) -> Result<()> {
 
 impl SimulationTemp {
     fn new(root: &Path) -> Result<Self> {
-        let dir = std::env::temp_dir().join(super::runtime::unique_id("knit-merge-sim"));
+        let dir = std::env::temp_dir().join(super::journal::unique_id("knit-merge-sim"));
         let output = crate::git::git_command(Path::new("."))
             .args([
                 "clone",

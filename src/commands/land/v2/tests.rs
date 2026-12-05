@@ -18,7 +18,7 @@ fn python_executable() -> &'static str {
     })
 }
 
-use super::{generate, graph::*, runtime};
+use super::{command, generate, graph::*, journal, merge, recover, runtime};
 use serde_json::{json, Value};
 use std::{fs, path::PathBuf};
 struct Fixture {
@@ -28,10 +28,10 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let dir = std::env::temp_dir().join(runtime::unique_id("landing-fixture"));
+        let dir = std::env::temp_dir().join(journal::unique_id("landing-fixture"));
         fs::create_dir_all(&dir).unwrap();
         fs::create_dir_all(dir.join(".knit")).unwrap();
-        runtime::durable(
+        journal::durable(
             &dir.join(".knit/config.json"),
             &json!({"schemaVersion":"0.1","kind":"KnitConfig","activeBundle":"synthetic"}),
         )
@@ -52,7 +52,7 @@ impl Fixture {
             ("plan.json", &self.plan),
             ("roots.json", &json!({"service":self.dir})),
         ] {
-            runtime::durable(&self.dir.join(name), v).unwrap();
+            journal::durable(&self.dir.join(name), v).unwrap();
         }
     }
     fn apply(&self, resume: bool) -> anyhow::Result<()> {
@@ -132,7 +132,7 @@ fn recovery_retry_preserves_capture_and_skips_finished_restorations() {
     assert!(f.apply(false).is_err());
     assert_eq!(f.run()["recoveryStatus"], "failed");
     fs::remove_file(f.dir.join("block")).unwrap();
-    runtime::recover(
+    recover::recover(
         Some(&f.dir.join("plan.json")),
         &f.dir.join("run.json"),
         Some(&f.dir.join("bundle.json")),
@@ -144,7 +144,7 @@ fn recovery_retry_preserves_capture_and_skips_finished_restorations() {
     )
     .unwrap();
     let count = f.run()["steps"][0]["attempts"].as_array().unwrap().len();
-    runtime::recover(
+    recover::recover(
         Some(&f.dir.join("plan.json")),
         &f.dir.join("run.json"),
         Some(&f.dir.join("bundle.json")),
@@ -345,7 +345,7 @@ fn unchanged_command_reuses_latest_successful_receipt() {
     failed["status"] = json!("failed");
     failed["steps"][0]["status"] = json!("failed");
     failed["steps"][0]["startedAt"] = json!("9999-01-01T00:00:00Z");
-    runtime::durable(&runs.join("later.run.json"), &failed).unwrap();
+    journal::durable(&runs.join("later.run.json"), &failed).unwrap();
     fs::write(
         runs.join("malformed.run.json"),
         "{\"steps\":[{\"id\":\"prepare\"},",
@@ -369,7 +369,7 @@ fn unchanged_command_reuses_latest_successful_receipt() {
     restored["recoveryStartedAt"] = json!("9999-01-01T00:00:00Z");
     restored["steps"][0]["recovery"] = json!({"status":"succeeded"});
     restored["steps"][0]["startedAt"] = json!("9999-01-01T00:00:00Z");
-    runtime::durable(&runs.join("restored.run.json"), &restored).unwrap();
+    journal::durable(&runs.join("restored.run.json"), &restored).unwrap();
     runtime::apply(
         &f.dir.join("plan.json"),
         &f.dir.join("bundle.json"),
@@ -606,7 +606,7 @@ fn cached_branch_checkout_follows_the_routed_remote() {
     f.plan["repositoryIdentities"] = repository_identities(&f.bundle, &Value::Null);
     f.plan["bundleFingerprint"] = json!(bundle_fingerprint(&f.bundle));
     f.files();
-    runtime::durable(&f.dir.join("roots.json"), &json!({"service":service})).unwrap();
+    journal::durable(&f.dir.join("roots.json"), &json!({"service":service})).unwrap();
     let runs = f.dir.join(".knit/land-runs");
     let apply = |name: &str| -> Value {
         let path = runs.join(format!("{name}.run.json"));
@@ -701,19 +701,19 @@ fn cache_fields_follow_published_schemas() {
 fn command_fingerprint_tracks_recipe_and_pinned_revision_only() {
     let step = json!({"id":"release","repoId":"service","type":"deploy","command":["tool","run"],"env":{"MODE":"a"},"sourceRepos":[]});
     let record = json!({"sourceRevisions":{"service":"aaaaaaaa"},"output":{"unrelated":1}});
-    let original = runtime::command_fingerprint(&step, &record);
+    let original = command::command_fingerprint(&step, &record);
     let mut unrelated = step.clone();
     unrelated["label"] = json!("different label");
-    assert_eq!(original, runtime::command_fingerprint(&unrelated, &record));
+    assert_eq!(original, command::command_fingerprint(&unrelated, &record));
     let mut revision = record.clone();
     revision["sourceRevisions"]["service"] = json!("bbbbbbbb");
-    assert_ne!(original, runtime::command_fingerprint(&step, &revision));
+    assert_ne!(original, command::command_fingerprint(&step, &revision));
     let mut command = step.clone();
     command["command"] = json!(["tool", "other"]);
-    assert_ne!(original, runtime::command_fingerprint(&command, &record));
+    assert_ne!(original, command::command_fingerprint(&command, &record));
     let mut env = step.clone();
     env["env"]["MODE"] = json!("b");
-    assert_ne!(original, runtime::command_fingerprint(&env, &record));
+    assert_ne!(original, command::command_fingerprint(&env, &record));
 }
 
 #[test]
@@ -723,30 +723,30 @@ fn environment_key_resolves_lane_and_repository_destination() {
     let mut plan =
         json!({"sourceProjectId":"synthetic","steps":[],"recipeBases":{"service":"recipe"}});
     assert_eq!(
-        runtime::environment_key(&plan, &step, &bundle).unwrap(),
+        command::environment_key(&plan, &step, &bundle).unwrap(),
         "synthetic/target:recipe"
     );
     plan["targetBranches"] = json!({"service":"preview"});
     assert_eq!(
-        runtime::environment_key(&plan, &step, &bundle).unwrap(),
+        command::environment_key(&plan, &step, &bundle).unwrap(),
         "synthetic/target:preview"
     );
     plan["lane"] = json!("staging");
     assert_eq!(
-        runtime::environment_key(&plan, &step, &bundle).unwrap(),
+        command::environment_key(&plan, &step, &bundle).unwrap(),
         "synthetic/lane:staging"
     );
     plan.as_object_mut().unwrap().remove("lane");
     plan.as_object_mut().unwrap().remove("recipeBases");
     plan.as_object_mut().unwrap().remove("targetBranches");
     assert_eq!(
-        runtime::environment_key(&plan, &step, &bundle).unwrap(),
+        command::environment_key(&plan, &step, &bundle).unwrap(),
         "synthetic/target:main"
     );
     plan.as_object_mut().unwrap().remove("sourceProjectId");
     plan["id"] = json!("local-plan");
     assert_eq!(
-        runtime::environment_key(&plan, &step, &bundle).unwrap(),
+        command::environment_key(&plan, &step, &bundle).unwrap(),
         "local-plan/target:main"
     );
 }
@@ -780,7 +780,7 @@ assert pathlib.Path('../started').exists(); pathlib.Path('done').write_text('yes
     c["needs"] = json!(["a", "b"]);
     f.plan["steps"] = json!([a, b, c]);
     f.files();
-    runtime::durable(
+    journal::durable(
         &f.dir.join("roots.json"),
         &json!({"service":f.dir,"other":f.dir.join("other")}),
     )
@@ -909,7 +909,7 @@ fn crashed_effect_requires_probe_and_reconciles_without_redeploy() {
     run["steps"][0]["status"] = json!("running");
     run["steps"][0]["attribution"] = json!("uncertain");
     run["steps"][0]["quiesced"] = json!(false);
-    runtime::durable(&f.dir.join("run.json"), &run).unwrap();
+    journal::durable(&f.dir.join("run.json"), &run).unwrap();
     f.apply(true).unwrap();
     assert_eq!(fs::read_to_string(f.dir.join("count")).unwrap(), "1");
     assert_eq!(f.run()["steps"][0]["attribution"], "performed");
@@ -927,7 +927,7 @@ fn completed_steps_resume_finalization_without_deploying_twice() {
     let mut run = f.run();
     run["status"] = json!("running");
     run["finalization"] = json!({"ledger":"pending"});
-    runtime::durable(&f.dir.join("run.json"), &run).unwrap();
+    journal::durable(&f.dir.join("run.json"), &run).unwrap();
     f.apply(true).unwrap();
     assert_eq!(fs::read_to_string(f.dir.join("count")).unwrap(), "1");
     assert_eq!(f.run()["finalization"]["ledger"], "succeeded");
@@ -981,7 +981,7 @@ fn superseded_recovery_refuses_before_restoring_old_state() {
         "-c",
         "import pathlib; pathlib.Path('state').write_text('second')"
     ]);
-    runtime::durable(&f.dir.join("next-plan.json"), &next).unwrap();
+    journal::durable(&f.dir.join("next-plan.json"), &next).unwrap();
     runtime::apply(
         &f.dir.join("next-plan.json"),
         &f.dir.join("bundle.json"),
@@ -993,7 +993,7 @@ fn superseded_recovery_refuses_before_restoring_old_state() {
         false,
     )
     .unwrap();
-    let error = runtime::recover(
+    let error = recover::recover(
         Some(&f.dir.join("plan.json")),
         &f.dir.join("run.json"),
         Some(&f.dir.join("bundle.json")),
@@ -1071,10 +1071,10 @@ fn uncertain_source_revert_never_becomes_a_retryable_failed_proposal() {
     f.plan["onFailure"] = json!("stop");
     f.plan["steps"] = json!([{"id":"merge-service","type":"merge_pr","repoId":"service","effect":"source","recovery":{"mode":"revert_pr"}}]);
     f.files();
-    let run = json!({"schemaVersion":"0.2","kind":"KnitLandRun","id":runtime::unique_id("uncertain-revert"),"planId":f.plan["id"],"bundleId":f.bundle["id"],"provider":"github","planHash":canonical_hash(&f.plan),"plan":f.plan,"sourceBundle":f.bundle,"status":"failed","finalization":{},"steps":[{"id":"merge-service","type":"merge_pr","repoId":"service","status":"succeeded","attribution":"performed","quiesced":true,"recovery":{"status":"uncertain"}}]});
-    runtime::durable(&f.dir.join("run.json"), &run).unwrap();
+    let run = json!({"schemaVersion":"0.2","kind":"KnitLandRun","id":journal::unique_id("uncertain-revert"),"planId":f.plan["id"],"bundleId":f.bundle["id"],"provider":"github","planHash":canonical_hash(&f.plan),"plan":f.plan,"sourceBundle":f.bundle,"status":"failed","finalization":{},"steps":[{"id":"merge-service","type":"merge_pr","repoId":"service","status":"succeeded","attribution":"performed","quiesced":true,"recovery":{"status":"uncertain"}}]});
+    journal::durable(&f.dir.join("run.json"), &run).unwrap();
     for _ in 0..2 {
-        assert!(runtime::recover(
+        assert!(recover::recover(
             Some(&f.dir.join("plan.json")),
             &f.dir.join("run.json"),
             Some(&f.dir.join("bundle.json")),
@@ -1109,7 +1109,7 @@ fn resume_requires_quiescence_for_applied_and_absent_probe_results() {
         run["steps"][0]["status"] = json!("running");
         run["steps"][0]["attribution"] = json!("uncertain");
         run["steps"][0]["quiesced"] = json!(false);
-        runtime::durable(&f.dir.join("run.json"), &run).unwrap();
+        journal::durable(&f.dir.join("run.json"), &run).unwrap();
         assert!(f
             .apply(true)
             .unwrap_err()
@@ -1131,8 +1131,8 @@ fn edited_original_plan_path_recovers_from_immutable_snapshot() {
     let run = f.run();
     let mut edited = f.plan.clone();
     edited["maxParallel"] = json!(7);
-    runtime::durable(&f.dir.join("plan.json"), &edited).unwrap();
-    let path = runtime::immutable_plan_path(&f.dir, &run).unwrap();
+    journal::durable(&f.dir.join("plan.json"), &edited).unwrap();
+    let path = recover::immutable_plan_path(&f.dir, &run).unwrap();
     assert_ne!(path, f.dir.join("plan.json"));
     assert_eq!(crate::store::read_json::<Value>(&path).unwrap(), f.plan);
 }
@@ -1172,9 +1172,9 @@ fn interrupted_restore_requires_reverse_attempt_quiescence() {
         .as_array_mut()
         .unwrap()
         .push(json!({"id":"restore-in-flight","phase":"restore","status":"running"}));
-    runtime::durable(&f.dir.join("run.json"), &run).unwrap();
+    journal::durable(&f.dir.join("run.json"), &run).unwrap();
     let recover = || {
-        runtime::recover(
+        recover::recover(
             Some(&f.dir.join("plan.json")),
             &f.dir.join("run.json"),
             Some(&f.dir.join("bundle.json")),
@@ -1209,8 +1209,8 @@ fn recovery_probe_records_forward_quiescence_before_restoration() {
     run["steps"][0]["status"] = json!("running");
     run["steps"][0]["attribution"] = json!("uncertain");
     run["steps"][0]["quiesced"] = json!(false);
-    runtime::durable(&f.dir.join("run.json"), &run).unwrap();
-    runtime::recover(
+    journal::durable(&f.dir.join("run.json"), &run).unwrap();
+    recover::recover(
         Some(&f.dir.join("plan.json")),
         &f.dir.join("run.json"),
         Some(&f.dir.join("bundle.json")),
@@ -1253,7 +1253,7 @@ fn executable_preflight_matches_native_path_search_and_explicit_paths() {
     let program = bin.join(&name);
     fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
     let step = json!({"command":["synthetic-tool"],"env":{"PATH":bin}});
-    let resolved = runtime::command_path(&step, &step, &f.dir).unwrap();
+    let resolved = command::command_path(&step, &step, &f.dir).unwrap();
     assert_eq!(resolved, program);
     // Exercise the real native Command resolver with the same child PATH.
     let native = std::process::Command::new("synthetic-tool")
@@ -1268,7 +1268,7 @@ fn executable_preflight_matches_native_path_search_and_explicit_paths() {
         "tools with spaces/synthetic-tool".into(),
     ] {
         let spec = json!({"command":[path]});
-        let resolved = runtime::command_path(&spec, &spec, &f.dir).unwrap();
+        let resolved = command::command_path(&spec, &spec, &f.dir).unwrap();
         assert!(std::process::Command::new(resolved)
             .arg("--list")
             .output()
@@ -1277,9 +1277,9 @@ fn executable_preflight_matches_native_path_search_and_explicit_paths() {
             .success());
     }
     let missing = json!({"command":["synthetic-no-such-tool"],"env":{"PATH":bin}});
-    assert!(runtime::command_path(&missing, &missing, &f.dir).is_err());
+    assert!(command::command_path(&missing, &missing, &f.dir).is_err());
     let overridden = json!({"command":["synthetic-tool"],"env":{"PATH":f.dir.join("absent")}});
-    assert!(runtime::command_path(&step, &overridden, &f.dir).is_err());
+    assert!(command::command_path(&step, &overridden, &f.dir).is_err());
 }
 
 #[cfg(windows)]
@@ -1290,19 +1290,19 @@ fn windows_preflight_accepts_exe_and_explicit_cmd_without_pathext_inference() {
     fs::write(&script, "@echo off\r\necho synthetic-ok\r\n").unwrap();
     let step =
         json!({"command":["synthetic-script.cmd"],"env":{"PATH":f.dir,"PATHEXT":".CMD;.EXE"}});
-    let path = runtime::command_path(&step, &step, &f.dir).unwrap();
+    let path = command::command_path(&step, &step, &f.dir).unwrap();
     let output = std::process::Command::new(path).output().unwrap();
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("synthetic-ok"));
     let bare = json!({"command":["synthetic-script"],"env":step["env"]});
-    assert!(runtime::command_path(&bare, &bare, &f.dir).is_err());
+    assert!(command::command_path(&bare, &bare, &f.dir).is_err());
     assert!(std::process::Command::new("synthetic-script")
         .env("PATH", &f.dir)
         .env("PATHEXT", ".CMD;.EXE")
         .output()
         .is_err());
     let relative = json!({"command":[".\\synthetic-script.cmd"]});
-    assert!(runtime::command_path(&relative, &relative, &f.dir).is_ok());
+    assert!(command::command_path(&relative, &relative, &f.dir).is_ok());
 }
 
 #[test]
@@ -1311,13 +1311,13 @@ fn durable_receipts_replace_existing_files_and_preserve_destination_on_failure()
     let path = f.dir.join("receipt.json");
     for revision in 0..16 {
         let value = json!({"revision":revision,"payload":"synthetic"});
-        runtime::durable(&path, &value).unwrap();
+        journal::durable(&path, &value).unwrap();
         assert_eq!(crate::store::read_json::<Value>(&path).unwrap(), value);
     }
     let destination = f.dir.join("directory.json");
     fs::create_dir(&destination).unwrap();
     fs::write(destination.join("keep"), "retained").unwrap();
-    assert!(runtime::durable(&destination, &json!({"replacement":true})).is_err());
+    assert!(journal::durable(&destination, &json!({"replacement":true})).is_err());
     assert_eq!(
         fs::read_to_string(destination.join("keep")).unwrap(),
         "retained"
@@ -1728,7 +1728,7 @@ fn sim_commit(dir: &std::path::Path, content: &str) -> String {
 
 #[test]
 fn simulation_reports_verified_conflicts_only() {
-    let temp = std::env::temp_dir().join(runtime::unique_id("sim-regression"));
+    let temp = std::env::temp_dir().join(journal::unique_id("sim-regression"));
     std::fs::create_dir_all(&temp).unwrap();
     let dir = temp.as_path();
     sim_repo(dir);
@@ -1755,7 +1755,7 @@ fn simulation_reports_verified_conflicts_only() {
 
 #[test]
 fn simulation_preserves_mixed_case_driver_and_common_info_attributes() {
-    let temp = std::env::temp_dir().join(runtime::unique_id("sim-regression"));
+    let temp = std::env::temp_dir().join(journal::unique_id("sim-regression"));
     std::fs::create_dir_all(&temp).unwrap();
     let dir = temp.as_path();
     sim_repo(dir);
@@ -1809,7 +1809,7 @@ fn simulation_preserves_mixed_case_driver_and_common_info_attributes() {
 
 #[test]
 fn simulation_fails_closed_on_unrelated_histories() {
-    let temp = std::env::temp_dir().join(runtime::unique_id("sim-regression"));
+    let temp = std::env::temp_dir().join(journal::unique_id("sim-regression"));
     std::fs::create_dir_all(&temp).unwrap();
     let dir = temp.as_path();
     sim_repo(dir);
@@ -1833,7 +1833,7 @@ fn simulation_fails_closed_on_unrelated_histories() {
 
 #[test]
 fn simulation_fails_closed_on_missing_source() {
-    let dir = std::env::temp_dir().join(runtime::unique_id("sim-missing"));
+    let dir = std::env::temp_dir().join(journal::unique_id("sim-missing"));
     std::fs::create_dir_all(&dir).unwrap();
     sim_repo(&dir);
     let tip = sim_commit(&dir, "tip\n");
@@ -1984,7 +1984,7 @@ impl crate::providers::Forge for ScriptedChecks {
 }
 
 fn wait_scripted(script: Vec<Option<&'static str>>, timeout: u64) -> anyhow::Result<()> {
-    runtime::wait_for_checks(
+    merge::wait_for_checks(
         &ScriptedChecks(std::cell::RefCell::new(script)),
         &crate::providers::PrTarget::checkout("."),
         "https://forge.example/acme/app/pulls/1",

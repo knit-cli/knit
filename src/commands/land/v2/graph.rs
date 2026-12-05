@@ -108,7 +108,7 @@ pub(crate) fn project_fingerprint(value: &Value) -> String {
     canonical_hash(&json!({"id":value["id"],"landing":value["landing"],"repos":repos}))
 }
 
-pub(super) fn strings(v: &Value) -> Vec<String> {
+pub(crate) fn strings(v: &Value) -> Vec<String> {
     v.as_array()
         .map(|a| {
             a.iter()
