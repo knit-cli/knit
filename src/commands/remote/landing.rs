@@ -1365,13 +1365,11 @@ mod tests {
                 ),
             })),
         );
-        for id in ["a"] {
-            let path = root.join(format!(".knit/land-runs/land-demo-{id}.run.json"));
-            let mut run: Value = read_json(&path).unwrap();
-            run["bundleId"] = json!("demo");
-            run["plan"] = plan.clone();
-            fs::write(&path, run.to_string()).unwrap();
-        }
+        let path = root.join(".knit/land-runs/land-demo-a.run.json");
+        let mut run: Value = read_json(&path).unwrap();
+        run["bundleId"] = json!("demo");
+        run["plan"] = plan.clone();
+        fs::write(&path, run.to_string()).unwrap();
         let regenerated =
             json!({"id": "land-plan", "bundleId": "demo", "steps": [{"id": "deploy"}]});
         let held = held_run_for_plan(&root, &regenerated).unwrap().unwrap();
