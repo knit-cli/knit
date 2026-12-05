@@ -659,8 +659,10 @@ fn execute(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // In a terminal the child stays in Knit's process group, so ssh can still
+    // ask on the terminal and Ctrl-C reaches it.
     #[cfg(unix)]
-    if limit.is_some() {
+    if limit.is_some() && !at_a_terminal() {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
@@ -718,10 +720,18 @@ fn wait_until(
     }
 }
 
+#[cfg(unix)]
+fn at_a_terminal() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal() || std::io::stderr().is_terminal()
+}
+
 fn kill_process_group(child: &mut std::process::Child) {
     #[cfg(unix)]
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    if !at_a_terminal() {
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
     }
     #[cfg(windows)]
     {
