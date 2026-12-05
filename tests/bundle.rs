@@ -549,12 +549,18 @@ fn stale_bundle_lock_from_dead_process_is_reclaimed() {
     let sync = knit(&workspace, ["sync"]);
     assert!(sync.contains("No unrecorded git commits"));
 
-    // A lock held by a live process still blocks, and names the holder.
-    fs::write(&lock_path, std::process::id().to_string()).unwrap();
-    let blocked = knit_fails(&workspace, ["sync"]);
-    assert!(blocked.contains("Another Knit process"));
-    assert!(blocked.contains(&format!("(pid {})", std::process::id())));
-    fs::remove_file(&lock_path).unwrap();
+    // A lock held by a live process blocks until the wait runs out, and names the holder.
+    let held = hold_knit_lock(&lock_path);
+    let blocked = knit_fails_with_env(&workspace, ["sync"], &[("KNIT_LOCK_WAIT_SECONDS", "1")]);
+    assert!(blocked.contains("Gave up after 1s"), "{blocked}");
+    if cfg!(unix) {
+        assert!(
+            blocked.contains(&format!("(pid {})", std::process::id())),
+            "{blocked}"
+        );
+    }
+    drop(held);
+    assert!(lock_path.exists());
 
     fs::remove_dir_all(root).unwrap();
 }

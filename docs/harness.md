@@ -146,7 +146,8 @@ Every bundle-scoped command resolves which bundle it is talking about, in this
 order:
 
 1. `--bundle <slug>`
-2. `KNIT_BUNDLE` in the environment
+2. `KNIT_BUNDLE` in the environment (refused when the current directory is inside
+   a different bundle's worktree; pass `--bundle` or unset `KNIT_BUNDLE`)
 3. the current working directory, when it is inside `.knit/worktrees/<slug>/`
 4. the workspace fallback in `.knit/config.json`
 

@@ -2896,3 +2896,20 @@ pub fn fake_gh_revert_calls(fake_gh_dir: &Path, repo: &str) -> usize {
         .map(|log| log.lines().filter(|line| *line == repo).count())
         .unwrap_or(0)
 }
+
+/// Hold `.knit/locks/<name>.lock` the way a running Knit command does, until the file is dropped.
+pub fn hold_knit_lock(path: &Path) -> fs::File {
+    use std::io::Write;
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .unwrap();
+    file.lock().unwrap();
+    file.set_len(0).unwrap();
+    write!(file, "{}\nknit test-holder\n", std::process::id()).unwrap();
+    file
+}

@@ -34,7 +34,7 @@ Windows, or any platform without a package: download the archive for your platfo
 file, and put `knit` on your `PATH`. Windows builds pass the full test suite in CI but have
 not yet been used on a real Windows machine; see [docs/windows.md](docs/windows.md).
 
-From a clone of this repository (Rust 1.86 or newer):
+From a clone of this repository (Rust 1.89 or newer):
 ```sh
 cargo install --path .   # the installed binary is named `knit`
 ```
