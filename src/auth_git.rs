@@ -769,7 +769,7 @@ fn install_at(
             continue;
         };
         let target = (host.clone(), path);
-        let selected = auth::select_credential_with_context(registry, context, &target);
+        let decision = auth::decide(registry, context, &target);
         // Verified ordinary Git access belongs only to a host default.
         // Explicit repository assignments still install the strict helper.
         if let Some(fallback) = auth::git_fallback_with_context(registry, context, &target)
@@ -788,7 +788,7 @@ fn install_at(
         // A refused selection must not keep SSH either: the SSH agent would
         // silently bypass the fail-closed helper. A URL with no selection
         // contributes nothing, so ambient access survives.
-        if matches!(selected, Ok(None)) {
+        if matches!(decision, auth::Decision::Ambient { .. }) {
             continue;
         }
         if let Ok((scheme, exact_host, exact_path)) = exact_target(&url) {

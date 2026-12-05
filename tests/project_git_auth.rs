@@ -1515,3 +1515,54 @@ fn removed_worktrees_leave_no_include_entry_behind() {
     );
     fs::remove_dir_all(harness.root).unwrap();
 }
+
+fn status_rows(harness: &PlainGitHarness) -> Vec<serde_json::Value> {
+    let output = harness.knit_status(&["auth", "status", "--json"], None);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    document["repositories"].as_array().unwrap().clone()
+}
+
+#[test]
+fn status_reports_a_shared_remote_as_ambiguous_like_the_resolver() {
+    let harness = plain_git_harness();
+    add_project_checkout(&harness, "app", "https://github.com/org/app.git");
+    add_project_checkout(&harness, "mirror", "https://github.com/org/app.git");
+    harness.save_github_default();
+    harness.knit(
+        &harness.workspace,
+        &["auth", "use", "gh", "--repo", "app", "--repo", "mirror"],
+    );
+    for row in status_rows(&harness) {
+        assert_eq!(
+            row["status"],
+            "credential assignment is ambiguous: several repositories in this project share this remote",
+            "{row}"
+        );
+    }
+    fs::remove_dir_all(harness.root).unwrap();
+}
+
+#[test]
+fn status_shows_ambient_access_for_a_group_member_without_a_default() {
+    let harness = plain_git_harness();
+    add_project_checkout(&harness, "app", "https://github.com/org/app.git");
+    let project_path = harness.workspace.join(".knit/projects/demo.project.json");
+    let mut project: serde_json::Value =
+        serde_json::from_slice(&fs::read(&project_path).unwrap()).unwrap();
+    project["auth"] = json!({"groups": [{
+        "id": "work", "name": "Work token", "provider": "github",
+        "host": "github.com", "repos": ["app"], "tokenTypes": ["fine_grained_pat"]
+    }]});
+    fs::write(&project_path, serde_json::to_vec_pretty(&project).unwrap()).unwrap();
+    let rows = status_rows(&harness);
+    assert_eq!(
+        rows[0]["status"],
+        "existing Git/forge authentication; auth group `work` has no credential linked"
+    );
+    fs::remove_dir_all(harness.root).unwrap();
+}

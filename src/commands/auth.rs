@@ -1716,77 +1716,107 @@ fn status_project_with(
             && target
                 .as_ref()
                 .is_some_and(|(host, path)| auth::ambient_allows(&ambient, &repo.id, host, path));
+        let decision = target
+            .as_ref()
+            .map(|target| auth::decide(&store, Some((root, project)), target));
         let mut covered = false;
-        let state = if unsupported {
-            failed = true;
-            "unsupported forge remote; correct host/protocol/path".to_string()
-        } else if target.is_none() {
-            "local / no forge remote".to_string()
-        } else if let Some(selected) = name
-            .map(String::as_str)
-            .or_else(|| host_default.as_ref().map(|(name, _)| name.as_str()))
-        {
-            let prefix = if name.is_some() { "" } else { "host default " };
-            match auth::credential(selected) {
-                Ok(c) if target.as_ref().is_some_and(|(host, _)| *host == c.host) => {
-                    let spec = &store.credentials[selected];
-                    if let Some(group) =
-                        group.filter(|group| canonical_provider(&spec.provider) != group.provider)
-                    {
-                        failed = true;
-                        format!(
-                            "{prefix}credential provider mismatch (group `{}` expects {})",
-                            group.id, group.provider
-                        )
-                    } else {
-                        covered = true;
-                        if name.is_none() {
-                            let inherited = host_default.as_ref().is_some_and(|(_, source)| {
-                                *source == auth::DefaultSource::Inherited
-                            });
-                            format!(
-                                "host default `{selected}` ({}unchecked)",
-                                if inherited {
-                                    "only credential on host, "
-                                } else {
-                                    ""
-                                }
-                            )
-                        } else if let Some((group, kind)) = group
-                            .zip(spec.token_type.as_deref())
-                            .filter(|(group, kind)| {
-                                !group
-                                    .token_types
-                                    .iter()
-                                    .any(|token_type| token_type == kind)
-                            })
+        let state = match decision {
+            _ if unsupported => {
+                failed = true;
+                "unsupported forge remote; correct host/protocol/path".to_string()
+            }
+            None => "local / no forge remote".to_string(),
+            Some(
+                auth::Decision::Credential { name, source }
+                | auth::Decision::Refused {
+                    reason: auth::Refusal::BadCredential { name, source, .. },
+                },
+            ) => {
+                let selected = name.as_str();
+                let assigned = source == auth::CredentialSource::Assigned;
+                let prefix = if assigned { "" } else { "host default " };
+                match auth::credential(selected) {
+                    Ok(c) if target.as_ref().is_some_and(|(host, _)| *host == c.host) => {
+                        let spec = &store.credentials[selected];
+                        if let Some(group) = group
+                            .filter(|group| canonical_provider(&spec.provider) != group.provider)
                         {
-                            format!("configured (unchecked; `{kind}` not among group `{}` recommended types)", group.id)
+                            failed = true;
+                            format!(
+                                "{prefix}credential provider mismatch (group `{}` expects {})",
+                                group.id, group.provider
+                            )
                         } else {
-                            "configured (unchecked)".into()
+                            covered = true;
+                            if !assigned {
+                                let inherited = source
+                                    == auth::CredentialSource::HostDefault(
+                                        auth::DefaultSource::Inherited,
+                                    );
+                                format!(
+                                    "host default `{selected}` ({}unchecked)",
+                                    if inherited {
+                                        "only credential on host, "
+                                    } else {
+                                        ""
+                                    }
+                                )
+                            } else if let Some((group, kind)) = group
+                                .zip(spec.token_type.as_deref())
+                                .filter(|(group, kind)| {
+                                    !group
+                                        .token_types
+                                        .iter()
+                                        .any(|token_type| token_type == kind)
+                                })
+                            {
+                                format!("configured (unchecked; `{kind}` not among group `{}` recommended types)", group.id)
+                            } else {
+                                "configured (unchecked)".into()
+                            }
                         }
                     }
-                }
-                result => {
-                    failed = true;
-                    let reason = if result.is_ok() {
-                        "host mismatch"
-                    } else {
-                        "unavailable"
-                    };
-                    format!("{prefix}credential {reason}")
+                    result => {
+                        failed = true;
+                        let reason = if result.is_ok() {
+                            "host mismatch"
+                        } else {
+                            "unavailable"
+                        };
+                        format!("{prefix}credential {reason}")
+                    }
                 }
             }
-        } else if let Some(group) = group {
-            failed = true;
-            format!("needs credential assignment (auth group `{}`)", group.id)
-        } else if explicit && !ambient_ok {
-            failed = true;
-            "needs credential assignment".into()
-        } else if explicit {
-            "ambient Git access (recorded for this remote)".into()
-        } else {
-            "existing Git/forge authentication".into()
+            Some(auth::Decision::Ambient {
+                reason: auth::AmbientReason::RecordedAllowance,
+            }) => "ambient Git access (recorded for this remote)".into(),
+            Some(auth::Decision::Ambient {
+                reason: auth::AmbientReason::NoPolicy,
+            }) => match group {
+                Some(group) => {
+                    failed = true;
+                    format!(
+                        "existing Git/forge authentication; auth group `{}` has no credential linked",
+                        group.id
+                    )
+                }
+                None => "existing Git/forge authentication".into(),
+            },
+            Some(auth::Decision::Refused {
+                reason: auth::Refusal::Ambiguous,
+            }) => {
+                failed = true;
+                "credential assignment is ambiguous: several repositories in this project share this remote".into()
+            }
+            Some(auth::Decision::Refused { .. }) => {
+                failed = true;
+                match group {
+                    Some(group) => {
+                        format!("needs credential assignment (auth group `{}`)", group.id)
+                    }
+                    None => "needs credential assignment".into(),
+                }
+            }
         };
         // A group repository without an assigned credential must not be
         // reported as fine just because ambient Git access happens to work:
