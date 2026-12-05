@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 #[derive(Debug, Deserialize)]
@@ -127,23 +128,26 @@ pub fn configured_sync_remote_names(config: &KnitConfig) -> Vec<String> {
 pub(super) fn with_first_available_remote<T>(
     config: &KnitConfig,
     remote_override: Option<&str>,
-    attempt: impl Fn(&str, &KnitRemote, &str) -> Result<T>,
+    attempt: impl Fn(&SyncClient) -> Result<T>,
 ) -> Result<T> {
-    let candidates: Vec<String> = match remote_override {
-        Some(name) => vec![slugify(name)],
-        None => configured_sync_remote_names(config),
-    };
+    first_available_client(config, remote_override, attempt).map(|(_, value)| value)
+}
+
+/// [`with_first_available_remote`], also handing back the client that answered.
+pub(super) fn first_available_client<T>(
+    config: &KnitConfig,
+    remote_override: Option<&str>,
+    attempt: impl Fn(&SyncClient) -> Result<T>,
+) -> Result<(SyncClient, T)> {
+    let candidates = SyncClient::for_remotes(config, remote_override);
     if candidates.is_empty() {
         bail!("No sync remote configured. Run `knit remote add <name> <url>` first.");
     }
     let explicit = remote_override.is_some();
     let last = candidates.len() - 1;
-    for (index, remote_name) in candidates.iter().enumerate() {
-        let result = resolve_remote(config, remote_name)
-            .and_then(|remote| Ok((remote, resolve_token(remote_name, remote)?)))
-            .and_then(|(remote, token)| attempt(remote_name, remote, &token));
-        match result {
-            Ok(value) => return Ok(value),
+    for (index, (remote_name, client)) in candidates.into_iter().enumerate() {
+        match client.and_then(|client| attempt(&client).map(|value| (client, value))) {
+            Ok(found) => return Ok(found),
             Err(error) => {
                 if explicit || index == last {
                     return Err(error);
@@ -213,8 +217,7 @@ pub(super) fn load_project_if_present(
 /// through its own endpoint. A server that ignores the parameters still
 /// answers with the full shape, and callers use whatever it inlined.
 pub(super) fn fetch_project_export(
-    remote: &KnitRemote,
-    token: Option<&str>,
+    client: &SyncClient,
     project_identifier: &str,
 ) -> Result<RemoteProjectExport> {
     let (owner, slug) = split_project_identifier(project_identifier);
@@ -224,8 +227,7 @@ pub(super) fn fetch_project_export(
         }
         None => format!("/projects/{slug}/export?artifacts=none&history=false"),
     };
-    let mut export: RemoteProjectExport =
-        request_json_with_optional_token(remote, token, "GET", &path, None)?;
+    let mut export: RemoteProjectExport = client.request_json("GET", &path, None)?;
     drop_records_contradicting_membership(&mut export);
     Ok(export)
 }
@@ -253,23 +255,22 @@ fn drop_records_contradicting_membership(export: &mut RemoteProjectExport) {
 }
 
 /// Fetch one bundle's current artifact by remote bundle id, returning the
-/// decoded payload and the artifact's hash. Callers must keep these calls
-/// sequential: fetching one payload at a time is the whole point of the slim
-/// export.
+/// decoded payload and the artifact's hash. The server builds each payload in
+/// memory, so callers fetch them one at a time or with a small concurrency.
 pub(super) fn fetch_bundle_artifact(
-    remote: &KnitRemote,
-    token: Option<&str>,
+    client: &SyncClient,
     remote_bundle_id: &str,
     bundle_slug: &str,
 ) -> Result<(ChangeGroup, String)> {
-    let detail: RemoteBundleDetail = request_json_with_optional_token(
-        remote,
-        token,
-        "GET",
-        &format!("/bundles/{remote_bundle_id}?include=artifact"),
-        None,
-    )
-    .with_context(|| format!("failed to fetch the artifact for remote bundle `{bundle_slug}`"))?;
+    let detail: RemoteBundleDetail = client
+        .request_json(
+            "GET",
+            &format!("/bundles/{remote_bundle_id}?include=artifact"),
+            None,
+        )
+        .with_context(|| {
+            format!("failed to fetch the artifact for remote bundle `{bundle_slug}`")
+        })?;
     let artifact = detail
         .current_artifact
         .with_context(|| format!("Remote bundle `{bundle_slug}` has no current artifact."))?;
@@ -286,8 +287,7 @@ pub(super) fn fetch_bundle_artifact(
 /// inlined when it ignored the slim request (older deployments), otherwise
 /// fetch that one bundle's artifact.
 pub(super) fn resolve_export_bundle_payload(
-    remote: &KnitRemote,
-    token: Option<&str>,
+    client: &SyncClient,
     entry: &RemoteExportBundle,
 ) -> Result<(ChangeGroup, String)> {
     let artifact = entry
@@ -299,7 +299,7 @@ pub(super) fn resolve_export_bundle_payload(
             decode_bundle_payload(payload, &entry.slug)?,
             artifact.artifact_hash.clone(),
         )),
-        None => fetch_bundle_artifact(remote, token, &entry.id, &entry.slug),
+        None => fetch_bundle_artifact(client, &entry.id, &entry.slug),
     }
 }
 
@@ -680,28 +680,6 @@ fn remote_checkout_dir(root: &Path, repo: &RepoEntry) -> Option<PathBuf> {
     None
 }
 
-pub(super) fn request_json<T: DeserializeOwned>(
-    remote: &KnitRemote,
-    token: &str,
-    method: &str,
-    path: &str,
-    payload: Option<&Value>,
-) -> Result<T> {
-    decode_response(request(remote, token, method, path, payload)?)
-}
-
-pub(super) fn request_json_with_optional_token<T: DeserializeOwned>(
-    remote: &KnitRemote,
-    token: Option<&str>,
-    method: &str,
-    path: &str,
-    payload: Option<&Value>,
-) -> Result<T> {
-    decode_response(request_with_optional_token(
-        remote, token, method, path, payload,
-    )?)
-}
-
 pub(super) fn decode_response<T: DeserializeOwned>(response: HttpResponse) -> Result<T> {
     if !(200..300).contains(&response.status) {
         bail!(
@@ -715,16 +693,6 @@ pub(super) fn decode_response<T: DeserializeOwned>(response: HttpResponse) -> Re
     Ok(envelope.data)
 }
 
-pub(super) fn request(
-    remote: &KnitRemote,
-    token: &str,
-    method: &str,
-    path: &str,
-    payload: Option<&Value>,
-) -> Result<HttpResponse> {
-    request_with_optional_token(remote, Some(token), method, path, payload)
-}
-
 const MAX_RESPONSE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// How long a sync remote may make no progress before the request fails:
@@ -735,115 +703,257 @@ const MAX_RESPONSE_BYTES: u64 = 512 * 1024 * 1024;
 const REMOTE_STALL_LIMIT: Duration = Duration::from_secs(120);
 const REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn request_with_optional_token(
-    remote: &KnitRemote,
-    token: Option<&str>,
-    method: &str,
-    path: &str,
-    payload: Option<&Value>,
-) -> Result<HttpResponse> {
-    request_with_stall_limit(remote, token, method, path, payload, REMOTE_STALL_LIMIT)
-}
-
 /// How one exchange with a sync remote ended short of a response.
 enum ExchangeFailure {
     Transport { message: String, timed_out: bool },
     Body(std::io::Error),
 }
 
-fn request_with_stall_limit(
-    remote: &KnitRemote,
-    token: Option<&str>,
-    method: &str,
-    path: &str,
-    payload: Option<&Value>,
+/// One sync remote: its name, URL and token, and one pooled connection agent
+/// every request to it shares.
+pub(crate) struct SyncClient {
+    pub(crate) name: String,
+    pub(crate) url: String,
+    token: Option<String>,
+    agent: ureq::Agent,
     stall_limit: Duration,
-) -> Result<HttpResponse> {
-    let url = format!("{}{}", api_base_url(&remote.url), path);
-    let body = payload
-        .map(serde_json::to_string)
-        .transpose()
-        .context("failed to serialize request body")?;
-    // The socket timeouts make an idle connection fail on its own. ureq
-    // applies them to one read or write at a time and not at all to name
-    // resolution, so `run_with_stall_limit` enforces the same limit on the
-    // clock, whatever the socket is doing.
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(REMOTE_CONNECT_TIMEOUT.min(stall_limit))
-        .timeout_read(stall_limit)
-        .timeout_write(stall_limit)
-        .build();
-    let request = agent
-        .request(method, &url)
-        .set("content-type", "application/json");
-    let request = match token.filter(|token| !token.trim().is_empty()) {
-        Some(token) => request.set("authorization", &format!("Bearer {token}")),
-        None => request,
-    };
-    let exchange = run_with_stall_limit(stall_limit, move |heartbeat| {
-        let result = match &body {
-            Some(body) => request.send_string(body),
-            None => request.call(),
-        };
-        let response = match result {
-            Ok(response) => response,
-            // Non-2xx responses still carry the API's error envelope; surface
-            // them as an HttpResponse so callers keep their status-based
-            // error paths.
-            Err(ureq::Error::Status(_, response)) => response,
-            Err(ureq::Error::Transport(transport)) => {
-                return Err(ExchangeFailure::Transport {
-                    timed_out: transport_timed_out(&transport),
-                    message: transport.to_string(),
-                })
-            }
-        };
-        let status = response.status();
-        // `into_string` stops at 10 MB, which a project's landing history
-        // passes. Every chunk counts as progress, so only a body that stops
-        // arriving is a stall.
-        let mut body = String::new();
-        ProgressReader::new(response.into_reader(), heartbeat)
-            .take(MAX_RESPONSE_BYTES + 1)
-            .read_to_string(&mut body)
-            .map_err(ExchangeFailure::Body)?;
-        Ok(HttpResponse { status, body })
-    });
-    let limit = seconds(stall_limit);
-    let response = match exchange {
-        Ok(Ok(response)) => response,
-        Ok(Err(ExchangeFailure::Transport {
-            message,
-            timed_out: false,
-        })) => bail!("Remote request failed for {url}: {message}"),
-        Ok(Err(ExchangeFailure::Transport { message, .. })) => {
-            // ureq leads with the URL as it parsed it; the message has it already.
-            let detail = message
-                .split_once(": ")
-                .filter(|(prefix, _)| prefix.starts_with("http"))
-                .map_or(message.as_str(), |(_, detail)| detail);
-            bail!("Remote request timed out for {url}: {detail}\n{STALLED_HINT}")
-        }
-        Ok(Err(ExchangeFailure::Body(error))) if is_timeout(&error) => bail!(
-            "Remote request timed out for {url}: the response stopped arriving for {limit}\n{STALLED_HINT}"
-        ),
-        Ok(Err(ExchangeFailure::Body(error))) => {
-            return Err(error).context("failed to read remote response body")
-        }
-        Err(Stalled { progress: 0, .. }) => {
-            bail!("Remote request timed out for {url}: no response within {limit}\n{STALLED_HINT}")
-        }
-        Err(Stalled { progress, .. }) => bail!(
-            "Remote request timed out for {url}: the response stopped arriving for {limit} after {progress} bytes\n{STALLED_HINT}"
-        ),
-    };
-    if response.body.len() as u64 > MAX_RESPONSE_BYTES {
-        bail!(
-            "Remote response from {url} is larger than {} MB",
-            MAX_RESPONSE_BYTES / (1024 * 1024)
-        );
+    requests: AtomicUsize,
+}
+
+impl SyncClient {
+    pub(crate) fn new(name: &str, remote: &KnitRemote, token: Option<String>) -> Self {
+        Self::with_stall_limit(name, remote, token, REMOTE_STALL_LIMIT)
     }
-    Ok(response)
+
+    fn with_stall_limit(
+        name: &str,
+        remote: &KnitRemote,
+        token: Option<String>,
+        stall_limit: Duration,
+    ) -> Self {
+        // The socket timeouts make an idle connection fail on its own. ureq
+        // applies them to one read or write at a time and not at all to name
+        // resolution, so `run_with_stall_limit` enforces the same limit on the
+        // clock, whatever the socket is doing.
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(REMOTE_CONNECT_TIMEOUT.min(stall_limit))
+            .timeout_read(stall_limit)
+            .timeout_write(stall_limit)
+            .build();
+        Self {
+            name: name.to_string(),
+            url: remote.url.clone(),
+            token: token.filter(|token| !token.trim().is_empty()),
+            agent,
+            stall_limit,
+            requests: AtomicUsize::new(0),
+        }
+    }
+
+    /// The configured remote `name` with its token resolved.
+    pub(crate) fn resolve(config: &KnitConfig, name: &str) -> Result<Self> {
+        let remote = resolve_remote(config, name)?;
+        let token = resolve_token(name, remote)?;
+        Ok(Self::new(&slugify(name), remote, Some(token)))
+    }
+
+    /// A client for each sync remote in priority order (or only the named
+    /// override), with the reason when one cannot be set up.
+    pub(super) fn for_remotes(
+        config: &KnitConfig,
+        remote_override: Option<&str>,
+    ) -> Vec<(String, Result<Self>)> {
+        let names = match remote_override {
+            Some(name) => vec![slugify(name)],
+            None => configured_sync_remote_names(config),
+        };
+        names
+            .into_iter()
+            .map(|name| {
+                let client = Self::resolve(config, &name);
+                (name, client)
+            })
+            .collect()
+    }
+
+    /// How many HTTP exchanges this client has made, retries included.
+    #[cfg(test)]
+    pub(crate) fn requests(&self) -> usize {
+        self.requests.load(Ordering::Relaxed)
+    }
+
+    /// One request. GETs that meet a busy or restarting remote (429, 502,
+    /// 503, 504, a reset connection) are repeated; other methods are not.
+    pub(super) fn request(
+        &self,
+        method: &str,
+        path: &str,
+        payload: Option<&Value>,
+    ) -> Result<HttpResponse> {
+        if method == "GET" {
+            self.request_retrying(method, path, payload)
+        } else {
+            self.exchange(method, path, payload)
+        }
+    }
+
+    pub(super) fn request_json<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        payload: Option<&Value>,
+    ) -> Result<T> {
+        decode_response(self.request(method, path, payload)?)
+    }
+
+    /// [`Self::request`] with the transient-failure retries for a write the
+    /// server deduplicates, such as a content-addressed artifact upload.
+    pub(super) fn request_retrying(
+        &self,
+        method: &str,
+        path: &str,
+        payload: Option<&Value>,
+    ) -> Result<HttpResponse> {
+        let mut busy = None;
+        let result = crate::retry::retry_transient(
+            &format!("{method} {path}"),
+            crate::retry::FORGE_ATTEMPTS,
+            classify_sync_failure,
+            || {
+                let response = self.exchange(method, path, payload)?;
+                if matches!(response.status, 429 | 502 | 503 | 504) {
+                    let failure = crate::retry::HttpFailure {
+                        status: response.status,
+                        retry_after: None,
+                        detail: response.body.clone(),
+                        message: format!("Sync remote returned HTTP {}", response.status),
+                    };
+                    busy = Some(response);
+                    return Err(failure.into());
+                }
+                Ok(response)
+            },
+        );
+        match (result, busy) {
+            (Ok(response), _) => Ok(response),
+            (Err(error), Some(response))
+                if error.downcast_ref::<crate::retry::HttpFailure>().is_some() =>
+            {
+                Ok(response)
+            }
+            (Err(error), _) => Err(error),
+        }
+    }
+
+    fn exchange(&self, method: &str, path: &str, payload: Option<&Value>) -> Result<HttpResponse> {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        let stall_limit = self.stall_limit;
+        let url = format!("{}{}", api_base_url(&self.url), path);
+        let body = payload
+            .map(serde_json::to_string)
+            .transpose()
+            .context("failed to serialize request body")?;
+        let request = self
+            .agent
+            .request(method, &url)
+            .set("content-type", "application/json");
+        let request = match self.token.as_deref() {
+            Some(token) => request.set("authorization", &format!("Bearer {token}")),
+            None => request,
+        };
+        let exchange = run_with_stall_limit(stall_limit, move |heartbeat| {
+            let result = match &body {
+                Some(body) => request.send_string(body),
+                None => request.call(),
+            };
+            let response = match result {
+                Ok(response) => response,
+                // Non-2xx responses still carry the API's error envelope;
+                // surface them as an HttpResponse so callers keep their
+                // status-based error paths.
+                Err(ureq::Error::Status(_, response)) => response,
+                Err(ureq::Error::Transport(transport)) => {
+                    return Err(ExchangeFailure::Transport {
+                        timed_out: transport_timed_out(&transport),
+                        message: transport.to_string(),
+                    })
+                }
+            };
+            let status = response.status();
+            // `into_string` stops at 10 MB, which a project's landing history
+            // passes. Every chunk counts as progress, so only a body that
+            // stops arriving is a stall.
+            let mut body = String::new();
+            ProgressReader::new(response.into_reader(), heartbeat)
+                .take(MAX_RESPONSE_BYTES + 1)
+                .read_to_string(&mut body)
+                .map_err(ExchangeFailure::Body)?;
+            Ok(HttpResponse { status, body })
+        });
+        let limit = seconds(stall_limit);
+        let response = match exchange {
+            Ok(Ok(response)) => response,
+            Ok(Err(ExchangeFailure::Transport {
+                message,
+                timed_out: false,
+            })) => bail!("Remote request failed for {url}: {message}"),
+            Ok(Err(ExchangeFailure::Transport { message, .. })) => {
+                // ureq leads with the URL as it parsed it; the message has it already.
+                let detail = message
+                    .split_once(": ")
+                    .filter(|(prefix, _)| prefix.starts_with("http"))
+                    .map_or(message.as_str(), |(_, detail)| detail);
+                bail!("Remote request timed out for {url}: {detail}\n{STALLED_HINT}")
+            }
+            Ok(Err(ExchangeFailure::Body(error))) if is_timeout(&error) => bail!(
+                "Remote request timed out for {url}: the response stopped arriving for {limit}\n{STALLED_HINT}"
+            ),
+            Ok(Err(ExchangeFailure::Body(error))) => {
+                return Err(error).context("failed to read remote response body")
+            }
+            Err(Stalled { progress: 0, .. }) => {
+                bail!("Remote request timed out for {url}: no response within {limit}\n{STALLED_HINT}")
+            }
+            Err(Stalled { progress, .. }) => bail!(
+                "Remote request timed out for {url}: the response stopped arriving for {limit} after {progress} bytes\n{STALLED_HINT}"
+            ),
+        };
+        if response.body.len() as u64 > MAX_RESPONSE_BYTES {
+            bail!(
+                "Remote response from {url} is larger than {} MB",
+                MAX_RESPONSE_BYTES / (1024 * 1024)
+            );
+        }
+        Ok(response)
+    }
+}
+
+/// A busy remote and a dropped connection are worth another try; a stall is
+/// not, since the caller already waited the whole stall limit for it.
+fn classify_sync_failure(error: &anyhow::Error) -> crate::retry::Retryable {
+    if let Some(failure) = error.downcast_ref::<crate::retry::HttpFailure>() {
+        return crate::retry::Retryable::Yes {
+            reason: format!("HTTP {}", failure.status),
+            retry_after: failure.retry_after,
+        };
+    }
+    let message = format!("{error:#}").to_ascii_lowercase();
+    match [
+        ("connection reset", "a reset connection"),
+        ("connection closed", "a closed connection"),
+        ("connection aborted", "an aborted connection"),
+        ("broken pipe", "a broken pipe"),
+        ("unexpected eof", "an unexpected EOF"),
+    ]
+    .into_iter()
+    .find(|(marker, _)| message.contains(marker))
+    {
+        Some((_, reason)) => crate::retry::Retryable::Yes {
+            reason: reason.to_string(),
+            retry_after: None,
+        },
+        None => crate::retry::Retryable::No,
+    }
 }
 
 /// Knit does not repeat a stalled request by itself: the caller decides.
@@ -1135,14 +1245,8 @@ mod tests {
                 url: base_url,
                 token: None,
             };
-            let _ = sender.send(request_with_stall_limit(
-                &remote,
-                None,
-                "GET",
-                "/projects/demo/export",
-                None,
-                stall_limit,
-            ));
+            let client = SyncClient::with_stall_limit("test", &remote, None, stall_limit);
+            let _ = sender.send(client.request("GET", "/projects/demo/export", None));
         });
         let result = receiver.recv_timeout(HANG_BOUND).unwrap_or_else(|_| {
             panic!(
@@ -1243,5 +1347,50 @@ mod tests {
             elapsed > STALL_LIMIT,
             "the download finished in {elapsed:?}, so it never outlived the limit"
         );
+    }
+
+    #[test]
+    fn a_get_that_meets_a_busy_remote_is_repeated_on_the_same_client() {
+        let served = std::sync::Arc::new(AtomicU32::new(0));
+        let count = served.clone();
+        let address = loopback_server(move |mut stream| {
+            read_request(&mut stream);
+            let response = if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                "HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
+                    .to_string()
+            } else {
+                let body = r#"{"data":{"ok":true}}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            let _ = stream.write_all(response.as_bytes());
+        });
+        let remote = KnitRemote {
+            url: format!("http://{address}"),
+            token: None,
+        };
+        let client = SyncClient::new("test", &remote, None);
+        let value: Value = client.request_json("GET", "/projects/demo", None).unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(client.requests(), 2);
+        assert_eq!(served.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_write_that_meets_a_busy_remote_is_not_repeated() {
+        let address = loopback_server(|mut stream| {
+            read_request(&mut stream);
+            let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+        });
+        let remote = KnitRemote {
+            url: format!("http://{address}"),
+            token: None,
+        };
+        let client = SyncClient::new("test", &remote, None);
+        let response = client.request("PATCH", "/projects/demo", None).unwrap();
+        assert_eq!(response.status, 503);
+        assert_eq!(client.requests(), 1);
     }
 }

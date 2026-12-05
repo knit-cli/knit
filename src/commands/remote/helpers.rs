@@ -6,7 +6,7 @@
 //! — the same private scope the helper itself reads its remote from — so a
 //! repository-controlled workspace config can never redirect them.
 
-use super::client::request;
+use super::client::SyncClient;
 use super::credentials::normalize_git_target;
 use crate::model::KnitRemote;
 use anyhow::{bail, Context, Result};
@@ -245,7 +245,11 @@ pub(super) fn connected_forge_hosts(remote: &KnitRemote, token: &str) -> Result<
         data: Vec<Descriptor>,
     }
 
-    let response = request(remote, token, "GET", "/me/forge-credentials", None)?;
+    let response = SyncClient::new("", remote, Some(token.to_string())).request(
+        "GET",
+        "/me/forge-credentials",
+        None,
+    )?;
     if response.status == 403 {
         // The server refuses to export forge credentials to this token.
         // Classify the denial from the token's own non-secret metadata so
@@ -301,7 +305,11 @@ fn local_git_only(introspection: &Introspection) -> bool {
 }
 
 fn introspect_token(remote: &KnitRemote, token: &str) -> Introspection {
-    match request(remote, token, "GET", "/me/access-token", None) {
+    match SyncClient::new("", remote, Some(token.to_string())).request(
+        "GET",
+        "/me/access-token",
+        None,
+    ) {
         Ok(response) => introspection_from_response(response.status, &response.body),
         Err(error) => {
             Introspection::Unclassified(format!("the introspection request failed: {error:#}"))

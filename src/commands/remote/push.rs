@@ -6,8 +6,8 @@ use super::apply::{record_sync_target_for_active, record_sync_target_locked, Syn
 use super::client::{
     configured_sync_remote_names, decode_response, effective_workspace_config,
     fetch_project_export, load_project_if_present, normalize_base_url, remote_token_env_name,
-    request, request_json, resolve_project_id, resolve_remote, resolve_sync_remote_names,
-    resolve_token, token_from_env, workspace_config,
+    resolve_project_id, resolve_remote, resolve_sync_remote_names, resolve_token, token_from_env,
+    workspace_config, SyncClient,
 };
 use super::{RemoteArtifact, RemoteBundle, RemoteProject};
 use crate::commands::push::PushForce;
@@ -321,19 +321,13 @@ pub fn remove_remote(name: &str, global: bool, revoke: bool) -> Result<()> {
 }
 
 fn revoke_remote_token(name: &str, remote: &KnitRemote) -> Result<()> {
-    let token = resolve_token(name, remote)?;
-    let status: Value = request_json(remote, &token, "GET", "/me/access-token", None)?;
+    let client = &SyncClient::new(name, remote, Some(resolve_token(name, remote)?));
+    let status: Value = client.request_json("GET", "/me/access-token", None)?;
     let token_id = status
         .get("id")
         .and_then(Value::as_str)
         .context("remote token introspection returned no token id")?;
-    let response = request(
-        remote,
-        &token,
-        "DELETE",
-        &format!("/tokens/{token_id}"),
-        None,
-    )?;
+    let response = client.request("DELETE", &format!("/tokens/{token_id}"), None)?;
     if !(200..300).contains(&response.status) {
         bail!(
             "Sync remote returned HTTP {}: {}",
@@ -475,11 +469,10 @@ fn push_project_to_one_remote(
     project: Option<&KnitProject>,
     prune: bool,
 ) -> Result<()> {
-    let remote = resolve_remote(config, remote_name)?;
-    let token = resolve_token(remote_name, remote)?;
-    let pushed = upsert_project(root, remote, &token, project_id, project)?;
+    let client = &SyncClient::resolve(config, remote_name)?;
+    let pushed = upsert_project(root, client, project_id, project)?;
     let repo_count = match project {
-        Some(project) => push_repositories(remote, &token, &pushed.slug, &project.repos)?,
+        Some(project) => push_repositories(client, &pushed.slug, &project.repos)?,
         None => 0,
     };
 
@@ -496,12 +489,12 @@ fn push_project_to_one_remote(
         let keep_ids: Vec<String> = project
             .map(|project| project.repos.iter().map(|repo| repo.id.clone()).collect())
             .unwrap_or_default();
-        prune_remote_repositories(remote, &token, &pushed.slug, &keep_ids)?;
+        prune_remote_repositories(client, &pushed.slug, &keep_ids)?;
     }
 
     // Best-effort: also upload the user's saved views for this project. A server
     // without the views endpoint must not fail the project push.
-    if let Err(error) = upload_views(remote, &token, root, &pushed.slug) {
+    if let Err(error) = upload_views(client, root, &pushed.slug) {
         println!("{} {error:#}", out::warn("views not synced:"));
     }
     Ok(())
@@ -519,20 +512,13 @@ pub(super) fn views_upload_payload(views: &crate::model::KnitProjectViews) -> Va
 }
 
 /// Upload the local saved views for a project to the remote, if any exist.
-pub(super) fn upload_views(
-    remote: &KnitRemote,
-    token: &str,
-    root: &Path,
-    project_slug: &str,
-) -> Result<()> {
+pub(super) fn upload_views(client: &SyncClient, root: &Path, project_slug: &str) -> Result<()> {
     let views = crate::store::load_views(root, project_slug)?;
     if views.views.is_empty() && views.default_view.is_none() {
         return Ok(());
     }
     let payload = views_upload_payload(&views);
-    request_json::<Value>(
-        remote,
-        token,
+    client.request_json::<Value>(
         "PUT",
         &format!("/projects/{project_slug}/view"),
         Some(&payload),
@@ -544,13 +530,10 @@ pub(super) fn upload_views(
 pub fn push_views_to_remote(name: Option<&str>, remote_name: &str) -> Result<()> {
     let (root, config) = effective_workspace_config()?;
     let project_id = resolve_project_id(&root, &config, name)?;
-    let remote = resolve_remote(&config, remote_name)?;
-    let token = resolve_token(remote_name, remote)?;
+    let client = &SyncClient::resolve(&config, remote_name)?;
     let views = crate::store::load_views(&root, &project_id)?;
     let payload = views_upload_payload(&views);
-    request_json::<Value>(
-        remote,
-        &token,
+    client.request_json::<Value>(
         "PUT",
         &format!("/projects/{project_id}/view"),
         Some(&payload),
@@ -584,11 +567,8 @@ pub fn push_architecture_to_remote(name: Option<&str>, remote_name: &str) -> Res
         Some(v) => v,
         None => return Ok(()),
     };
-    let remote = resolve_remote(&config, remote_name)?;
-    let token = resolve_token(remote_name, remote)?;
-    request_json::<Value>(
-        remote,
-        &token,
+    let client = &SyncClient::resolve(&config, remote_name)?;
+    client.request_json::<Value>(
         "PUT",
         &format!("/projects/{project_id}/architecture"),
         Some(&raw),
@@ -628,11 +608,8 @@ pub fn push_kg_graph_to_remote(name: Option<&str>, remote_name: &str) -> Result<
         Some(v) => v,
         None => return Ok(()),
     };
-    let remote = resolve_remote(&config, remote_name)?;
-    let token = resolve_token(remote_name, remote)?;
-    request_json::<Value>(
-        remote,
-        &token,
+    let client = &SyncClient::resolve(&config, remote_name)?;
+    client.request_json::<Value>(
         "PUT",
         &format!("/projects/{project_id}/kg-graph"),
         Some(&raw),
@@ -732,58 +709,32 @@ fn push_active_bundle_to_remote_impl(
         "{}",
         out::muted(format!("syncing {} to {remote_name}…", active.bundle.id))
     );
-    let remote = resolve_remote(&config, remote_name)?;
-    let token = resolve_token(remote_name, remote)?;
+    let client = &SyncClient::resolve(&config, remote_name)?;
     let local_project = load_project_if_present(&active.root, &project_id)?;
     let (pushed_project, shape_push) = if publish_project_shape {
-        upsert_or_fetch_project(
-            &active.root,
-            remote,
-            &token,
-            &project_id,
-            local_project.as_ref(),
-        )?
+        upsert_or_fetch_project(&active.root, client, &project_id, local_project.as_ref())?
     } else {
-        let response = request(
-            remote,
-            &token,
-            "GET",
-            &format!("/projects/{project_id}"),
-            None,
-        )?;
+        let response = client.request("GET", &format!("/projects/{project_id}"), None)?;
         if response.status == 404 {
-            upsert_or_fetch_project(
-                &active.root,
-                remote,
-                &token,
-                &project_id,
-                local_project.as_ref(),
-            )?
+            upsert_or_fetch_project(&active.root, client, &project_id, local_project.as_ref())?
         } else {
             (decode_response(response)?, ProjectShapePush::ReadOnly)
         }
     };
     if let (Some(project), ProjectShapePush::Pushed) = (local_project.as_ref(), &shape_push) {
-        push_repositories(remote, &token, &pushed_project.slug, &project.repos)?;
+        push_repositories(client, &pushed_project.slug, &project.repos)?;
     }
 
-    let pushed_bundle = upsert_bundle(remote, &token, &pushed_project.slug, &active.bundle)?;
+    let pushed_bundle = upsert_bundle(client, &pushed_project.slug, &active.bundle)?;
     let mut receipt = SyncReceipt {
         remote_name,
         remote_bundle_id: &pushed_bundle.id,
-        api_url: &remote.url,
+        api_url: &client.url,
         web_url: pushed_bundle.web_url.as_deref(),
         artifact_hash: None,
     };
     record_sync_target_for_active(active, &receipt)?;
-    let artifact = push_bundle_artifact(
-        remote_name,
-        remote,
-        &token,
-        &pushed_bundle.id,
-        &active.bundle,
-        force,
-    )?;
+    let artifact = push_bundle_artifact(client, &pushed_bundle.id, &active.bundle, force)?;
     receipt.artifact_hash = Some(&artifact.artifact_hash);
     record_sync_target_for_active(active, &receipt)?;
     // The artifact is already on the remote. A refused landing plan must not
@@ -798,8 +749,7 @@ fn push_active_bundle_to_remote_impl(
     );
     let history_result = if history {
         super::history::push_project_history_events(
-            remote,
-            &token,
+            client,
             &pushed_project.slug,
             &active.root,
             &project_id,
@@ -1017,7 +967,9 @@ pub fn sync_bundle_to_remote_if_enabled(
         return Ok(());
     }
 
-    sync_bundle_to_remote_names(&config, &remote_names)
+    for_each_remote(&config, &remote_names, |remote_name| {
+        push_bundle_to_remote(remote_name, None, PushForce::No)
+    })
 }
 
 pub fn sync_active_bundle_to_remote_if_enabled(
@@ -1037,39 +989,16 @@ pub fn sync_active_bundle_to_remote_if_enabled(
         return Ok(());
     }
 
-    sync_active_bundle_to_remote_names(&config, &remote_names, active)
+    for_each_remote(&config, &remote_names, |remote_name| {
+        push_active_bundle_to_remote(remote_name, None, active, PushForce::No)
+    })
 }
 
-fn sync_bundle_to_remote_names(config: &KnitConfig, remote_names: &[String]) -> Result<()> {
-    let multiple = remote_names.len() > 1;
-    let mut failures = Vec::new();
-    for remote_name in remote_names {
-        if let Err(error) = resolve_remote(config, remote_name) {
-            failures.push(format!("{remote_name}: {error:#}"));
-            continue;
-        }
-        if multiple {
-            println!("{} {}", out::heading("Remote:"), out::repo(remote_name));
-        }
-        if let Err(error) = push_bundle_to_remote(remote_name, None, PushForce::No) {
-            failures.push(format!("{remote_name}: {error:#}"));
-        }
-    }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        bail!(
-            "Sync failed for {} remote(s):\n{}",
-            failures.len(),
-            failures.join("\n")
-        )
-    }
-}
-
-fn sync_active_bundle_to_remote_names(
+/// Run `push` for each named remote, then report every remote it failed for.
+fn for_each_remote(
     config: &KnitConfig,
     remote_names: &[String],
-    active: &mut ActiveBundle,
+    mut push: impl FnMut(&str) -> Result<()>,
 ) -> Result<()> {
     let multiple = remote_names.len() > 1;
     let mut failures = Vec::new();
@@ -1081,7 +1010,7 @@ fn sync_active_bundle_to_remote_names(
         if multiple {
             crate::human!("{} {}", out::heading("Remote:"), out::repo(remote_name));
         }
-        if let Err(error) = push_active_bundle_to_remote(remote_name, None, active, PushForce::No) {
+        if let Err(error) = push(remote_name) {
             failures.push(format!("{remote_name}: {error:#}"));
         }
     }
@@ -1105,8 +1034,7 @@ fn sync_active_bundle_to_remote_names(
 /// publishes no shape at all when that membership cannot be read.
 pub(super) fn publishable_project(
     root: &Path,
-    remote: &KnitRemote,
-    token: &str,
+    client: &SyncClient,
     project_id: &str,
     project: Option<&KnitProject>,
 ) -> Result<Option<KnitProject>> {
@@ -1119,7 +1047,7 @@ pub(super) fn publishable_project(
     let Some(scope_view) = scope_view else {
         return Ok(Some(project.clone()));
     };
-    let membership = fetch_project_export(remote, Some(token), project_id)
+    let membership = fetch_project_export(client, project_id)
         .ok()
         .filter(|export| export.omitted_repository_count.unwrap_or(0) == 0)
         .and_then(|export| export.knit_project)
@@ -1174,17 +1102,16 @@ pub(super) fn publishable_project(
 /// not exist — falls through to creation.
 fn upsert_project(
     root: &Path,
-    remote: &KnitRemote,
-    token: &str,
+    client: &SyncClient,
     project_id: &str,
     project: Option<&KnitProject>,
 ) -> Result<RemoteProject> {
-    let project = publishable_project(root, remote, token, project_id, project)?;
+    let project = publishable_project(root, client, project_id, project)?;
     let payload = project_payload_with_raw_landing(root, project_id, project.as_ref())?;
     let path = format!("/projects/{project_id}");
-    let response = request(remote, token, "PATCH", &path, Some(&payload))?;
+    let response = client.request("PATCH", &path, Some(&payload))?;
     match response.status {
-        404 => decode_response(request(remote, token, "POST", "/projects", Some(&payload))?),
+        404 => decode_response(client.request("POST", "/projects", Some(&payload))?),
         403 => bail!(
             "the sync remote refused to update project `{project_id}` (HTTP 403): `knit project push` requires project owner/admin permission and a token with project:write scope. Use `knit sync push` to upload bundle work and history with a writable project token."
         ),
@@ -1203,8 +1130,7 @@ pub(super) enum ProjectShapePush {
 
 fn upsert_or_fetch_project(
     root: &Path,
-    remote: &KnitRemote,
-    token: &str,
+    client: &SyncClient,
     project_id: &str,
     local: Option<&KnitProject>,
 ) -> Result<(RemoteProject, ProjectShapePush)> {
@@ -1212,39 +1138,31 @@ fn upsert_or_fetch_project(
     // CAS. An ordinary bundle/history push must not PATCH an older local
     // knitProject over a web edit before that CAS runs. Explicit project push
     // remains the operation for replacing the shared project shape.
-    let recipes = request(
-        remote,
-        token,
+    let recipes = client.request(
         "GET",
         &format!("/projects/{project_id}/landing-recipes"),
         None,
     )?;
     if recipes.status != 404 {
         let _: Value = decode_response(recipes)?;
-        let project = request(
-            remote,
-            token,
-            "GET",
-            &format!("/projects/{project_id}"),
-            None,
-        )?;
+        let project = client.request("GET", &format!("/projects/{project_id}"), None)?;
         if project.status != 404 {
             let hosted: Value = decode_response(project)?;
-            add_missing_hosted_repos(root, remote, token, project_id, local, &hosted)?;
+            add_missing_hosted_repos(root, client, project_id, local, &hosted)?;
             return Ok((serde_json::from_value(hosted)?, ProjectShapePush::ReadOnly));
         }
     }
-    let project = publishable_project(root, remote, token, project_id, local)?;
+    let project = publishable_project(root, client, project_id, local)?;
     let payload = project_payload_with_raw_landing(root, project_id, project.as_ref())?;
     let path = format!("/projects/{project_id}");
-    let response = request(remote, token, "PATCH", &path, Some(&payload))?;
+    let response = client.request("PATCH", &path, Some(&payload))?;
     match response.status {
         404 => Ok((
-            decode_response(request(remote, token, "POST", "/projects", Some(&payload))?)?,
+            decode_response(client.request("POST", "/projects", Some(&payload))?)?,
             ProjectShapePush::Pushed,
         )),
         403 => Ok((
-            decode_response(request(remote, token, "GET", &path, None)?)?,
+            decode_response(client.request("GET", &path, None)?)?,
             ProjectShapePush::ReadOnly,
         )),
         _ => Ok((decode_response(response)?, ProjectShapePush::Pushed)),
@@ -1258,8 +1176,7 @@ fn upsert_or_fetch_project(
 /// newer shape. `knit project push` remains the way to replace the shape.
 fn add_missing_hosted_repos(
     root: &Path,
-    remote: &KnitRemote,
-    token: &str,
+    client: &SyncClient,
     project_id: &str,
     local: Option<&KnitProject>,
     hosted: &Value,
@@ -1285,7 +1202,7 @@ fn add_missing_hosted_repos(
     if missing.is_empty() {
         return Ok(());
     }
-    let Some(local) = publishable_project(root, remote, token, project_id, local)? else {
+    let Some(local) = publishable_project(root, client, project_id, local)? else {
         return Ok(());
     };
     let missing: Vec<ProjectRepoEntry> = local
@@ -1307,18 +1224,12 @@ fn add_missing_hosted_repos(
         "slug": project_id,
         "metadata": {"knitProject": shape, "repoCount": count, "pushedBy": "knit"}
     });
-    let response = request(
-        remote,
-        token,
-        "PATCH",
-        &format!("/projects/{project_id}"),
-        Some(&payload),
-    )?;
+    let response = client.request("PATCH", &format!("/projects/{project_id}"), Some(&payload))?;
     if response.status == 403 {
         return Ok(());
     }
     let updated: RemoteProject = decode_response(response)?;
-    push_repositories(remote, token, &updated.slug, &missing)?;
+    push_repositories(client, &updated.slug, &missing)?;
     crate::human!(
         "Added {} to the hosted project {project_id}",
         missing
@@ -1334,33 +1245,25 @@ fn add_missing_hosted_repos(
 /// landing plans that name them are uploaded.
 pub(super) fn add_missing_hosted_repos_for_landing(
     root: &Path,
-    remote: &KnitRemote,
-    token: &str,
+    client: &SyncClient,
     project_id: &str,
 ) -> Result<()> {
-    let response = request(
-        remote,
-        token,
-        "GET",
-        &format!("/projects/{project_id}"),
-        None,
-    )?;
+    let response = client.request("GET", &format!("/projects/{project_id}"), None)?;
     if response.status == 404 {
         return Ok(());
     }
     let hosted: Value = decode_response(response)?;
     let local = load_project_if_present(root, project_id)?;
-    add_missing_hosted_repos(root, remote, token, project_id, local.as_ref(), &hosted)
+    add_missing_hosted_repos(root, client, project_id, local.as_ref(), &hosted)
 }
 
 pub(super) fn upsert_project_for_history(
     root: &Path,
-    remote: &KnitRemote,
-    token: &str,
+    client: &SyncClient,
     project_id: &str,
     project: Option<&KnitProject>,
 ) -> Result<(RemoteProject, ProjectShapePush)> {
-    upsert_or_fetch_project(root, remote, token, project_id, project)
+    upsert_or_fetch_project(root, client, project_id, project)
 }
 
 /// A repository record as the sync remote lists it. `local_id` is the id the
@@ -1396,14 +1299,11 @@ impl RemoteRepositoryRecord {
 /// remote repo set converges on the local project shape. Per-repo delete
 /// failures are collected and reported; the sweep fails only if any delete did.
 fn prune_remote_repositories(
-    remote: &KnitRemote,
-    token: &str,
+    client: &SyncClient,
     project_slug: &str,
     keep_ids: &[String],
 ) -> Result<()> {
-    let records: Vec<RemoteRepositoryRecord> = request_json(
-        remote,
-        token,
+    let records: Vec<RemoteRepositoryRecord> = client.request_json(
         "GET",
         &format!("/projects/{project_slug}/repositories"),
         None,
@@ -1419,9 +1319,7 @@ fn prune_remote_repositories(
             continue;
         }
         let label = local_id.as_deref().unwrap_or(&record.id);
-        match request(
-            remote,
-            token,
+        match client.request(
             "DELETE",
             &format!("/projects/{project_slug}/repositories/{}", record.id),
             None,
@@ -1453,16 +1351,13 @@ fn prune_remote_repositories(
 }
 
 fn push_repositories(
-    remote: &KnitRemote,
-    token: &str,
+    client: &SyncClient,
     project_slug: &str,
     repos: &[ProjectRepoEntry],
 ) -> Result<usize> {
     for repo in repos {
         let payload = repository_payload(repo);
-        request_json::<Value>(
-            remote,
-            token,
+        client.request_json::<Value>(
             "POST",
             &format!("/projects/{project_slug}/repositories"),
             Some(&payload),
@@ -1472,24 +1367,20 @@ fn push_repositories(
 }
 
 pub(super) fn push_repositories_for_history(
-    remote: &KnitRemote,
-    token: &str,
+    client: &SyncClient,
     project_slug: &str,
     repos: &[ProjectRepoEntry],
 ) -> Result<usize> {
-    push_repositories(remote, token, project_slug, repos)
+    push_repositories(client, project_slug, repos)
 }
 
 fn upsert_bundle(
-    remote: &KnitRemote,
-    token: &str,
+    client: &SyncClient,
     project_slug: &str,
     bundle: &ChangeGroup,
 ) -> Result<RemoteBundle> {
     let payload = bundle_payload(bundle);
-    request_json(
-        remote,
-        token,
+    client.request_json(
         "POST",
         &format!("/projects/{project_slug}/bundles"),
         Some(&payload),
@@ -1554,9 +1445,7 @@ struct RemotePushError {
 }
 
 fn push_bundle_artifact_outcome(
-    remote_name: &str,
-    remote: &KnitRemote,
-    token: &str,
+    client: &SyncClient,
     bundle_id: &str,
     bundle: &ChangeGroup,
     force: PushForce,
@@ -1569,9 +1458,9 @@ fn push_bundle_artifact_outcome(
             .sync_targets
             .iter()
             .find(|target| {
-                target.remote == remote_name
+                target.remote == client.name
                     && target.bundle_id == bundle_id
-                    && target.api_url.trim_end_matches('/') == remote.url.trim_end_matches('/')
+                    && target.api_url.trim_end_matches('/') == client.url.trim_end_matches('/')
             })
             .and_then(|target| target.artifact_hash.clone())
     } else {
@@ -1585,9 +1474,7 @@ fn push_bundle_artifact_outcome(
         "payload": bundle
     });
     apply_artifact_force_fields(&mut payload, force, lease.as_deref());
-    let response = request(
-        remote,
-        token,
+    let response = client.request_retrying(
         "POST",
         &format!("/bundles/{bundle_id}/artifacts"),
         Some(&payload),
@@ -1624,14 +1511,12 @@ fn lease_mismatch_message(bundle_id: &str, current: Option<&str>) -> String {
 }
 
 fn push_bundle_artifact(
-    remote_name: &str,
-    remote: &KnitRemote,
-    token: &str,
+    client: &SyncClient,
     bundle_id: &str,
     bundle: &ChangeGroup,
     force: PushForce,
 ) -> Result<RemoteArtifact> {
-    match push_bundle_artifact_outcome(remote_name, remote, token, bundle_id, bundle, force)? {
+    match push_bundle_artifact_outcome(client, bundle_id, bundle, force)? {
         ArtifactPushOutcome::Pushed(artifact) => Ok(artifact),
         ArtifactPushOutcome::RemoteAhead => bail!("{}", rejected_artifact_message(bundle)),
         ArtifactPushOutcome::LeaseMismatch { current } => {
@@ -1668,8 +1553,7 @@ pub fn push_all_bundles_to_remote(
     let cwd = std::env::current_dir().context("failed to read current directory")?;
     let root = find_knit_root(&cwd).context("No Knit workspace found.")?;
     let config = load_effective_config(&root)?;
-    let remote = resolve_remote(&config, remote_name)?;
-    let token = resolve_token(remote_name, remote)?;
+    let client = &SyncClient::resolve(&config, remote_name)?;
 
     let dir = root.join(".knit/bundles");
     if !dir.exists() {
@@ -1755,41 +1639,29 @@ pub fn push_all_bundles_to_remote(
             Some(slug) => slug.clone(),
             None => {
                 let local_project = load_project_if_present(&root, &project_id)?;
-                let (upserted, shape_push) = upsert_or_fetch_project(
-                    &root,
-                    remote,
-                    &token,
-                    &project_id,
-                    local_project.as_ref(),
-                )?;
+                let (upserted, shape_push) =
+                    upsert_or_fetch_project(&root, client, &project_id, local_project.as_ref())?;
                 if let (Some(local), ProjectShapePush::Pushed) =
                     (local_project.as_ref(), &shape_push)
                 {
-                    push_repositories(remote, &token, &upserted.slug, &local.repos)?;
+                    push_repositories(client, &upserted.slug, &local.repos)?;
                 }
                 project_slugs.insert(project_id.clone(), upserted.slug.clone());
                 upserted.slug
             }
         };
         let outcome = (|| -> Result<ArtifactPushOutcome> {
-            let remote_bundle = upsert_bundle(remote, &token, &project_slug, &bundle)?;
+            let remote_bundle = upsert_bundle(client, &project_slug, &bundle)?;
             let mut receipt = SyncReceipt {
                 remote_name,
                 remote_bundle_id: &remote_bundle.id,
-                api_url: &remote.url,
+                api_url: &client.url,
                 web_url: remote_bundle.web_url.as_deref(),
                 artifact_hash: None,
             };
             record_sync_target_locked(&root, &bundle.id, &receipt)?;
             receipt.apply(&mut bundle);
-            let outcome = push_bundle_artifact_outcome(
-                remote_name,
-                remote,
-                &token,
-                &remote_bundle.id,
-                &bundle,
-                force,
-            )?;
+            let outcome = push_bundle_artifact_outcome(client, &remote_bundle.id, &bundle, force)?;
             if let ArtifactPushOutcome::Pushed(artifact) = &outcome {
                 receipt.artifact_hash = Some(&artifact.artifact_hash);
                 record_sync_target_locked(&root, &bundle.id, &receipt)?;

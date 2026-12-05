@@ -5,7 +5,7 @@
 use super::client::{
     configured_sync_remote_names, fast_forward_feature_checkouts, fetch_project_export,
     localize_bundle, normalize_base_url, prepare_feature_branches, resolve_export_bundle_payload,
-    token_from_env, MissingRemoteBranches,
+    token_from_env, MissingRemoteBranches, SyncClient,
 };
 use super::credentials::NO_ACCESS_HINT;
 use super::{
@@ -228,7 +228,8 @@ fn clone_project_classified(
         .map_err(|error| (RemoteErrorKind::NoRemote, error))?;
     let (remote_name, remote, stored_token, token) =
         resolve_remote_for_clone_classified(remote_name, reference.remote_url.as_deref(), token)?;
-    let export = fetch_project_export(&remote, token.as_deref(), &reference.project_identifier)
+    let client = SyncClient::new(&remote_name, &remote, token.clone());
+    let export = fetch_project_export(&client, &reference.project_identifier)
         .map_err(|error| {
             // Svartal answers a private project it cannot show an anonymous
             // caller with 404, so without a token that is the likely cause.
@@ -300,6 +301,7 @@ pub(super) fn clone_fetched_export(
     // fatal only when the scope depends on the answer. The fetch keys by the
     // server's immutable project id when the export carries one: slugs are
     // ambiguous across owners.
+    let client = &SyncClient::new(&remote_name, &remote, token.clone());
     let project_id = export_project_id(&export);
     let views_fetch_id = export
         .project
@@ -308,7 +310,7 @@ pub(super) fn clone_fetched_export(
         .unwrap_or_else(|| project_id.clone());
     let mut views_unavailable: Option<String> = None;
     let remote_views = match token.as_deref() {
-        Some(token) => match super::pull::fetch_remote_views(&remote, token, &views_fetch_id) {
+        Some(_) => match super::pull::fetch_remote_views(client, &views_fetch_id) {
             Ok(views) => Some(views),
             Err(error) if scope.view.is_some() => {
                 return Err(error.context("failed to fetch your saved views for `--view`"))
@@ -672,13 +674,8 @@ pub(super) fn clone_fetched_export(
     localization_project
         .repos
         .retain(|repo| repo_paths.contains_key(&repo.id));
-    let (bundles, dropped_bundles) = localized_export_bundles(
-        &export,
-        &localization_project,
-        &remote,
-        &remote_name,
-        token.as_deref(),
-    )?;
+    let (bundles, dropped_bundles) =
+        localized_export_bundles(&export, &localization_project, client)?;
     let out_of_scope: BTreeSet<&str> = repos_out_of_scope.iter().map(String::as_str).collect();
     let (out_of_scope_bundles, dropped_bundles): (Vec<DroppedBundle>, Vec<DroppedBundle>) =
         dropped_bundles.into_iter().partition(|dropped| {
@@ -796,9 +793,8 @@ pub(super) fn clone_fetched_export(
     // would replace every view the user has on the remote with this one.
     if push_views {
         match (token.as_deref(), views_unavailable.as_deref()) {
-            (Some(token), None) => {
-                if let Err(error) =
-                    super::push::upload_views(&remote, token, &target_root, &project.id)
+            (Some(_), None) => {
+                if let Err(error) = super::push::upload_views(client, &target_root, &project.id)
                 {
                     crate::human!(
                         "{} {error:#} (run `knit sync push --views` later)",
@@ -2214,9 +2210,7 @@ fn detected_default_branch(repo_path: &Path) -> Option<String> {
 fn localized_export_bundles(
     export: &RemoteProjectExport,
     project: &KnitProject,
-    remote: &KnitRemote,
-    remote_name: &str,
-    token: Option<&str>,
+    client: &SyncClient,
 ) -> Result<(Vec<ChangeGroup>, Vec<DroppedBundle>)> {
     let mut localized = Vec::new();
     let mut dropped = Vec::new();
@@ -2229,7 +2223,7 @@ fn localized_export_bundles(
         if bundle.current_artifact.is_none() {
             continue;
         }
-        let (mut payload, artifact_hash) = resolve_export_bundle_payload(remote, token, bundle)?;
+        let (mut payload, artifact_hash) = resolve_export_bundle_payload(client, bundle)?;
         super::client::adopt_remote_lifecycle(&mut payload, &bundle.lifecycle_state);
         let missing_repos = missing_bundle_repos(&payload, project);
         if !missing_repos.is_empty() {
@@ -2241,9 +2235,9 @@ fn localized_export_bundles(
         }
         let mut imported = localize_bundle(payload, project)?;
         imported.record_sync_target_with_web_url(
-            remote_name,
+            &client.name,
             &bundle.id,
-            &remote.url,
+            &client.url,
             bundle.web_url.as_deref(),
             Some(&artifact_hash),
         );
@@ -2680,7 +2674,8 @@ mod tests {
         };
 
         let (localized, dropped) =
-            localized_export_bundles(&export, &project, &remote, "hosted", None).unwrap();
+            localized_export_bundles(&export, &project, &SyncClient::new("hosted", &remote, None))
+                .unwrap();
 
         assert_eq!(localized.len(), 1);
         assert_eq!(localized[0].id, "feature-a");
@@ -2718,7 +2713,8 @@ mod tests {
         };
 
         let (localized, dropped) =
-            localized_export_bundles(&export, &project, &remote, "hosted", None).unwrap();
+            localized_export_bundles(&export, &project, &SyncClient::new("hosted", &remote, None))
+                .unwrap();
 
         assert!(dropped.is_empty(), "{dropped:?}");
         assert_eq!(localized.len(), 2);

@@ -1,11 +1,8 @@
 //! Versioned landing plan transport. Edits use ancestry, never last-write-wins.
 //! Runtime ownership tokens are local private state, not part of synced plans.
 
-use super::client::{
-    effective_workspace_config, request, request_json, resolve_project_id, resolve_remote,
-    resolve_token,
-};
-use crate::model::{KnitConfig, KnitRemote};
+use super::client::{effective_workspace_config, resolve_project_id, resolve_remote, SyncClient};
+use crate::model::KnitConfig;
 use crate::store::{read_json, write_json};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -128,19 +125,14 @@ fn install_recipes(root: &Path, index: &mut SyncIndex, remote: RecipeRecord) -> 
     Ok(true)
 }
 
-fn push_recipes(
-    root: &Path,
-    index: &mut SyncIndex,
-    remote: &KnitRemote,
-    token: &str,
-) -> Result<()> {
+fn push_recipes(root: &Path, index: &mut SyncIndex, client: &SyncClient) -> Result<()> {
     let (_, landing) = local_recipes(root, &index.project)?;
     let hash = document_hash(&landing);
     if index.recipe_hash.as_ref() == Some(&hash) {
         return Ok(());
     }
     let path = format!("/projects/{}/landing-recipes", index.project);
-    let current: RecipeRecord = request_json(remote, token, "GET", &path, None)?;
+    let current: RecipeRecord = client.request_json("GET", &path, None)?;
     if document_hash(&current.landing) != current.hash {
         bail!("Invalid remote recipe hash");
     }
@@ -149,9 +141,7 @@ fn push_recipes(
         return Ok(());
     }
     let previous = index.recipe_hash.as_ref().context("Landing recipes have no shared sync ancestor. Pull --plans and reconcile the remote recipe candidate before pushing local recipe changes.")?;
-    let saved: RecipeRecord = request_json(
-        remote,
-        token,
+    let saved: RecipeRecord = client.request_json(
         "PUT",
         &path,
         Some(&json!({"landing":landing,"expectedHash":previous})),
@@ -854,28 +844,26 @@ pub(super) fn push_plans_scoped_at(
     {
         return Ok(());
     }
-    let remote = resolve_remote(config, remote_name)?;
-    let token = resolve_token(remote_name, remote)?;
-    push_recipes(root, &mut index, remote, &token)?;
+    let client = &SyncClient::resolve(config, remote_name)?;
+    push_recipes(root, &mut index, client)?;
     save(&index_path(root, &project, remote_name), &index)?;
     if payload.plans.is_empty() && payload.runs.is_empty() {
         return Ok(());
     }
     if !payload.plans.is_empty() {
-        super::push::add_missing_hosted_repos_for_landing(root, remote, &token, &project)?;
+        super::push::add_missing_hosted_repos_for_landing(root, client, &project)?;
     }
     let mut body = serde_json::to_value(&payload)?;
     if let Some(slug) = bundle_slug {
         body["bundleSlug"] = json!(slug);
     }
-    let _: Value = request_json(
-        remote,
-        &token,
-        "POST",
-        &format!("/projects/{project}/landing-artifacts"),
-        Some(&body),
-    )
-    .map_err(|error| hosted_project_hint(error, &project))?;
+    let _: Value = client
+        .request_json(
+            "POST",
+            &format!("/projects/{project}/landing-artifacts"),
+            Some(&body),
+        )
+        .map_err(|error| hosted_project_hint(error, &project))?;
     // The server commits the import atomically. Only record ancestry after it
     // accepts; a lost response is safe to retry by immutable content hash.
     for record in &payload.plans {
@@ -926,11 +914,8 @@ pub(super) fn pull_plans_scoped(
     let (root, config) = effective_workspace_config()?;
     let _lock = crate::store::acquire_named_lock(&root, "landing-sync")?;
     let project = resolve_project_id(&root, &config, project)?;
-    let remote = resolve_remote(&config, remote_name)?;
-    let token = resolve_token(remote_name, remote)?;
-    let response = request(
-        remote,
-        &token,
+    let client = &SyncClient::resolve(&config, remote_name)?;
+    let response = client.request(
         "GET",
         &format!(
             "/projects/{project}/landing-artifacts{}",
@@ -961,13 +946,8 @@ pub(super) fn pull_plans_scoped(
     }
     let mut index = load_index(&root, &project, remote_name)?;
     let mut errors = Vec::new();
-    let recipes: RecipeRecord = request_json(
-        remote,
-        &token,
-        "GET",
-        &format!("/projects/{project}/landing-recipes"),
-        None,
-    )?;
+    let recipes: RecipeRecord =
+        client.request_json("GET", &format!("/projects/{project}/landing-recipes"), None)?;
     match install_recipes(&root, &mut index, recipes) {
         Ok(true) => crate::commands::refresh_agents(Some(&project))?,
         Ok(false) => (),
@@ -1017,8 +997,7 @@ pub(crate) struct LandingOwnership {
     root: PathBuf,
     project: String,
     remote_name: String,
-    remote: KnitRemote,
-    api_token: String,
+    client: SyncClient,
     id: String,
     token: String,
     file: PathBuf,
@@ -1080,8 +1059,7 @@ pub(crate) fn claim_for_run(
         bail!("This plan is synchronized with multiple execution authorities. Select a single authority before landing.");
     }
     let index = authorities.into_values().next().expect("one authority");
-    let remote = resolve_remote(&config, &index.remote)?.clone();
-    let api_token = resolve_token(&index.remote, &remote)?;
+    let client = SyncClient::resolve(&config, &index.remote)?;
     let file = root
         .join(".knit/landing-ownership")
         .join(format!("{hash}.json"));
@@ -1114,10 +1092,7 @@ pub(crate) fn claim_for_run(
                     crate::commands::land::v2::next_line(run, run_path)
                 );
             }
-            let _: Value = request_json(
-                &remote,
-                &api_token,
-                "POST",
+            let _: Value = client.request_json("POST",
                 &format!("/projects/{}/landing-artifacts", index.project),
                 Some(
                     &json!({"plans":[], "runs":[{"bundleSlug":text(plan,"bundleId")?,"run":run}], "ownership":{"id":previous["id"],"token":previous["token"]}}),
@@ -1126,14 +1101,13 @@ pub(crate) fn claim_for_run(
             payload["quiescent"] = json!(true);
         }
     }
-    let lease: Value = request_json(
-        &remote,
-        &api_token,
-        "POST",
-        &format!("/projects/{}/landing-ownership", index.project),
-        Some(&payload),
-    )
-    .map_err(|error| hosted_project_hint(error, &index.project))?;
+    let lease: Value = client
+        .request_json(
+            "POST",
+            &format!("/projects/{}/landing-ownership", index.project),
+            Some(&payload),
+        )
+        .map_err(|error| hosted_project_hint(error, &index.project))?;
     let id = text(&lease, "id")?.to_string();
     let token = text(&lease, "token")?.to_string();
     private_save(
@@ -1144,8 +1118,7 @@ pub(crate) fn claim_for_run(
         root: root.into(),
         project: index.project,
         remote_name: index.remote,
-        remote,
-        api_token,
+        client,
         id,
         token,
         file,
@@ -1235,9 +1208,7 @@ pub(crate) fn finish_for_plan(
     let Some(lease) = ownership else {
         return Ok(());
     };
-    let _: Value = request_json(
-        &lease.remote,
-        &lease.api_token,
+    let _: Value = lease.client.request_json(
         "POST",
         &format!("/projects/{}/landing-artifacts", lease.project),
         Some(
@@ -1267,9 +1238,7 @@ pub(crate) fn finish_for_plan(
         private_save(&lease.file, &held)?;
     }
     if release {
-        let response = request(
-            &lease.remote,
-            &lease.api_token,
+        let response = lease.client.request(
             "DELETE",
             &format!("/projects/{}/landing-ownership/{}", lease.project, lease.id),
             Some(&json!({"token":lease.token,"quiescent":true})),
