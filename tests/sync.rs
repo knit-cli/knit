@@ -2633,7 +2633,7 @@ fn sync_pull_terminal_landing_archives_existing_bundle_and_preserves_dirty_workt
     let mut locked_env = env.to_vec();
     locked_env.push(("KNIT_LOCK_WAIT_SECONDS", "1"));
     let before_locked_pull = fs::read(&artifact_path).unwrap();
-    let blocked = knit_fails_with_env(
+    let blocked = knit_with_env(
         &workspace,
         [
             "--bundle",
@@ -2647,7 +2647,7 @@ fn sync_pull_terminal_landing_archives_existing_bundle_and_preserves_dirty_workt
         ],
         &locked_env,
     );
-    assert!(blocked.contains("Gave up after 1s"), "{blocked}");
+    assert!(blocked.contains("busy, skipped"), "{blocked}");
     assert_eq!(fs::read(&artifact_path).unwrap(), before_locked_pull);
     assert_eq!(
         fs::read_to_string(feature.join("app.txt")).unwrap(),
@@ -5327,6 +5327,95 @@ fn bundle_sweep_skips_a_bundle_another_command_holds() {
     );
     assert!(!fake_dir.join("artifact-busy-work.states").exists());
     assert!(fake_dir.join("artifact-free-work.states").exists());
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn sync_pull_sweep_goes_on_past_a_bundle_it_cannot_fetch() {
+    let root = unique_temp_dir();
+    let (_remote, backend, _collaborator) = init_remote_repo(&root, "backend");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["init", "demo"]);
+    knit(
+        &workspace,
+        ["project", "add", "backend", backend.to_str().unwrap()],
+    );
+    knit(&workspace, ["bundle", "remote made", "--repo", "backend"]);
+    let artifact_path = workspace.join(".knit/bundles/remote-made.bundle.json");
+    let payload: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&artifact_path).unwrap()).unwrap();
+    fs::remove_file(&artifact_path).unwrap();
+    fs::remove_dir_all(workspace.join(".knit/worktrees/remote-made")).unwrap();
+
+    let fake_dir = root.join("fake-remote");
+    fs::create_dir_all(&fake_dir).unwrap();
+    let mut records = Vec::new();
+    for index in 1..=3 {
+        let slug = format!("bundle-{index}");
+        records.push(serde_json::json!({
+            "id": format!("rb-{index}"), "slug": slug, "lifecycleState": "open",
+            "currentArtifact": {"artifactHash": format!("hash-{index}"), "sizeBytes": 42},
+        }));
+        if index == 2 {
+            continue;
+        }
+        let mut staged = payload.clone();
+        staged["id"] = serde_json::json!(slug);
+        fs::write(
+            fake_dir.join(format!("bundle-rb-{index}.json")),
+            serde_json::json!({"data": {
+                "id": format!("rb-{index}"), "slug": slug,
+                "currentArtifact": {"artifactHash": format!("hash-{index}"), "payload": staged},
+            }})
+            .to_string(),
+        )
+        .unwrap();
+    }
+    fs::write(
+        fake_dir.join("export.json"),
+        serde_json::json!({"data": {
+            "project": {"slug": "demo"}, "knitProject": null, "repositories": [],
+            "bundles": records, "historyEvents": [],
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let base_url = spawn_fake_remote_bundle_api(&fake_dir);
+    knit(&workspace, ["remote", "add", "hosted", &base_url]);
+
+    let output = expect_failure(knit_command(
+        &workspace,
+        ["sync", "pull", "--bundles", "--remote", "hosted"],
+        &[("KNIT_REMOTE_TOKEN", "test-token")],
+    ));
+    assert!(
+        workspace
+            .join(".knit/bundles/bundle-1.bundle.json")
+            .exists(),
+        "{output}"
+    );
+    assert!(
+        workspace
+            .join(".knit/bundles/bundle-3.bundle.json")
+            .exists(),
+        "{output}"
+    );
+    assert!(
+        !workspace
+            .join(".knit/bundles/bundle-2.bundle.json")
+            .exists(),
+        "{output}"
+    );
+    assert!(
+        output.contains("1 bundle(s) could not be pulled from hosted"),
+        "{output}"
+    );
+    assert!(
+        output.contains("bundle-2: failed to fetch bundle"),
+        "{output}"
+    );
 
     fs::remove_dir_all(root).unwrap();
 }
