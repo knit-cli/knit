@@ -9,8 +9,8 @@ use crate::git::{
 use crate::model::{BundleNode, BundleState, ChangeGroup};
 use crate::output as out;
 use crate::store::{
-    bundle_path as stored_bundle_path, load_config, save_active_bundle, save_config, write_json,
-    ActiveBundle,
+    acquire_named_lock, bundle_path as stored_bundle_path, load_config, save_active_bundle,
+    save_config, write_json, ActiveBundle,
 };
 use crate::time::now_iso;
 use anyhow::{bail, Context, Result};
@@ -121,6 +121,7 @@ pub fn restore_bundle(bundle_id: &str) -> Result<()> {
     let root = current_root()?;
     let bundle_id = crate::ids::slugify(bundle_id);
     let path = stored_bundle_path(&root, &bundle_id);
+    let lock = acquire_named_lock(&root, &bundle_id)?;
     let mut bundle = load_existing_bundle(&path, &bundle_id)?;
     crate::contribution::validate_bundle(&bundle)?;
     if bundle_state(&bundle) != BundleStatus::Archived {
@@ -130,6 +131,7 @@ pub fn restore_bundle(bundle_id: &str) -> Result<()> {
     bundle.archived_at = None;
     bundle.updated_at = now_iso();
     write_json(&path, &bundle)?;
+    drop(lock);
     println!(
         "{} {} ({})",
         out::heading("Restored bundle:"),
@@ -192,6 +194,7 @@ pub fn delete_bundle(
     let root = current_root()?;
     let bundle_id = crate::ids::slugify(bundle_id);
     let path = stored_bundle_path(&root, &bundle_id);
+    let _lock = acquire_named_lock(&root, &bundle_id)?;
     let mut bundle = load_existing_bundle(&path, &bundle_id)?;
     crate::contribution::validate_bundle(&bundle)?;
     if force_branches && !branches {

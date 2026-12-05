@@ -5,12 +5,14 @@ use crate::model::{
     BundleNode, ChangeGroup, CommitDetail, HistoryEvent, RepoChange, RepoEntry,
     HISTORY_EVENT_SCHEMA_VERSION,
 };
-use crate::store::{acquire_named_lock, history_path, load_config, project_path};
+use crate::store::{
+    acquire_history_lock, atomic_write, history_path, load_config, project_path, WriteMode,
+};
 use crate::time::now_iso;
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Read a bundle's effective node sequence, including unmigrated legacy groups.
@@ -170,10 +172,35 @@ pub fn record_bundle_history(root: &Path, bundle: &ChangeGroup) -> Result<usize>
         return Ok(0);
     };
 
-    let recorded = recorded_event_ids(root, &project_id)?;
+    // Event ids do not depend on commit detail, so a pass without Git names
+    // them; only events the ledger lacks are then resolved against Git.
+    let mut offline = CommitLookup::new(root);
+    offline.allow_git = false;
+    let event_ids = events_for_bundle(&project_id, bundle, &mut offline, None)
+        .into_iter()
+        .map(|event| event.event_id)
+        .collect::<Vec<_>>();
+    if event_ids.is_empty() {
+        return Ok(0);
+    }
+    let _lock = acquire_history_lock(root, &project_id)?;
+    prepare_ledger(root, &project_id)?;
+    let recorded = crate::history_query::recorded_event_ids_locked(root, &project_id, &event_ids)?;
     let mut lookup = CommitLookup::new(root);
     let events = events_for_bundle(&project_id, bundle, &mut lookup, Some(&recorded));
-    append_history_events(root, &project_id, &events)
+    append_unrecorded(root, &project_id, &events, recorded)
+}
+
+/// [`record_bundle_history`] after a bundle save: the artifact is already
+/// written, so a history failure is a warning, never a failed command.
+pub fn record_bundle_history_or_warn(root: &Path, bundle: &ChangeGroup) {
+    if let Err(error) = record_bundle_history(root, bundle) {
+        crate::human!(
+            "{} bundle `{}` was saved, but its events were not recorded in the project history ({error:#}). Run `knit history refresh` to record them.",
+            crate::output::warn("warning:"),
+            bundle.id
+        );
+    }
 }
 
 /// Record missing events from every bundle artifact in the project, including
@@ -228,8 +255,9 @@ pub fn rebuild_project_history(root: &Path, project_id: &str) -> Result<RebuildS
         generated.extend(events_for_bundle(project_id, bundle, &mut lookup, None));
     }
 
-    let _lock = acquire_named_lock(root, &format!("history-{project_id}"))?;
-    let existing = load_history_events(root, project_id)?;
+    let _lock = acquire_history_lock(root, project_id)?;
+    // A rebuild is the repair for an unreadable ledger, so it drops unreadable lines.
+    let existing = read_history_file(&history_path(root, project_id), project_id, true)?;
     let mut by_id = generated
         .into_iter()
         .map(|event| (event.event_id.clone(), event))
@@ -261,28 +289,59 @@ pub fn rebuild_project_history(root: &Path, project_id: &str) -> Result<RebuildS
 }
 
 pub fn load_history_events(root: &Path, project_id: &str) -> Result<Vec<HistoryEvent>> {
-    let path = history_path(root, project_id);
+    read_history_file(&history_path(root, project_id), project_id, false)
+}
+
+fn read_history_file(
+    path: &Path,
+    project_id: &str,
+    drop_unreadable: bool,
+) -> Result<Vec<HistoryEvent>> {
     if !path.exists() {
         return Ok(Vec::new());
     }
-
     let text =
-        fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?;
+        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let complete = text.is_empty() || text.ends_with('\n');
+    let line_count = text.lines().count();
     let mut events = Vec::new();
+    let mut dropped = 0usize;
     for (index, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        events.push(serde_json::from_str(line).with_context(|| {
-            format!(
-                "failed to parse history event at {}:{}",
-                path.display(),
-                index + 1
-            )
-        })?);
+        match serde_json::from_str(line) {
+            Ok(event) => events.push(event),
+            Err(_) if !complete && index + 1 == line_count => warn_torn_tail(path),
+            Err(_) if drop_unreadable => dropped += 1,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "failed to parse history event at {}:{}. Run `knit history refresh --rebuild --project {project_id}` to rebuild the ledger from the bundle artifacts",
+                        path.display(),
+                        index + 1
+                    )
+                })
+            }
+        }
+    }
+    if dropped > 0 {
+        crate::human!(
+            "{} dropped {dropped} unreadable line(s) from {}",
+            crate::output::warn("warning:"),
+            path.display()
+        );
     }
     Ok(events)
+}
+
+pub(crate) fn warn_torn_tail(path: &Path) {
+    crate::human!(
+        "{} ignoring the unfinished last line of {} (an interrupted write); the next history update removes it.",
+        crate::output::warn("warning:"),
+        path.display()
+    );
 }
 
 pub fn append_history_events(
@@ -294,35 +353,113 @@ pub fn append_history_events(
         return Ok(0);
     }
 
-    let _lock = acquire_named_lock(root, &format!("history-{project_id}"))?;
+    let _lock = acquire_history_lock(root, project_id)?;
+    prepare_ledger(root, project_id)?;
+    let event_ids = events
+        .iter()
+        .map(|event| event.event_id.clone())
+        .collect::<Vec<_>>();
+    let recorded = crate::history_query::recorded_event_ids_locked(root, project_id, &event_ids)?;
+    append_unrecorded(root, project_id, events, recorded)
+}
+
+fn prepare_ledger(root: &Path, project_id: &str) -> Result<()> {
     let path = history_path(root, project_id);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
+    repair_torn_tail(&path)
+}
 
-    let mut seen = load_history_events(root, project_id)?
-        .into_iter()
-        .map(|event| event.event_id)
-        .collect::<BTreeSet<_>>();
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .with_context(|| format!("failed to open {}", path.display()))?;
-
+/// Append the events whose ids are not in `seen`. Caller holds the history lock.
+fn append_unrecorded(
+    root: &Path,
+    project_id: &str,
+    events: &[HistoryEvent],
+    mut seen: BTreeSet<String>,
+) -> Result<usize> {
+    let path = history_path(root, project_id);
+    let mut encoded = String::new();
     let mut appended = 0;
     for event in events {
         if !seen.insert(event.event_id.clone()) {
             continue;
         }
-        let encoded = serde_json::to_string(event).context("failed to encode history event")?;
-        writeln!(file, "{encoded}")
-            .with_context(|| format!("failed to append {}", path.display()))?;
+        encoded.push_str(&serde_json::to_string(event).context("failed to encode history event")?);
+        encoded.push('\n');
         appended += 1;
     }
-
+    if appended == 0 {
+        return Ok(0);
+    }
+    // One write, so an interruption leaves at most one unfinished last line.
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut file| file.write_all(encoded.as_bytes()))
+        .with_context(|| format!("failed to append {}", path.display()))?;
     Ok(appended)
+}
+
+/// Make the ledger end in a newline: finish a last line that is a whole
+/// event, or cut an unfinished one that never was. Caller holds the history lock.
+fn repair_torn_tail(path: &Path) -> Result<()> {
+    let mut file = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to open {}", path.display()))
+        }
+    };
+    let len = file
+        .metadata()
+        .with_context(|| format!("failed to read {}", path.display()))?
+        .len();
+    if len == 0 {
+        return Ok(());
+    }
+    let mut last = [0u8; 1];
+    file.seek(SeekFrom::Start(len - 1))
+        .and_then(|_| file.read_exact(&mut last))
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    if last[0] == b'\n' {
+        return Ok(());
+    }
+
+    // Walk back in blocks to the last newline; the tail is one line long.
+    let mut tail = Vec::new();
+    let mut end = len;
+    let line_start = loop {
+        let start = end.saturating_sub(64 * 1024);
+        let mut block = vec![0u8; (end - start) as usize];
+        file.seek(SeekFrom::Start(start))
+            .and_then(|_| file.read_exact(&mut block))
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        let newline = block.iter().rposition(|byte| *byte == b'\n');
+        let from = newline.map_or(0, |index| index + 1);
+        block.drain(..from);
+        block.extend_from_slice(&tail);
+        tail = block;
+        match newline {
+            Some(index) => break start + index as u64 + 1,
+            None if start == 0 => break 0,
+            None => end = start,
+        }
+    };
+    let whole = std::str::from_utf8(&tail)
+        .ok()
+        .is_some_and(|line| serde_json::from_str::<HistoryEvent>(line.trim()).is_ok());
+    if whole {
+        file.seek(SeekFrom::End(0))
+            .and_then(|_| file.write_all(b"\n"))
+            .with_context(|| format!("failed to repair {}", path.display()))?;
+    } else {
+        file.set_len(line_start)
+            .with_context(|| format!("failed to repair {}", path.display()))?;
+    }
+    Ok(())
 }
 
 pub fn format_history_event(event: &HistoryEvent) -> String {
@@ -368,16 +505,7 @@ fn write_history_events(root: &Path, project_id: &str, events: &[HistoryEvent]) 
         encoded.push_str(&serde_json::to_string(event).context("failed to encode history event")?);
         encoded.push('\n');
     }
-
-    let temp = path.with_extension("jsonl.tmp");
-    fs::write(&temp, encoded).with_context(|| format!("failed to write {}", temp.display()))?;
-    match fs::rename(&temp, &path) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let _ = fs::remove_file(&temp);
-            Err(error).with_context(|| format!("failed to replace {}", path.display()))
-        }
-    }
+    atomic_write(&path, encoded.as_bytes(), WriteMode::Shared)
 }
 
 fn recorded_event_ids(root: &Path, project_id: &str) -> Result<BTreeSet<String>> {
@@ -1196,12 +1324,12 @@ mod tests {
     #[test]
     fn fully_recorded_refresh_skips_appending_over_a_large_ledger() {
         let workspace = RefreshWorkspace::new();
-        let bundles = 140;
+        let bundles = 140u32;
         for index in 0..bundles {
             let slug = format!("team-{index:03}");
             let sha_a = format!("{index:020x}aa");
             let sha_b = format!("{index:020x}bb");
-            let bundle = if index % 2 == 0 {
+            let bundle = if index.is_multiple_of(2) {
                 project_bundle(
                     &slug,
                     BundleState::Open,
@@ -1612,5 +1740,64 @@ mod tests {
         let line = format_history_event(&events(&bundle)[0]);
         assert!(line.contains("-        "), "{line}");
         assert!(line.ends_with("venue capacity"), "{line}");
+    }
+
+    fn ledger_event(id: &str) -> HistoryEvent {
+        serde_json::from_value(serde_json::json!({"schemaVersion":"1","eventId":id,"projectId":"demo","kind":"commit.recorded","bundleId":"sample","recordedAt":"2026-01-01T00:00:00Z","recordedBy":"test"})).unwrap()
+    }
+
+    #[test]
+    fn a_torn_last_line_is_skipped_on_read_and_cut_before_the_next_append() {
+        let workspace = RefreshWorkspace::new();
+        append_history_events(workspace.root(), "demo", &[ledger_event("first")]).unwrap();
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(workspace.ledger())
+            .unwrap();
+        file.write_all(b"{\"eventId\":\"torn\",\"kin").unwrap();
+
+        let loaded = load_history_events(workspace.root(), "demo").unwrap();
+        assert_eq!(loaded.len(), 1);
+
+        append_history_events(workspace.root(), "demo", &[ledger_event("second")]).unwrap();
+        let ids = load_history_events(workspace.root(), "demo")
+            .unwrap()
+            .into_iter()
+            .map(|event| event.event_id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["first", "second"]);
+        assert!(workspace.ledger_text().ends_with('\n'));
+    }
+
+    #[test]
+    fn a_whole_last_event_without_its_newline_is_kept() {
+        let workspace = RefreshWorkspace::new();
+        let line = serde_json::to_string(&ledger_event("first")).unwrap();
+        fs::create_dir_all(workspace.ledger().parent().unwrap()).unwrap();
+        fs::write(workspace.ledger(), line).unwrap();
+        append_history_events(workspace.root(), "demo", &[ledger_event("second")]).unwrap();
+        let ids = load_history_events(workspace.root(), "demo")
+            .unwrap()
+            .into_iter()
+            .map(|event| event.event_id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["first", "second"]);
+    }
+
+    #[test]
+    fn a_corrupt_middle_line_fails_and_names_the_rebuild() {
+        let workspace = RefreshWorkspace::new();
+        append_history_events(workspace.root(), "demo", &[ledger_event("first")]).unwrap();
+        let text = format!("{{broken\n{}", workspace.ledger_text());
+        fs::write(workspace.ledger(), text).unwrap();
+        let error = load_history_events(workspace.root(), "demo")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("knit history refresh --rebuild"), "{error}");
+        rebuild_project_history(workspace.root(), "demo").unwrap();
+        assert_eq!(
+            load_history_events(workspace.root(), "demo").unwrap().len(),
+            1
+        );
     }
 }
