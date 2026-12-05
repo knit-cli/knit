@@ -310,9 +310,12 @@ fn configure_cli_landing(bin: &std::path::Path, state: &std::path::Path) {
     let head = fs::read_to_string(state.join("head-sha")).unwrap();
     let merged = fs::read_to_string(state.join("merge-sha")).unwrap();
     for (status, applied) in [("open", false), ("merged", true)] {
-        let review = serde_json::json!({"merged":applied,
+        let review = serde_json::json!({"number":4,
+            "html_url":"https://codeberg.org/acme/backend/pulls/4",
+            "state":if applied {"closed"} else {"open"},"title":"feature","merged":applied,
             "merge_commit_sha":if applied {Some(&merged)} else {None},
-            "head":{"sha":head},"base":{"sha":"unrelated-base-tip"}});
+            "head":{"ref":"knit/forge-workspace","sha":head},
+            "base":{"ref":"main","sha":"unrelated-base-tip"}});
         fs::write(
             state.join(format!("review-{status}.json")),
             review.to_string(),
@@ -621,5 +624,57 @@ fn tea_only_live_status_says_the_checks_were_not_read() {
     assert!(status.contains("not read"), "{status}");
     assert!(status.contains("KNIT_FORGEJO_TOKEN"), "{status}");
     assert!(!status.contains("ready"), "{status}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn tea_only_view_reads_an_old_review_directly() {
+    let root = unique_temp_dir();
+    let (_remote, backend, _collaborator) = init_remote_repo(&root, "backend");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["bundle", "forge workspace"]);
+    knit(&workspace, ["bundle", "add", backend.to_str().unwrap()]);
+    let feature = workspace.join(".knit/worktrees/forge-workspace/backend");
+    append_line(&feature.join("app.txt"), "forgejo");
+    knit(&workspace, ["commit", "--all", "-m", "Forgejo change"]);
+    let bundle_path = workspace.join(".knit/bundles/forge-workspace.bundle.json");
+    let mut bundle: Value =
+        serde_json::from_str(&fs::read_to_string(&bundle_path).unwrap()).unwrap();
+    bundle["repos"][0]["remote"] =
+        Value::String("https://codeberg.org/acme/backend.git".to_string());
+    bundle["publications"] = serde_json::json!([{
+        "repoId": "backend",
+        "provider": "forgejo",
+        "kind": "pull_request",
+        "number": 123,
+        "url": "https://codeberg.org/acme/backend/pulls/123",
+        "baseBranch": "main",
+        "headBranch": "knit/forge-workspace",
+        "state": "OPEN",
+        "updatedAt": "2026-05-22T00:00:00.000Z"
+    }]);
+    fs::write(&bundle_path, serde_json::to_string_pretty(&bundle).unwrap()).unwrap();
+    let fake_bin = root.join("fake bin");
+    let fake_dir = root.join("fake forge");
+    write_fake_tea(&fake_bin, &fake_dir);
+    // Review 123 is far past the first page of `tea pr list`; only the
+    // single-review endpoint knows it.
+    fs::write(fake_dir.join("tea-review-123"), "").unwrap();
+
+    let status = knit_with_fake_forge(
+        &workspace,
+        ["publish", "status", "--live"],
+        &fake_bin,
+        &fake_dir,
+        &[],
+    );
+    assert!(
+        status.lines().any(|line| line.starts_with("backend")
+            && line.contains("#123")
+            && line.contains("open")),
+        "{status}"
+    );
+    assert!(!status.contains("no Forgejo PR found"), "{status}");
     fs::remove_dir_all(root).unwrap();
 }

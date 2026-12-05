@@ -13,30 +13,12 @@ const CLI: &str = "tea";
 /// One native API attempt finishes or fails within this. ureq applies it to
 /// the socket; `send_for_text` holds the whole exchange to it on the clock.
 const API_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-const LIST_FIELDS: &str = "index,state,title,head,base,url";
 
 /// Codeberg / Forgejo / Gitea adapter, backed by the `tea` CLI.
 ///
-/// `tea` exposes pull requests; its `--output json` keys vary across versions, so
-/// the JSON model below accepts several aliases. Commit-status checks are not
-/// surfaced by `tea`, so landing treats Forgejo PRs as having no required checks.
+/// Without a token, reads go through `tea api` with tea's saved login and
+/// repository context.
 pub struct Forgejo;
-
-#[derive(Debug, Default, Deserialize)]
-struct TeaPr {
-    #[serde(default, alias = "Index", alias = "number", alias = "Number")]
-    index: Option<u64>,
-    #[serde(default, alias = "URL", alias = "html_url", alias = "HTMLURL")]
-    url: Option<String>,
-    #[serde(default, alias = "State")]
-    state: Option<String>,
-    #[serde(default, alias = "Title")]
-    title: Option<String>,
-    #[serde(default, alias = "Head")]
-    head: Option<String>,
-    #[serde(default, alias = "Base")]
-    base: Option<String>,
-}
 
 #[derive(Debug, Deserialize)]
 struct MergeRevision {
@@ -234,12 +216,12 @@ impl Forge for Forgejo {
                 serde_json::from_str(&output).context("failed to parse Forgejo pull JSON")?;
             return enrich_api_pr(target, &repo, pr);
         }
-        let index = selector_index(selector);
-        self.list(target, "all")?
-            .into_iter()
-            .find(|pr| pr.index.map(|value| value.to_string()).as_deref() == Some(&index))
-            .map(into_pull_request)
-            .with_context(|| format!("no Forgejo PR found for selector `{selector}`"))
+        let endpoint = format!("repos/{TEA_REPO}/pulls/{}", selector_index(selector));
+        let output = get(target, false, &endpoint)
+            .with_context(|| format!("could not read Forgejo PR `{selector}` through `tea api`"))?;
+        let pr: ForgejoApiPr =
+            serde_json::from_str(&output).context("failed to parse Forgejo pull JSON")?;
+        Ok(api_pull_request(pr, false))
     }
 
     fn merged_revision(&self, target: &PrTarget, publication_url: &str) -> Result<Option<String>> {
@@ -386,30 +368,6 @@ impl Forge for Forgejo {
                 "`tea api` could not read the commit statuses ({error:#}). Use a tea version with `tea api`, or set KNIT_FORGEJO_TOKEN (or save a credential with `knit auth add <name> --provider forgejo`) so Knit reads them through the API."
             )))
         })
-    }
-}
-
-impl Forgejo {
-    fn list(&self, target: &PrTarget, state: &str) -> Result<Vec<TeaPr>> {
-        let args = repo_scoped_args(
-            target,
-            "--repo",
-            vec![
-                OsString::from("pr"),
-                OsString::from("list"),
-                OsString::from("--state"),
-                OsString::from(state),
-                OsString::from("--fields"),
-                OsString::from(LIST_FIELDS),
-                OsString::from("--output"),
-                OsString::from("json"),
-            ],
-        );
-        let output = cli_output(CLI, target, args, None)?;
-        if output.trim().is_empty() {
-            return Ok(Vec::new());
-        }
-        serde_json::from_str(&output).context("failed to parse `tea pr list` JSON")
     }
 }
 
@@ -878,25 +836,6 @@ fn encode_path(input: &str, allow_slash: bool) -> String {
     encoded
 }
 
-fn into_pull_request(pr: TeaPr) -> PullRequest {
-    PullRequest {
-        source_repository: None,
-        number: pr.index.unwrap_or(0),
-        url: pr.url.unwrap_or_default(),
-        state: Some(normalize_state(pr.state.as_deref())),
-        title: pr.title,
-        base_ref_name: pr.base,
-        head_ref_name: pr.head,
-        body: None,
-        is_draft: Some(false),
-        head_ref_oid: None,
-        mergeable: None,
-        merge_state_status: None,
-        review_decision: None,
-        author: None,
-    }
-}
-
 /// Map Forgejo/Gitea PR state onto Knit's canonical uppercase states.
 fn normalize_state(state: Option<&str>) -> String {
     match state.unwrap_or("").to_ascii_lowercase().as_str() {
@@ -948,16 +887,6 @@ mod tests {
             full_name("git@codeberg.org:acme/backend.git").as_deref(),
             Some("acme/backend")
         );
-    }
-
-    #[test]
-    fn maps_tea_json_with_aliased_keys() {
-        let json = r#"[{"Index":4,"State":"open","Title":"t","Head":"knit/x","Base":"main","URL":"https://codeberg.org/acme/backend/pulls/4"}]"#;
-        let prs: Vec<TeaPr> = serde_json::from_str(json).unwrap();
-        let pr = into_pull_request(prs.into_iter().next().unwrap());
-        assert_eq!(pr.number, 4);
-        assert_eq!(pr.state.as_deref(), Some("OPEN"));
-        assert_eq!(pr.head_ref_name.as_deref(), Some("knit/x"));
     }
 
     #[test]

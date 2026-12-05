@@ -1518,6 +1518,17 @@ if [ "$1" = "api" ]; then
         exit 1
       fi
       ;;
+    "repos/{owner}/{repo}/pulls/"*)
+      index="${endpoint#repos/\{owner\}/\{repo\}/pulls/}"
+      if [ -f "$FORGE_FAKE_DIR/tea-created" ] && [ "$index" = 4 ] || [ -f "$FORGE_FAKE_DIR/tea-review-$index" ]; then
+        merged=false
+        [ ! -f "$FORGE_FAKE_DIR/tea-merged" ] || merged=true
+        printf '{"number":%s,"html_url":"https://codeberg.org/acme/%s/pulls/%s","state":"open","merged":%s,"title":"feature","head":{"ref":"knit/forge-workspace","sha":"deadbeef"},"base":{"ref":"main"}}\n' "$index" "$repo" "$index" "$merged"
+      else
+        echo "Error: 404 Not Found" >&2
+        exit 1
+      fi
+      ;;
     *) echo "unexpected tea api endpoint: $endpoint" >&2; exit 1 ;;
   esac
   exit 0
@@ -1525,15 +1536,6 @@ fi
 [ "$1" = "pr" ] || { echo "unexpected tea command: $*" >&2; exit 1; }
 sub="$2"
 case "$sub" in
-  list)
-    state="open"
-    [ ! -f "$FORGE_FAKE_DIR/tea-merged" ] || state="merged"
-    if [ -f "$FORGE_FAKE_DIR/tea-created" ]; then
-      printf '[{"Index":4,"State":"%s","Title":"feature","Head":"knit/forge-workspace","Base":"main","URL":"https://codeberg.org/acme/%s/pulls/4"}]\n' "$state" "$repo"
-    else
-      printf '[]\n'
-    fi
-    ;;
   create)
     printf '%s\n' "$*" >"$FORGE_FAKE_DIR/tea-create.args"
     : >"$FORGE_FAKE_DIR/tea-created"
