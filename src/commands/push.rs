@@ -1,7 +1,6 @@
 use crate::checkout::checkout_dir;
 use crate::git::{
-    current_branch, git_output, git_output_optional, git_output_with_timeout, ref_commit_sha,
-    remote_ref_sha, rev_parse,
+    current_branch, git_output, git_output_optional, ref_commit_sha, remote_ref_sha, rev_parse,
 };
 use crate::ids::short_sha;
 use crate::model::{BundleState, ChangeGroup, RepoEntry};
@@ -326,7 +325,7 @@ fn ensure_origin(repo: &RepoEntry, cwd: &Path) -> Result<()> {
 /// The one `git push` door for Knit's fan-out commands (`knit push`,
 /// `knit publish create`, the branch/artifact coupling below).
 ///
-/// Every push is bounded by `KNIT_GIT_PUSH_TIMEOUT` (default 300s) so a
+/// Every push is bounded by `KNIT_GIT_NETWORK_TIMEOUT` (default 300s) so a
 /// stalled connection cannot hold the command open, and a push that failed on
 /// the way to the remote — a reset connection, a hung-up remote, a timeout —
 /// is retried up to [`crate::retry::GIT_PUSH_ATTEMPTS`] times. A push the
@@ -357,7 +356,6 @@ fn run_push_to_source(
     recorded_source: Option<&str>,
     context: Option<(&ChangeGroup, &RepoEntry)>,
 ) -> Result<()> {
-    let timeout = crate::retry::git_push_timeout()?;
     let tracking = crate::contribution::push_tracking(cwd, remote, branch, recorded_source)?;
     // Resolve and validate once: a retry must never acquire a newer lease.
     let lease = if force.wants_lease() {
@@ -394,7 +392,7 @@ fn run_push_to_source(
             args.push(OsString::from(remote));
             args.push(OsString::from(branch));
 
-            git_output_with_timeout(cwd, args, timeout)?;
+            git_output(cwd, args)?;
             Ok(())
         },
     );

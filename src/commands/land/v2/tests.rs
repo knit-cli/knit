@@ -1698,11 +1698,7 @@ fn repository_merge_review_exceptions_preserve_refusals_and_terminal_coverage() 
 }
 
 fn sim_git(dir: &std::path::Path, args: &[&str]) -> String {
-    let output = std::process::Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .unwrap();
+    let output = crate::git::git_command(dir).args(args).output().unwrap();
     assert!(
         output.status.success(),
         "git {args:?}: {}",
