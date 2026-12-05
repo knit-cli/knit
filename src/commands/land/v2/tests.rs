@@ -199,6 +199,31 @@ fn portable_fingerprints_ignore_localization_but_detect_recipe_and_head_changes(
     assert_ne!(project_fingerprint(&p), project_fingerprint(&changed));
 }
 #[test]
+fn a_project_with_repositories_the_plan_never_saw_does_not_make_the_plan_stale() {
+    let mut f = Fixture::new();
+    let project = json!({"id":"synthetic","landing":{"deployments":[]},"repos":[{"id":"service","baseBranch":"main"}]});
+    f.plan["onFailure"] = json!("stop");
+    f.plan["steps"] = json!([{"id":"build","type":"run","repoId":"service","command":["true"],"effect":"read_only","recovery":{"mode":"none"}}]);
+    f.plan["recipeRepos"] = json!(["service"]);
+    f.plan["projectFingerprint"] = json!(project_fingerprint(&project));
+
+    let mut wider = project.clone();
+    wider["repos"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"elsewhere","baseBranch":"main"}));
+    let result = validation(&f.plan, Some(&f.bundle), Some(&wider));
+    assert_eq!(result["valid"], true, "{result}");
+
+    wider["repos"][0]["baseBranch"] = json!("stable");
+    let result = validation(&f.plan, Some(&f.bundle), Some(&wider));
+    assert_eq!(result["valid"], false, "{result}");
+    assert!(
+        result.to_string().contains("stale project fingerprint"),
+        "{result}"
+    );
+}
+#[test]
 fn immutable_resume_checks_commands_even_with_same_step_ids() {
     let mut f = Fixture::new();
     let mut s = python("pass");

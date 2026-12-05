@@ -676,6 +676,20 @@ where
     run(knit_command(cwd, args, env))
 }
 
+/// Like `expect_failure`, for a test whose own fixture kills knit: a death
+/// by signal is accepted, a panic still is not.
+pub fn expect_failure_or_kill(mut command: Command) -> String {
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        matches!(output.status.code(), Some(1 | 2) | None) && !stderr.contains("panicked at"),
+        "expected a failure or a kill, got {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+    format!("{stdout}{stderr}")
+}
+
 pub fn knit_fails<I, S>(cwd: &Path, args: I) -> String
 where
     I: IntoIterator<Item = S>,

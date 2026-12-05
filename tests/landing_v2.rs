@@ -2238,12 +2238,13 @@ fn a_landing_killed_after_the_host_merged_resumes_without_merging_twice() {
     let (workspace, fake_bin, fake_gh_dir) = ready_two_repo_bundle(&root);
     fs::write(fake_gh_dir.join("crash-after-merge-frontend"), "").unwrap();
 
-    knit_fails_with_fake_gh(
+    expect_failure_or_kill(knit_command_with_fake_gh(
         &workspace,
         ["land", "apply", "--no-remote"],
         &fake_bin,
         &fake_gh_dir,
-    );
+        &[],
+    ));
     let run_path = run_files(&workspace).pop().unwrap();
     let step = read(&run_path)["steps"]
         .as_array()

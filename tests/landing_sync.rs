@@ -1167,7 +1167,7 @@ fn failed_unsynced_landing(command: Value) -> FailedLanding {
         .unwrap()
         .is_empty());
 
-    knit_fails(
+    expect_failure_or_kill(knit_command(
         &workspace,
         [
             "land",
@@ -1176,7 +1176,8 @@ fn failed_unsynced_landing(command: Value) -> FailedLanding {
             plan_path.to_str().unwrap(),
             "--no-tag",
         ],
-    );
+        &[],
+    ));
     let run_path = fs::read_dir(workspace.join(".knit/land-runs"))
         .unwrap()
         .filter_map(Result::ok)
