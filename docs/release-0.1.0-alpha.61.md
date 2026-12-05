@@ -15,7 +15,10 @@ already been made, and told you to delete a lock file.
 
 Locks are operating-system file locks: when a process dies, its lock is gone
 with it. No lock can be left behind by a crash, and two commands can no longer
-both believe they hold the same lock, which lost ledger records.
+both believe they hold the same lock, which lost ledger records. A lock file
+is removed on release and holds only the holder's process id, so an older
+Knit working in the same workspace is neither blocked by this version nor
+ignored by it.
 
 **Changed:** `KNIT_BUNDLE` no longer silently wins over the directory you are
 standing in. When it names one bundle and the current directory is inside

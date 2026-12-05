@@ -338,3 +338,53 @@ fn doctor_reports_an_unreadable_history_ledger_with_the_repair() {
     assert!(knit(&workspace, ["doctor"]).contains("Knit doctor: ok"));
     fs::remove_dir_all(root).unwrap();
 }
+
+/// A Knit older than file locks holds a lock by writing its pid into the
+/// lock file, and treats a lock file without a readable pid as held forever.
+#[test]
+#[cfg(unix)]
+fn locks_work_next_to_a_knit_that_holds_them_by_pid_alone() {
+    let root = unique_temp_dir();
+    let workspace = project_workspace(&root);
+    knit(&workspace, ["bundle", "mixed", "--repo", "backend"]);
+    let locks = workspace.join(".knit/locks");
+    let leftover = |dir: &Path| -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default()
+    };
+    assert_eq!(leftover(&locks), Vec::<PathBuf>::new());
+
+    // The older Knit is running: its pid is alive and it holds no file lock.
+    fs::create_dir_all(&locks).unwrap();
+    let lock = locks.join("mixed.lock");
+    fs::write(&lock, std::process::id().to_string()).unwrap();
+    let output = knit_command(&workspace, &["--bundle", "mixed", "sync"])
+        .env("KNIT_LOCK_WAIT_SECONDS", "1")
+        .output()
+        .unwrap();
+    let printed = text(&output);
+    assert!(!output.status.success(), "{printed}");
+    assert!(printed.contains("Gave up after 1s"), "{printed}");
+    assert!(
+        printed.contains(&format!("(pid {})", std::process::id())),
+        "{printed}"
+    );
+    assert_eq!(
+        fs::read_to_string(&lock).unwrap(),
+        std::process::id().to_string()
+    );
+
+    // It finished and removed its file; this Knit then leaves none behind.
+    fs::remove_file(&lock).unwrap();
+    append_line(
+        &workspace.join(".knit/worktrees/mixed/backend/app.txt"),
+        "after",
+    );
+    knit(
+        &workspace,
+        ["--bundle", "mixed", "commit", "--all", "-m", "after"],
+    );
+    assert_eq!(leftover(&locks), Vec::<PathBuf>::new());
+    fs::remove_dir_all(root).unwrap();
+}

@@ -2971,8 +2971,8 @@ pub fn fake_gh_revert_calls(fake_gh_dir: &Path, repo: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// Hold `.knit/locks/<name>.lock` the way a running Knit command does, until the file is dropped.
-pub fn hold_knit_lock(path: &Path) -> fs::File {
+/// Hold `.knit/locks/<name>.lock` the way a running Knit command does, until the guard is dropped.
+pub fn hold_knit_lock(path: &Path) -> HeldKnitLock {
     use std::io::Write;
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let mut file = fs::OpenOptions::new()
@@ -2984,6 +2984,23 @@ pub fn hold_knit_lock(path: &Path) -> fs::File {
         .unwrap();
     file.lock().unwrap();
     file.set_len(0).unwrap();
-    write!(file, "{}\nknit test-holder\n", std::process::id()).unwrap();
-    file
+    write!(file, "{}", std::process::id()).unwrap();
+    HeldKnitLock {
+        _file: file,
+        path: path.to_path_buf(),
+    }
+}
+
+pub struct HeldKnitLock {
+    _file: fs::File,
+    path: PathBuf,
+}
+
+impl Drop for HeldKnitLock {
+    fn drop(&mut self) {
+        // Knit removes its lock file on release; Windows cannot remove an open file.
+        if cfg!(unix) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }

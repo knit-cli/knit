@@ -81,7 +81,6 @@ fn bundle_lifecycle_clean_schema_migrate_doctor_and_advice_work() {
         "{doctor}"
     );
     drop(held);
-    fs::remove_file(workspace.join(".knit/locks/stale.lock")).unwrap();
 
     knit(&workspace, ["config", "set", "advice", "false"]);
     assert!(fs::read_to_string(workspace.join(".knit/config.json"))

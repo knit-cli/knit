@@ -560,7 +560,12 @@ fn stale_bundle_lock_from_dead_process_is_reclaimed() {
         );
     }
     drop(held);
-    assert!(lock_path.exists());
+
+    // A finished command leaves no lock file for an older Knit to trip over.
+    knit(&workspace, ["sync"]);
+    if cfg!(unix) {
+        assert!(!lock_path.exists());
+    }
 
     fs::remove_dir_all(root).unwrap();
 }

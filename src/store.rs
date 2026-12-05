@@ -56,7 +56,8 @@ impl BundleResolutionSource {
 
 /// An exclusive OS file lock; the kernel releases it when the file closes or the process dies.
 pub struct KnitLock {
-    _file: fs::File,
+    file: fs::File,
+    path: PathBuf,
 }
 
 pub fn set_bundle_override(bundle_id: Option<String>) {
@@ -339,13 +340,16 @@ pub(crate) fn acquire_lock(root: &Path, name: &str, wait: Duration) -> Result<Kn
             .with_context(|| format!("failed to open Knit lock {}", path.display()))?;
         match file.try_lock() {
             Ok(()) => {
-                // An older Knit deletes lock files on release; a lock on an
-                // unlinked file would not exclude anyone, so lock the current one.
+                // The file is removed on release; a lock on an unlinked file
+                // would not exclude anyone, so lock the current one.
                 if !lock_file_is_current(&file, &path) {
                     continue;
                 }
-                record_lock_holder(&file);
-                return Ok(KnitLock { _file: file });
+                // A Knit older than file locks holds a lock by its pid alone.
+                if recorded_holder(&path).is_none_or(|pid| !holds_without_file_lock(pid)) {
+                    record_lock_holder(&file);
+                    return Ok(KnitLock { file, path });
+                }
             }
             Err(fs::TryLockError::WouldBlock) => {}
             Err(fs::TryLockError::Error(error)) => {
@@ -393,6 +397,9 @@ pub(crate) fn held_lock_holder(path: &Path) -> Result<Option<String>> {
         }
     };
     match file.try_lock() {
+        Ok(()) if recorded_holder(path).is_some_and(holds_without_file_lock) => {
+            Ok(Some(describe_lock_holder(path)))
+        }
         Ok(()) => Ok(None),
         Err(fs::TryLockError::WouldBlock) => Ok(Some(describe_lock_holder(path))),
         Err(fs::TryLockError::Error(error)) => {
@@ -427,35 +434,73 @@ fn lock_file_is_current(_file: &fs::File, path: &Path) -> bool {
     path.exists()
 }
 
+/// The lock file holds the holder's pid and nothing else: Knit versions
+/// without file locks read it to tell a live holder from a crashed one.
 fn record_lock_holder(mut file: &fs::File) {
-    let command = env::args_os()
-        .enumerate()
-        .map(|(index, arg)| {
-            let arg = PathBuf::from(arg);
-            let arg = if index == 0 {
-                arg.file_name().map(PathBuf::from).unwrap_or(arg)
-            } else {
-                arg
-            };
-            arg.to_string_lossy().into_owned()
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
     let _ = file.set_len(0);
-    let _ = file.write_all(format!("{}\n{command}\n", std::process::id()).as_bytes());
+    let _ = file.write_all(std::process::id().to_string().as_bytes());
+}
+
+fn recorded_holder(path: &Path) -> Option<u32> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// Whether `pid` is another live process, which then holds the lock the old
+/// way: a holder with a file lock would have made `try_lock` fail.
+#[cfg(unix)]
+fn holds_without_file_lock(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return false;
+    }
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // Signal 0 only checks that the process exists.
+    let exists = unsafe { libc::kill(pid, 0) == 0 };
+    exists || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+fn holds_without_file_lock(_pid: u32) -> bool {
+    false
 }
 
 fn describe_lock_holder(path: &Path) -> String {
-    let text = fs::read_to_string(path).unwrap_or_default();
-    let mut lines = text.lines();
-    let pid = lines
-        .next()
-        .and_then(|line| line.trim().parse::<u32>().ok());
-    let command = lines.next().map(str::trim).filter(|line| !line.is_empty());
-    match (command, pid) {
-        (Some(command), Some(pid)) => format!("`{command}` (pid {pid})"),
-        (None, Some(pid)) => format!("another Knit process (pid {pid})"),
-        _ => "another Knit process".to_string(),
+    let Some(pid) = recorded_holder(path) else {
+        return "another Knit process".to_string();
+    };
+    match holder_command(pid) {
+        Some(command) => format!("`{command}` (pid {pid})"),
+        None => format!("another Knit process (pid {pid})"),
+    }
+}
+
+#[cfg(unix)]
+fn holder_command(pid: u32) -> Option<String> {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let command = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!command.is_empty()).then_some(command)
+}
+
+#[cfg(not(unix))]
+fn holder_command(_pid: u32) -> Option<String> {
+    None
+}
+
+impl Drop for KnitLock {
+    fn drop(&mut self) {
+        // Removed while still locked, so no later holder can lose its file.
+        // Windows cannot remove an open file; there it stays, naming a pid
+        // that is gone.
+        #[cfg(unix)]
+        if lock_file_is_current(&self.file, &self.path) {
+            let _ = fs::remove_file(&self.path);
+        }
+        #[cfg(not(unix))]
+        let _ = (&self.file, &self.path);
     }
 }
 
