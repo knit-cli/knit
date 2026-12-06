@@ -26,11 +26,19 @@ use anyhow::{bail, Result};
 use std::collections::BTreeMap;
 
 /// `knit check run <name>`: run the project command `name` and record the
-/// verdict. The command failing is a recorded `fail`, then an error exit.
+/// verdict against the heads it started from. The command failing is a
+/// recorded `fail`, then an error exit.
 pub fn run_check(name: &str, explicit_repos: &[String], all: bool) -> Result<()> {
     let active = load_active_bundle()?;
+    let tested = current_heads(&active);
     let outcome = super::run::run_named_command_collect(&active, name, explicit_repos, all)?;
+    let after = current_heads(&active);
     drop(active);
+    let moved: Vec<String> = tested
+        .iter()
+        .filter(|(repo_id, sha)| after.get(*repo_id) != Some(*sha))
+        .map(|(repo_id, _)| repo_id.clone())
+        .collect();
 
     let pass = outcome.failures.is_empty();
     let detail = if pass {
@@ -42,7 +50,15 @@ pub fn run_check(name: &str, explicit_repos: &[String], all: bool) -> Result<()>
             outcome.failures.join(", ")
         )
     };
-    append_check(name, pass, &detail)?;
+    append_check(name, pass, &detail, Some(tested))?;
+    if !moved.is_empty() {
+        println!(
+            "{} {} moved while check `{}` ran; the verdict belongs to the commits the check started from, so `knit check status` shows it stale.",
+            out::warn("warning:"),
+            moved.join(", "),
+            slugify(name)
+        );
+    }
     if !pass {
         bail!(
             "check `{}` failed: {}",
@@ -56,7 +72,7 @@ pub fn run_check(name: &str, explicit_repos: &[String], all: bool) -> Result<()>
 /// `knit check record <name> --pass|--fail`: record a verdict computed
 /// elsewhere (another tool, a host CI run, a human).
 pub fn record_check(name: &str, pass: bool, detail: Option<&str>) -> Result<()> {
-    append_check(name, pass, detail.unwrap_or("recorded externally"))?;
+    append_check(name, pass, detail.unwrap_or("recorded externally"), None)?;
     Ok(())
 }
 
@@ -166,13 +182,21 @@ fn current_heads(active: &ActiveBundle) -> BTreeMap<String, String> {
     heads
 }
 
-fn append_check(name: &str, pass: bool, detail: &str) -> Result<()> {
+/// Record a verdict pinned to `tested`, or to the current heads when the
+/// verdict was computed elsewhere.
+fn append_check(
+    name: &str,
+    pass: bool,
+    detail: &str,
+    tested: Option<BTreeMap<String, String>>,
+) -> Result<()> {
     let name = slugify(name);
     if name.is_empty() {
         bail!("Check name must not be empty.");
     }
     let mut active = load_active_bundle_for_update()?;
-    let pins: Vec<CommitRef> = current_heads(&active)
+    let pins: Vec<CommitRef> = tested
+        .unwrap_or_else(|| current_heads(&active))
         .into_iter()
         .map(|(repo_id, sha)| CommitRef { repo_id, sha })
         .collect();
