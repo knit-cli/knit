@@ -44,13 +44,13 @@ pub(crate) fn feature_branch_unmerged_commits(repo: &RepoEntry) -> Result<bool> 
         return Ok(false);
     }
     let base_ref = if crate::contribution::configured(repo) {
-        repo.base_sha
-            .clone()
-            .unwrap_or(crate::contribution::role_ref(
-                repo,
-                &repo.base_branch,
-                false,
-            )?)
+        // The fork's own branches may carry feature work; only the cached
+        // upstream branch says what was merged there.
+        let upstream = crate::contribution::role_ref(repo, &repo.base_branch, false)?;
+        match repo.base_sha.clone() {
+            Some(base) if !ref_exists(repo_root, &upstream) => base,
+            _ => upstream,
+        }
     } else {
         resolve_base_ref(repo_root, &repo.base_branch)
     };

@@ -931,3 +931,23 @@ fn fork_amend_squash_and_rebase_can_be_force_pushed() {
     assert!(f.checkout.join("target.txt").exists());
     fs::remove_dir_all(f.root).unwrap();
 }
+
+#[test]
+fn prune_sees_fork_work_merged_upstream_without_a_recorded_review() {
+    let f = Fixture::new();
+    f.run(&["push"]);
+    f.run(&["fetch", "--mode", "git"]);
+    let unmerged = f.run(&["bundle", "prune", "--no-refresh"]);
+    assert!(!unmerged.contains("Dead bundle candidates"), "{unmerged}");
+
+    let upstream = f.upstream.to_str().unwrap();
+    git(
+        &f.checkout,
+        ["push", "-q", upstream, "HEAD:refs/heads/main"],
+    );
+    f.run(&["fetch", "--mode", "git"]);
+    let merged = f.run(&["bundle", "prune", "--no-refresh"]);
+    assert!(merged.contains("Dead bundle candidates"), "{merged}");
+    assert!(merged.contains("rewrite"), "{merged}");
+    fs::remove_dir_all(f.root).unwrap();
+}

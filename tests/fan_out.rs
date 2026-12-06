@@ -561,6 +561,60 @@ fn pull_current_exits_non_zero_when_one_checkout_cannot_fast_forward() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn status_counts_commits_behind_the_cached_base_with_one_git_process_per_behind_repository() {
+    let root = unique_temp_dir();
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["init", "demo"]);
+    let mut collaborators = Vec::new();
+    let mut sources = Vec::new();
+    for id in REPOS {
+        let (_remote, source, collaborator) = init_remote_repo(&root, id);
+        knit(&workspace, ["project", "add", id, source.to_str().unwrap()]);
+        sources.push(source);
+        collaborators.push(collaborator);
+    }
+    knit(&workspace, ["bundle", "feat"]);
+    let (path, log) = logging_git(&root);
+    let status = |args: &[&str]| {
+        fs::write(&log, "").unwrap();
+        let mut command = knit_command(&workspace, args, &[]);
+        command.env("PATH", &path);
+        let (ok, output) = run(command);
+        assert!(ok, "{output}");
+        let calls = fs::read_to_string(&log).unwrap_or_default();
+        (output, calls.lines().count())
+    };
+    // Status reads cached base tips from loose and packed ref files alike.
+    git(&sources[1], ["pack-refs", "--all"]);
+    let (up_to_date, baseline) = status(&["--bundle", "feat", "status"]);
+    assert!(!up_to_date.contains("behind"), "{up_to_date}");
+    assert!(baseline <= 2 * REPOS.len(), "{baseline} git processes");
+
+    for _ in 0..2 {
+        append_line(&collaborators[0].join("app.txt"), "upstream change");
+        git(&collaborators[0], ["commit", "-am", "Upstream change"]);
+    }
+    git(&collaborators[0], ["push", "-q", "origin", "main"]);
+    git(&sources[0], ["pull", "-q", "--ff-only"]);
+    git(&sources[0], ["pack-refs", "--all"]);
+
+    let (behind, calls) = status(&["--bundle", "feat", "status"]);
+    assert_eq!(calls, baseline + 1, "{behind}");
+    assert!(behind.contains("2 commits behind origin/main"), "{behind}");
+    assert_eq!(behind.matches("behind origin/main").count(), 1, "{behind}");
+    assert!(behind.contains("`knit rebase alpha`"), "{behind}");
+
+    let (json, _) = status(&["--bundle", "feat", "status", "--json"]);
+    let document: Value = serde_json::from_str(&json[json.find('{').unwrap()..]).unwrap();
+    let repos = document["repos"].as_array().unwrap();
+    assert_eq!(repos[0]["commitsBehindBase"], 2, "{json}");
+    assert!(repos[1].get("commitsBehindBase").is_none(), "{json}");
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn status_shows_every_repository_when_one_checkout_is_broken() {
     let root = unique_temp_dir();

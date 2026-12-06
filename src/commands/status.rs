@@ -5,6 +5,8 @@ use crate::commands::bundle::BundleStatus;
 use crate::commands::review_reading::{self, Readiness, ReviewReading};
 use crate::model::PublicationEntry;
 use crate::output as out;
+use crate::providers::publication_for_repo;
+use crate::review_base;
 use crate::status::RepoSnapshot;
 use crate::store::{ensure_workspace_fallback_status_is_unambiguous, load_active_bundle};
 use crate::tracking::{behind_note, ledger_drift_for_heads, status_note};
@@ -53,6 +55,12 @@ struct StatusRepo {
     /// commits were made elsewhere and `knit pull` brings them in.
     #[serde(skip_serializing_if = "Option::is_none")]
     behind: Option<String>,
+    /// Commits on the cached review base (else the configured base) that the
+    /// feature branch does not contain yet, as of the last fetch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commits_behind_base: Option<u64>,
+    #[serde(skip)]
+    base_label: String,
     /// The repo's review as last recorded; `knit status` never asks the host.
     #[serde(skip_serializing_if = "Option::is_none")]
     review: Option<ReviewReading>,
@@ -106,13 +114,21 @@ fn show_bundle_status(json: bool) -> Result<(Vec<String>, usize)> {
         &checkouts,
         crate::parallel::local_jobs()?,
         |(repo, _)| repo.id.clone(),
-        |(_, dir)| dir.as_deref().map(RepoSnapshot::read).transpose(),
+        |(repo, dir)| {
+            dir.as_deref()
+                .map(|dir| {
+                    let snapshot = RepoSnapshot::read(dir)?;
+                    let behind = base_behind(&active, repo, dir, &snapshot);
+                    Ok((snapshot, behind))
+                })
+                .transpose()
+        },
         |_, _| {},
     );
     let heads: Vec<Option<String>> = snapshots
         .iter()
         .map(|snapshot| match snapshot {
-            Ok(Some(snapshot)) if !snapshot.rebasing() => snapshot.head.clone(),
+            Ok(Some((snapshot, _))) if !snapshot.rebasing() => snapshot.head.clone(),
             _ => None,
         })
         .collect();
@@ -147,11 +163,17 @@ fn show_bundle_status(json: bool) -> Result<(Vec<String>, usize)> {
             wrong_branch: false,
             unrecorded: unrecorded_note,
             behind: behind_note,
+            commits_behind_base: None,
+            base_label: String::new(),
             review: review_for(&repo.id),
         };
 
         match snapshot {
-            Ok(Some(snapshot)) => {
+            Ok(Some((snapshot, behind_base))) => {
+                if let Some((count, base)) = behind_base {
+                    row.commits_behind_base = Some(count);
+                    row.base_label = base;
+                }
                 let actual_branch = snapshot
                     .branch
                     .clone()
@@ -251,6 +273,10 @@ fn show_bundle_status(json: bool) -> Result<(Vec<String>, usize)> {
         if let Some(note) = repo.unrecorded.as_ref().or(repo.behind.as_ref()) {
             label.push_str(&format!(" ({note})"));
         }
+        if let Some(count) = repo.commits_behind_base {
+            let commits = if count == 1 { "commit" } else { "commits" };
+            label.push_str(&format!(" ({count} {commits} behind {})", repo.base_label));
+        }
         if let Some(problem) = &repo.problem {
             label.push_str(&format!(": {problem}"));
         } else if repo.status == "missing worktree" && state == BundleStatus::Open {
@@ -269,10 +295,57 @@ fn show_bundle_status(json: bool) -> Result<(Vec<String>, usize)> {
         );
     }
 
+    if state == BundleStatus::Open {
+        print_behind_base_advice(&active, &repos);
+    }
     print_publication_summary(&active, &readings);
     print_closed_summary(&active, state);
 
     Ok((repo_ids, broken))
+}
+
+/// Commits on the repo's cached review base that its feature branch lacks, and
+/// that base. `None` when it has none, or when the checkout is not on that branch.
+fn base_behind(
+    active: &crate::store::ActiveBundle,
+    repo: &crate::model::RepoEntry,
+    dir: &std::path::Path,
+    snapshot: &RepoSnapshot,
+) -> Option<(u64, String)> {
+    if snapshot.rebasing() || snapshot.branch.is_none() || snapshot.branch != repo.feature_branch {
+        return None;
+    }
+    let base = review_base::effective(&active.bundle, repo).ok()?;
+    let reference = base.tracking_ref(repo).ok()?;
+    snapshot
+        .commits_behind(dir, &reference, repo.base_sha.as_deref())
+        .ok()
+        .filter(|count| *count > 0)
+        .map(|count| (count, base.label()))
+}
+
+fn print_behind_base_advice(active: &crate::store::ActiveBundle, repos: &[StatusRepo]) {
+    let (reviewed, unreviewed): (Vec<&str>, Vec<&str>) = repos
+        .iter()
+        .filter(|repo| repo.commits_behind_base.is_some())
+        .map(|repo| repo.id.as_str())
+        .partition(|id| publication_for_repo(&active.bundle, id).is_some());
+    let mut commands = Vec::new();
+    if !unreviewed.is_empty() {
+        commands.push(format!("`knit rebase {}`", unreviewed.join(" ")));
+    }
+    if !reviewed.is_empty() {
+        commands.push(format!("`knit land update --push {}`", reviewed.join(" ")));
+    }
+    if !commands.is_empty() {
+        advice::print(
+            &active.root,
+            format!(
+                "to bring in the newer base commits, run {}.",
+                commands.join(" and ")
+            ),
+        );
+    }
 }
 
 fn first_line(error: &anyhow::Error) -> String {

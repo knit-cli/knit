@@ -141,6 +141,55 @@ impl RepoSnapshot {
     pub fn merging(&self) -> bool {
         self.git_dir.join("MERGE_HEAD").exists()
     }
+
+    /// Commits on the cached `reference` (a full ref name) that HEAD lacks;
+    /// zero, without starting git, when the ref is missing or is `known`.
+    pub fn commits_behind(&self, path: &Path, reference: &str, known: Option<&str>) -> Result<u64> {
+        let Some(head) = self.head.as_deref() else {
+            return Ok(0);
+        };
+        let tip = match self.ref_from_files(reference) {
+            Some(tip) => tip,
+            None => crate::git::ref_commit_sha(path, reference)?,
+        };
+        let Some(tip) = tip.filter(|tip| Some(tip.as_str()) != known && tip != head) else {
+            return Ok(0);
+        };
+        let count = git_output(path, ["rev-list", "--count", &format!("{head}..{tip}")])?;
+        Ok(count.trim().parse()?)
+    }
+
+    /// The ref read from the repository's loose ref files or `packed-refs`;
+    /// `None` when only git can tell (reftable, a symbolic ref).
+    fn ref_from_files(&self, reference: &str) -> Option<Option<String>> {
+        let common = match std::fs::read_to_string(self.git_dir.join("commondir")) {
+            Ok(dir) => self.git_dir.join(dir.trim()),
+            Err(_) => self.git_dir.clone(),
+        };
+        if common.join("reftable").exists() {
+            return None;
+        }
+        let is_oid = |text: &str| {
+            matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
+        };
+        match std::fs::read_to_string(common.join(reference)) {
+            Ok(text) => return is_oid(text.trim()).then(|| Some(text.trim().to_owned())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        let packed = match std::fs::read_to_string(common.join("packed-refs")) {
+            Ok(packed) => packed,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(None),
+            Err(_) => return None,
+        };
+        Some(
+            packed
+                .lines()
+                .filter_map(|line| line.split_once(' '))
+                .find(|(oid, name)| *name == reference && is_oid(oid))
+                .map(|(oid, _)| oid.to_owned()),
+        )
+    }
 }
 
 /// Whether a rebase is stopped in the checkout at `path`, read from its git
