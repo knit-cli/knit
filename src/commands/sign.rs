@@ -134,7 +134,7 @@ pub fn sign_bundle_commits(
 
     // Record what did happen even when a later repo failed: git and the
     // ledger must not disagree about which SHAs the bundle holds.
-    let mut pushed_any = false;
+    let mut pushed = Vec::new();
     if !rewrites.is_empty() {
         let groups = record_rewrite(&mut active, &rewrites, RewriteKind::Resign, None)?;
         save_active_bundle(&active)?;
@@ -163,7 +163,7 @@ pub fn sign_bundle_commits(
                     .context("rewritten repo vanished from the bundle")?;
                 match force_push_leased(&active, repo, &target.branch) {
                     Ok(()) => {
-                        pushed_any = true;
+                        pushed.push(target.repo_id.clone());
                         println!(
                             "{}: {} {} {}",
                             out::repo(&target.repo_id),
@@ -178,14 +178,14 @@ pub fn sign_bundle_commits(
                     )),
                 }
             }
-            if pushed_any {
+            if !pushed.is_empty() {
                 if let Err(error) = crate::commands::remote::sync_bundle_to_remote_after_push(
                     &mut active,
                     &[],
                     false,
                     crate::commands::push::PushForce::WithLease,
                     true,
-                    &[],
+                    &pushed,
                 ) {
                     println!(
                         "{} {error:#}",

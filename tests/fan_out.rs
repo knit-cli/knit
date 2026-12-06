@@ -316,7 +316,7 @@ fn push_with_a_sync_remote_checks_no_branch_it_just_pushed() {
         "{first}"
     );
     assert!(
-        first.lines().count() <= 18 * REPOS.len(),
+        first.lines().count() <= 15 * REPOS.len(),
         "the first knit push with a sync remote ran {} git processes for {} repositories:\n{first}",
         first.lines().count(),
         REPOS.len()
@@ -325,7 +325,7 @@ fn push_with_a_sync_remote_checks_no_branch_it_just_pushed() {
     assert!(!output.contains("not synced"), "{output}");
     assert_eq!(count_lines(&again, "push"), 0, "{again}");
     assert!(
-        again.lines().count() <= 11 * REPOS.len(),
+        again.lines().count() <= 8 * REPOS.len(),
         "a knit push with a sync remote and nothing new ran {} git processes for {} repositories:\n{again}",
         again.lines().count(),
         REPOS.len()
@@ -337,6 +337,52 @@ fn push_with_a_sync_remote_checks_no_branch_it_just_pushed() {
             git(source, ["rev-parse", "refs/heads/knit/feat"])
         );
     }
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// `knit sign` checks each branch on the remote once, for its lease: the sync
+/// that follows does not ask again for the branches it just pushed.
+#[cfg(unix)]
+#[test]
+fn sign_with_a_sync_remote_checks_each_pushed_branch_once() {
+    let root = unique_temp_dir();
+    let (workspace, sources) = three_repo_bundle_with_origins(&root);
+    let hosted = root.join("hosted");
+    let base = spawn_fake_remote_push_api(&hosted);
+    knit(&workspace, ["remote", "add", "hosted", &base]);
+    let env = [("KNIT_REMOTE_TOKEN", "synthetic-token")];
+    knit_with_env(&workspace, ["--bundle", "feat", "push"], &env);
+    let key = root.join("signing");
+    assert!(std::process::Command::new("ssh-keygen")
+        .args(["-t", "ed25519", "-N", "", "-C", "knit-test", "-q", "-f"])
+        .arg(&key)
+        .status()
+        .unwrap()
+        .success());
+    for source in &sources {
+        git(source, ["config", "gpg.format", "ssh"]);
+        git(
+            source,
+            [
+                "config",
+                "user.signingkey",
+                key.with_extension("pub").to_str().unwrap(),
+            ],
+        );
+    }
+    let (path, log) = logging_git(&root);
+
+    let (output, calls) = logged_knit(&workspace, &path, &log, &["--bundle", "feat", "sign"], &env);
+    assert!(output.contains("syncing"), "{output}");
+    assert_eq!(count_lines(&calls, "push"), REPOS.len(), "{calls}");
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.contains("ls-remote") && line.contains("refs/heads/knit/feat"))
+            .count(),
+        REPOS.len(),
+        "{calls}"
+    );
     fs::remove_dir_all(root).unwrap();
 }
 
