@@ -106,6 +106,9 @@ fn artifact_publish_records_bitbucket_review_and_syncs_body() {
 
     let state = root.join("fake-bitbucket-artifact");
     let base = spawn_fake_bitbucket_api(&state);
+    let full_head = "0123456789abcdef0123456789abcdef01234567";
+    fs::write(state.join("head-sha"), &full_head[..12]).unwrap();
+    fs::write(state.join("commit-0123456789ab"), full_head).unwrap();
     let out = root.join("published.bundle.json");
     let output = knit_with_env(
         &root,
@@ -134,6 +137,7 @@ fn artifact_publish_records_bitbucket_review_and_syncs_body() {
         published["publications"][0]["url"],
         "https://bitbucket.org/acme/backend/pull-requests/101"
     );
+    assert_eq!(published["publications"][0]["headSha"], full_head);
     // Both the initial create and the artifact-mode body sync fence the
     // managed block with reference definitions, never HTML comments.
     let create: Value =
@@ -214,6 +218,8 @@ fn workspace_publish_status_and_land_apply_archive_through_bitbucket() {
     .unwrap();
     let state = root.join("fake-bitbucket-workspace");
     let base = spawn_fake_bitbucket_api(&state);
+    let feature_head = git(&feature, ["rev-parse", "HEAD"]).trim().to_string();
+    fs::write(state.join("head-sha"), &feature_head[..12]).unwrap();
     let env = [
         ("KNIT_BITBUCKET_API_BASE", base.as_str()),
         ("KNIT_BITBUCKET_ACCESS_TOKEN", "workspace-token"),
@@ -247,6 +253,7 @@ fn workspace_publish_status_and_land_apply_archive_through_bitbucket() {
         serde_json::from_str(&fs::read_to_string(&bundle_path).unwrap()).unwrap();
     assert_eq!(published["publications"][0]["provider"], "bitbucket");
     assert_eq!(published["publications"][0]["kind"], "pull_request");
+    assert_eq!(published["publications"][0]["headSha"], feature_head);
 
     // Bitbucket shows HTML comments as text, so both the initial body and the
     // synced body fence the managed block with reference definitions.
@@ -526,6 +533,10 @@ fn artifact_publish_leads_bitbucket_descriptions_with_the_hosted_link() {
     assert_eq!(edited_description.matches(&link).count(), 1);
 
     let published: Value = serde_json::from_str(&fs::read_to_string(out).unwrap()).unwrap();
+    assert!(
+        published["publications"][0].get("headSha").is_none(),
+        "an abbreviated head nobody can expand is not recorded: {published}"
+    );
     assert_eq!(
         published["syncTargets"][0]["webUrl"],
         Value::String(hosted_url.to_string())
@@ -667,6 +678,15 @@ fn handle_fake_bitbucket_request(
                 200,
                 format!("{{\"values\":[{{\"key\":\"ci\",\"state\":\"{state}\"}}]}}"),
             )
+        }
+        ("GET", ["repositories", "acme", "backend", "commit", sha]) => {
+            match fs::read_to_string(dir.join(format!("commit-{sha}"))) {
+                Ok(full) => (200, serde_json::json!({ "hash": full.trim() }).to_string()),
+                Err(_) => (
+                    404,
+                    format!("{{\"error\":{{\"message\":\"No commit {sha}\"}}}}"),
+                ),
+            }
         }
         ("GET", ["repositories", "acme", "backend", "commit", _, "statuses", "build"]) => {
             (200, "{\"values\":[]}".to_string())

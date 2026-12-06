@@ -149,7 +149,7 @@ impl Forge for Bitbucket {
             .values
             .into_iter()
             .next()
-            .map(BitbucketPullRequest::into_pull_request))
+            .map(|pr| with_full_head(target, &repo, pr)))
     }
 
     fn create(
@@ -193,7 +193,7 @@ impl Forge for Bitbucket {
         )?;
         let pr: BitbucketPullRequest =
             serde_json::from_str(&output).context("failed to parse Bitbucket pull JSON")?;
-        Ok(pr.into_pull_request())
+        Ok(with_full_head(target, &repo, pr))
     }
 
     fn merged_revision(&self, target: &PrTarget, publication_url: &str) -> Result<Option<String>> {
@@ -365,6 +365,51 @@ impl BitbucketPullRequest {
             author: self.author.and_then(BitbucketUser::into_author),
         }
     }
+}
+
+/// Bitbucket reports abbreviated commit hashes; callers compare heads with full ids.
+fn with_full_head(target: &PrTarget, repo: &str, pr: BitbucketPullRequest) -> PullRequest {
+    let mut pr = pr.into_pull_request();
+    pr.head_ref_oid = pr
+        .head_ref_oid
+        .map(|sha| full_commit_id(target, repo, &sha).unwrap_or(sha));
+    pr
+}
+
+/// The full id of the commit `short` abbreviates, from the local checkout or else from Bitbucket.
+fn full_commit_id(target: &PrTarget, repo: &str, short: &str) -> Option<String> {
+    let abbreviated = (4..40).contains(&short.len())
+        && short
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !abbreviated {
+        return None;
+    }
+    let expands = |full: &String| super::is_full_commit_id(full) && full.starts_with(short);
+    let local = crate::git::git_output_optional(
+        &target.cwd,
+        [
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{short}^{{commit}}"),
+        ],
+    )
+    .ok()
+    .flatten()
+    .filter(expands);
+    local.or_else(|| {
+        #[derive(Deserialize)]
+        struct Commit {
+            hash: Option<String>,
+        }
+        let endpoint = format!("repositories/{}/commit/{short}", encode_repo(repo).ok()?);
+        let output = api_output(target, "GET", &endpoint, None).ok()?;
+        serde_json::from_str::<Commit>(&output)
+            .ok()?
+            .hash
+            .filter(expands)
+    })
 }
 
 impl From<BitbucketStatus> for CheckRun {
