@@ -1292,7 +1292,18 @@ fn a_regenerated_plan_continues_the_run_that_holds_its_landing_lock() {
     } = failed_unsynced_landing(json!([
         "sh",
         "-c",
-        "test -f \"$KNIT_ROOT/crashed\" || { touch \"$KNIT_ROOT/crashed\"; kill -9 $PPID; }"
+        // Knit records the step's process group only after spawning it; a
+        // crash before that leaves a lock no landing may take over.
+        r#"test -f "$KNIT_ROOT/crashed" && exit 0
+touch "$KNIT_ROOT/crashed"
+owner="$KNIT_HOME/landing-ownership/owner-$(printf %x "$PPID")-"
+tries=0
+until grep -qs '"groups":\[[0-9]' "$owner"*.json; do
+  tries=$((tries + 1))
+  [ "$tries" -lt 3000 ] || exit 1
+  sleep 0.01
+done
+kill -9 "$PPID""#
     ]));
     assert_eq!(
         fs::read_dir(workspace.join(".knit/landing-ownership"))
