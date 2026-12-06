@@ -1,6 +1,6 @@
 //! Transport adapter for handoff. Keep remote credentials and export internals here.
-use super::{client, clone, helpers, RemoteExportRepository, RemoteProjectExport};
-use crate::model::{ChangeGroup, KnitProject, KnitRemote, LedgerRelation};
+use super::{apply, client, clone, helpers, RemoteExportRepository, RemoteProjectExport};
+use crate::model::{ChangeGroup, KnitProject, KnitRemote};
 use crate::store::{self, ActiveBundle};
 use anyhow::{bail, Context, Result};
 use std::{collections::BTreeSet, path::Path};
@@ -167,49 +167,37 @@ impl HandoffExport {
                     "Target workspace belongs to project `{project_id}`, expected `{expected_id}`."
                 );
             }
-            let path = store::bundle_path(root, &slug);
-            let _lock = store::acquire_named_lock(root, &slug)?;
-            let local: Option<ChangeGroup> =
-                path.exists().then(|| store::read_json(&path)).transpose()?;
-            if let Some(local) = &local {
-                match crate::model::ledger_relation(&local.node_id_sequence(), &self.bundle.node_id_sequence()) {
-                    LedgerRelation::Diverged => bail!("Local and remote ledgers diverged; run `knit --bundle {slug} pull --merge` in {} and retry handoff in.", root.display()),
-                    LedgerRelation::LocalAhead => {
-                        // A previous acceptance may be saved but its artifact push failed.
-                        self.bundle = local.clone();
-                    }
-                    _ => {}
-                }
-            }
             let mut project: KnitProject =
                 store::read_json(&store::project_path(root, &project_id))?;
             helpers::ensure_helpers_for_git(&self.remote_name);
             ensure_bundle_repositories(root, &mut project, &self.export, &self.bundle)?;
-            let mut localized = client::localize_bundle(self.bundle, &project)?;
-            if let Some(ref local) = local {
-                for repo in &mut localized.repos {
-                    repo.worktree_path = local
-                        .repos
-                        .iter()
-                        .find(|r| r.id == repo.id)
-                        .and_then(|r| r.worktree_path.clone());
-                }
+            let receipt = apply::SyncReceipt {
+                remote_name: &self.remote_name,
+                remote_bundle_id: &self.remote_bundle_id,
+                api_url: &self.remote.url,
+                web_url: self.remote_web_url.as_deref(),
+                artifact_hash: Some(&self.artifact_hash),
+                content_hash: None,
+            };
+            let policy = apply::ApplyPolicy {
+                wait_for_lock: true,
+                create_missing: true,
+                stop_on_divergence: true,
+                ..apply::ApplyPolicy::default()
+            };
+            // A local copy that is ahead is a previous acceptance whose push failed; it is kept.
+            let applied = apply::apply_remote_artifact(
+                root,
+                &slug,
+                &project,
+                &receipt,
+                Some(self.bundle),
+                &policy,
+            )?;
+            if applied.relation == apply::Relation::DeletedHere {
+                bail!("Bundle `{slug}` was deleted locally; restore it before pulling.");
             }
-            localized.record_sync_target_with_web_url(
-                &self.remote_name,
-                &self.remote_bundle_id,
-                &self.remote.url,
-                self.remote_web_url.as_deref(),
-                Some(&self.artifact_hash),
-            );
-            if let Some(local) = &local {
-                // A previous acceptance may have learned the hosted URL;
-                // keep it when the incoming copy predates it.
-                localized.inherit_local_sync_targets(local);
-            }
-            store::write_json(&path, &localized)?;
-            drop(_lock);
-            helpers::ensure_helpers_for_git(&self.remote_name);
+            drop(applied);
             clone::materialize_imported_bundle(root, &slug)?;
         }
         let path = store::bundle_path(root, &slug);

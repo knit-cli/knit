@@ -116,13 +116,14 @@ fn bundle_pull_fetches_branches_and_materializes_worktrees() {
     );
     assert_eq!(branch.trim(), "knit/feature-a");
 
-    // Pulling again is idempotent: artifact already current, worktree kept.
+    // Pulling again is idempotent: artifact up to date, worktree kept.
     let (stdout, stderr, success) =
         knit_split_output(&workspace, &["bundle", "pull", "feature-a", "--json"], &[]);
     assert!(success, "second bundle pull failed: {stderr}");
     let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(document["bundle"], "feature-a");
-    assert!(stderr.contains("already current"), "stderr: {stderr}");
+    assert_eq!(document["artifact"], "upToDate");
+    assert!(stderr.contains("up to date"), "stderr: {stderr}");
 
     fs::remove_dir_all(root).unwrap();
 }
