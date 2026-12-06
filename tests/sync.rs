@@ -5825,3 +5825,85 @@ fn a_bundle_pull_fetches_the_other_branches_when_origin_lost_one() {
 
     fs::remove_dir_all(root).unwrap();
 }
+
+/// A collaborator clone checks out the bundle's feature branch, commits on it
+/// and pushes; returns the pushed commit.
+fn push_feature_commit_from(collaborator: &Path, branch: &str, line: &str) -> String {
+    git(collaborator, ["fetch", "origin"]);
+    git(
+        collaborator,
+        ["checkout", "-B", branch, &format!("origin/{branch}")],
+    );
+    append_line(&collaborator.join("app.txt"), line);
+    git(collaborator, ["commit", "--all", "-m", line]);
+    git(collaborator, ["push", "origin", branch]);
+    git(collaborator, ["rev-parse", "HEAD"]).trim().to_string()
+}
+
+#[test]
+fn pull_feature_needs_no_upstream_on_the_feature_branch() {
+    let root = unique_temp_dir();
+    let (_remote, backend, collaborator) = init_remote_repo(&root, "backend");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["bundle", "venue capacity"]);
+    knit(&workspace, ["bundle", "add", backend.to_str().unwrap()]);
+    let feature = workspace.join(".knit/worktrees/venue-capacity/backend");
+    append_line(&feature.join("app.txt"), "local change");
+    knit(&workspace, ["commit", "--all", "-m", "Local change"]);
+    knit(&workspace, ["push"]);
+    assert!(!git_success(
+        &feature,
+        ["config", "branch.knit/venue-capacity.remote"]
+    ));
+
+    let pushed = push_feature_commit_from(&collaborator, "knit/venue-capacity", "from elsewhere");
+    let pull = knit(&workspace, ["pull", "--feature", "backend"]);
+    assert!(pull.contains(&pushed[..7]), "{pull}");
+    assert_eq!(git(&feature, ["rev-parse", "HEAD"]).trim(), pushed);
+
+    fs::write(feature.join("other.txt"), "local follow-up\n").unwrap();
+    git(&feature, ["add", "other.txt"]);
+    git(&feature, ["commit", "-m", "Local follow-up"]);
+    let pushed = push_feature_commit_from(
+        &collaborator,
+        "knit/venue-capacity",
+        "second from elsewhere",
+    );
+    knit(&workspace, ["pull", "--feature", "--rebase", "backend"]);
+    assert_eq!(git(&feature, ["rev-parse", "HEAD~1"]).trim(), pushed);
+    assert_eq!(
+        git(&feature, ["log", "-1", "--format=%s"]).trim(),
+        "Local follow-up"
+    );
+
+    push_feature_commit_from(&collaborator, "knit/venue-capacity", "third from elsewhere");
+    let diverged = knit_fails(&workspace, ["pull", "--feature", "backend"]);
+    assert!(
+        diverged.contains("Run `knit pull --feature --rebase backend`."),
+        "{diverged}"
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn pull_feature_reports_a_branch_that_is_not_on_the_remote_yet() {
+    let root = unique_temp_dir();
+    let (_remote, backend, _collaborator) = init_remote_repo(&root, "backend");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["bundle", "venue capacity"]);
+    knit(&workspace, ["bundle", "add", backend.to_str().unwrap()]);
+    let feature = workspace.join(".knit/worktrees/venue-capacity/backend");
+    let head = git(&feature, ["rev-parse", "HEAD"]);
+
+    let pull = knit(&workspace, ["pull", "--feature", "backend"]);
+    assert!(
+        pull.contains("backend: knit/venue-capacity is not on origin yet; nothing to pull."),
+        "{pull}"
+    );
+    assert_eq!(git(&feature, ["rev-parse", "HEAD"]), head);
+
+    fs::remove_dir_all(root).unwrap();
+}

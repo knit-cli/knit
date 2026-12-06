@@ -323,7 +323,7 @@ fn validate_historical_run(run: &Value, bundle: &str, project_id: &str) -> Resul
         if snapshot["valid"] != true {
             bail!(
                 "Invalid historical landing project snapshot: {}",
-                snapshot["errors"]
+                crate::commands::land::v2::plan_errors(&snapshot, "The landing run's plan")
             );
         }
     }

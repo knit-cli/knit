@@ -48,7 +48,6 @@ pub fn create_publications(
     target: Option<&str>,
     lane: Option<&str>,
     sync: bool,
-    set_upstream: bool,
     remote: &[String],
     no_remote: bool,
     provider: Option<&str>,
@@ -63,7 +62,6 @@ pub fn create_publications(
         target,
         lane,
         sync,
-        set_upstream,
         remote,
         no_remote,
         provider,
@@ -82,7 +80,6 @@ pub fn create_publications_with_options(
     target: Option<&str>,
     lane: Option<&str>,
     sync: bool,
-    set_upstream: bool,
     remote: &[String],
     no_remote: bool,
     provider: Option<&str>,
@@ -216,7 +213,7 @@ pub fn create_publications_with_options(
             &jobs,
             limit,
             |job| job.repo.id.clone(),
-            |job| push_publish_branch(active, job, set_upstream),
+            |job| push_publish_branch(active, job),
             |job, result| match result {
                 Ok(pushed_info) => report_pushed(&job.repo.id, pushed_info),
                 Err(_) => {

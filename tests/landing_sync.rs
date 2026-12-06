@@ -841,6 +841,7 @@ fn missing_historical_project_refuses_before_any_request_and_an_invalid_one_stay
                 "{output}"
             );
             assert!(output.contains("project snapshot"), "{output}");
+            assert!(!output.contains("[\""), "{output}");
             assert!(server.state.lock().unwrap()["runs"]
                 .as_array()
                 .unwrap()

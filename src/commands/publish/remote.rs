@@ -59,11 +59,7 @@ pub(super) struct ArtifactPublishResult {
 /// the hosted bundle sync (which needs every open branch on origin) can run
 /// between the two and teach the bundle its hosted web URL before any PR
 /// body is rendered.
-pub(super) fn push_publish_branch(
-    active: &ActiveBundle,
-    job: &PublishJob,
-    set_upstream: bool,
-) -> Result<PushedInfo> {
+pub(super) fn push_publish_branch(active: &ActiveBundle, job: &PublishJob) -> Result<PushedInfo> {
     let repo = &job.repo;
     let branch = repo.feature_branch.as_deref().with_context(|| {
         format!(
@@ -85,11 +81,10 @@ pub(super) fn push_publish_branch(
     let sha = rev_parse(&cwd, "HEAD")
         .with_context(|| format!("{}: failed to read feature branch HEAD", repo.id))?;
     let remote = crate::contribution::push_remote(&cwd, repo)?;
-    run_push_to(&cwd, &remote, branch, set_upstream, PushForce::No)
+    // The upstream lets plain `git pull` in the checkout bring in later pushes.
+    run_push_to(&cwd, &remote, branch, true, PushForce::No)
         .with_context(|| format!("{}: failed to push {branch}", repo.id))?;
-    if set_upstream {
-        crate::contribution::track_source(&cwd, repo, branch)?;
-    }
+    crate::contribution::track_source(&cwd, repo, branch)?;
     Ok(PushedInfo {
         sha,
         branch: format!("{remote}/{branch}"),

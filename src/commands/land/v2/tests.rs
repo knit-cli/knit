@@ -2097,3 +2097,38 @@ fn a_check_wait_that_times_out_on_a_failed_reading_names_its_error() {
     );
     assert!(failing.contains("check `build` failed"), "{failing}");
 }
+
+#[test]
+fn the_landing_contract_names_every_field_a_generated_plan_has() {
+    let contract = include_str!("../../../../docs/landing-implementation-contract.md");
+    let f = Fixture::new();
+    let mut project = serde_json::to_value(crate::model::KnitProject::new(
+        "synthetic-project".into(),
+        crate::time::now_iso(),
+    ))
+    .unwrap();
+    project["repos"] = json!([{"id":"service","path":"portable","baseBranch":"main"}]);
+    project["landing"] = json!({"deployments":[{"id":"release","repoId":"service","whenChanged":["*"],"command":["true"]}]});
+    let active = crate::store::ActiveBundle::unlocked(
+        f.dir.clone(),
+        f.dir.join("bundle.json"),
+        serde_json::from_value(f.bundle.clone()).unwrap(),
+    );
+    let plan = generate::build(&active, &f.bundle, &project, None, None, None).unwrap();
+    let existing: Vec<&str> = contract
+        .split_once("The existing plan fields remain: ")
+        .and_then(|(_, rest)| rest.split_once('.'))
+        .map(|(list, _)| list.split([',', '/']).map(str::trim).collect())
+        .unwrap_or_default();
+    let missing: Vec<&String> = plan
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|key| {
+            !existing.contains(&key.as_str())
+                && !contract.contains(&format!("`{key}`"))
+                && !contract.contains(&format!("`{key}: "))
+        })
+        .collect();
+    assert!(missing.is_empty(), "{missing:?}");
+}

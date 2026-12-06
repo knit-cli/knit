@@ -1997,3 +1997,43 @@ fn publish_records_the_review_head_commit_and_sync_follows_a_new_push() {
 
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn pr_create_sets_the_upstream_so_plain_git_pull_works() {
+    let root = unique_temp_dir();
+    let (workspace, feature) = one_repo_ready_to_publish(&root);
+    let fake_gh_dir = root.join("fake-gh");
+    let fake_bin = root.join("fake-bin");
+    write_fake_gh(&fake_bin, &fake_gh_dir);
+    knit_with_fake_gh(
+        &workspace,
+        ["publish", "create", "--github"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    assert_eq!(
+        git(&feature, ["config", "branch.knit/venue-capacity.remote"]).trim(),
+        "origin"
+    );
+
+    let collaborator = root.join("backend-collaborator");
+    git(&collaborator, ["fetch", "origin"]);
+    git(
+        &collaborator,
+        [
+            "checkout",
+            "-B",
+            "knit/venue-capacity",
+            "origin/knit/venue-capacity",
+        ],
+    );
+    append_line(&collaborator.join("app.txt"), "from elsewhere");
+    git(&collaborator, ["commit", "--all", "-m", "From elsewhere"]);
+    git(&collaborator, ["push", "origin", "knit/venue-capacity"]);
+    let pushed = git(&collaborator, ["rev-parse", "HEAD"]);
+
+    git(&feature, ["pull", "--ff-only"]);
+    assert_eq!(git(&feature, ["rev-parse", "HEAD"]), pushed);
+
+    fs::remove_dir_all(root).unwrap();
+}

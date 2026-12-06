@@ -961,10 +961,10 @@ api_pr_json() {
     draft="true"
   fi
   head_oid="$pr_repo-head"
-  # Like GitHub, an open review's head is its branch's tip on the remote; a
-  # merged review keeps the head it was merged with.
+  # Like GitHub, an open review's head is its branch's tip on the remote;
+  # a merged or closed one keeps the head it had.
   pushed=""
-  if [ "$merged" != "true" ]; then
+  if [ "$state" = "open" ]; then
     pushed="$(git ls-remote origin "refs/heads/$head" 2>/dev/null | cut -f1)"
   fi
   if [ -n "$pushed" ]; then
@@ -1267,8 +1267,8 @@ case "$sub" in
     fi
     review="${GH_FAKE_REVIEW:-}"
     head_oid="$pr_repo-head"
-    # Like GitHub, an open review's head is its branch's tip on the remote; a
-    # merged review keeps the head it was merged with.
+    # Like GitHub, an open review's head is its branch's tip on the remote;
+    # a merged or closed one keeps the head it had.
     pushed_branch="$head"
     if [ -f "$GH_FAKE_DIR/create-$pr_repo.head" ] && [ "$head" != "knit/revert-$pr_repo" ]; then
       pushed_branch="$(cat "$GH_FAKE_DIR/create-$pr_repo.head")"
