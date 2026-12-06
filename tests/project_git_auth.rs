@@ -1585,7 +1585,19 @@ fn status_shows_ambient_access_for_a_group_member_without_a_default() {
     let rows = status_rows(&harness);
     assert_eq!(
         rows[0]["status"],
-        "existing Git/forge authentication; auth group `work` has no credential linked"
+        "no saved credential; auth group `work` has no credential linked"
+    );
+    fs::remove_dir_all(harness.root).unwrap();
+}
+
+#[test]
+fn status_does_not_call_a_repository_without_a_saved_credential_authenticated() {
+    let harness = plain_git_harness();
+    add_project_checkout(&harness, "app", "https://bitbucket.org/org/app.git");
+    let rows = status_rows(&harness);
+    assert_eq!(
+        rows[0]["status"],
+        "no saved credential; uses your own Git and forge CLI logins (unchecked)"
     );
     fs::remove_dir_all(harness.root).unwrap();
 }

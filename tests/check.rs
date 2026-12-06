@@ -319,3 +319,54 @@ fn skip_checks_bypasses_the_gate() {
 
     fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn check_run_pins_the_heads_it_started_from_when_the_command_commits() {
+    let root = unique_temp_dir();
+    let (workspace, _repo) = setup_project_workspace(&root);
+    let checkout = workspace.join(".knit/worktrees/venue-capacity/backend");
+    let before = git(&checkout, ["rev-parse", "HEAD"]).trim().to_string();
+
+    knit(
+        &workspace,
+        [
+            "project",
+            "command",
+            "set",
+            "audit",
+            "--repo",
+            "backend",
+            "--",
+            "sh",
+            "-c",
+            "echo during >> app.txt && git -c user.name=Checker -c user.email=checker@example.test commit -q -am 'Made while the check ran'",
+        ],
+    );
+    let output = knit(&workspace, ["check", "run", "audit"]);
+    let after = git(&checkout, ["rev-parse", "HEAD"]).trim().to_string();
+    assert_ne!(before, after, "the check command should have committed");
+    assert!(
+        output.contains("backend moved while check `audit` ran"),
+        "expected a moved warning: {output}"
+    );
+
+    let bundle: Value = serde_json::from_str(
+        &fs::read_to_string(workspace.join(".knit/bundles/venue-capacity.bundle.json")).unwrap(),
+    )
+    .unwrap();
+    let check = bundle["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rfind(|node| node["type"] == "check.recorded")
+        .unwrap();
+    assert_eq!(check["commits"][0]["repoId"], "backend");
+    assert_eq!(check["commits"][0]["sha"].as_str(), Some(before.as_str()));
+
+    let status = knit(&workspace, ["check", "status"]);
+    assert!(status.contains("stale"), "expected stale: {status}");
+    assert!(!status.contains("fresh"), "expected stale: {status}");
+
+    fs::remove_dir_all(root).unwrap();
+}

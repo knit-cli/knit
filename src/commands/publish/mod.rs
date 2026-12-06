@@ -382,6 +382,12 @@ pub fn create_publications_with_options(
         crate::commands::push::PushForce::No,
     )?;
 
+    let published = create_jobs
+        .iter()
+        .map(|(job, _)| job)
+        .filter(|job| !failed_repos.contains(&job.repo.id));
+    report_environment_tokens(&active, published);
+
     if !failures.is_empty() {
         bail!(
             "PR publishing completed with failures:\n{}\n\n{}",
@@ -394,6 +400,54 @@ pub fn create_publications_with_options(
     }
 
     Ok(())
+}
+
+/// Print, once per host, that reviews were published with a Bitbucket token
+/// only the environment holds, and how to save it.
+fn report_environment_tokens<'a>(
+    active: &crate::store::ActiveBundle,
+    jobs: impl Iterator<Item = &'a PublishJob>,
+) {
+    let mut hosts = std::collections::BTreeMap::new();
+    for job in jobs {
+        if let Some((host, options)) = environment_token(active, job) {
+            hosts.entry(host).or_insert(options);
+        }
+    }
+    if hosts.is_empty() {
+        return;
+    }
+    let taken = crate::auth::load()
+        .map(|store| store.credentials.into_keys().collect::<Vec<_>>())
+        .unwrap_or_default();
+    let name = std::iter::once("bitbucket".to_string())
+        .chain((2..).map(|n| format!("bitbucket-{n}")))
+        .find(|name| !taken.contains(name))
+        .unwrap_or_default();
+    for (host, options) in hosts {
+        println!(
+            "{} published to {host} with a Bitbucket token from the environment (KNIT_BITBUCKET_*), and no saved credential covers {host}. Later `knit publish status` and `knit land` need that token too; save it with `knit auth add {name} --provider bitbucket --host {host} {options}`.",
+            out::warn("note:")
+        );
+    }
+}
+
+fn environment_token(
+    active: &crate::store::ActiveBundle,
+    job: &PublishJob,
+) -> Option<(String, String)> {
+    let forge = crate::providers::for_repo(&job.repo).ok()?;
+    if forge.id() != "bitbucket" {
+        return None;
+    }
+    let cwd = crate::checkout::checkout_dir(active, &job.repo)?;
+    let target =
+        crate::contribution::target(&cwd, &job.repo, forge.as_ref(), &job.base_branch, false)
+            .ok()?;
+    let options = crate::providers::bitbucket::environment_token_options(&target).ok()??;
+    let remote = crate::contribution::destination(&job.repo)?;
+    let (host, _) = crate::auth::remote_target(remote).ok()?;
+    Some((host, options))
 }
 
 fn retry_advice(rerun: &str, links_missing: bool) -> String {
@@ -853,6 +907,7 @@ mod tests {
             head_branch: "knit/venue-capacity".to_string(),
             state: "OPEN".to_string(),
             title: None,
+            head_sha: None,
             author: None,
             applied: None,
             gates: None,

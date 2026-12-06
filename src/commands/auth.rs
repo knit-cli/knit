@@ -1763,11 +1763,13 @@ fn status_project_with(
                 Some(group) => {
                     failed = true;
                     format!(
-                        "existing Git/forge authentication; auth group `{}` has no credential linked",
+                        "no saved credential; auth group `{}` has no credential linked",
                         group.id
                     )
                 }
-                None => "existing Git/forge authentication".into(),
+                None => {
+                    "no saved credential; uses your own Git and forge CLI logins (unchecked)".into()
+                }
             },
             Some(auth::Decision::Refused {
                 reason: auth::Refusal::Ambiguous,

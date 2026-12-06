@@ -106,6 +106,9 @@ fn artifact_publish_records_bitbucket_review_and_syncs_body() {
 
     let state = root.join("fake-bitbucket-artifact");
     let base = spawn_fake_bitbucket_api(&state);
+    let full_head = "0123456789abcdef0123456789abcdef01234567";
+    fs::write(state.join("head-sha"), &full_head[..12]).unwrap();
+    fs::write(state.join("commit-0123456789ab"), full_head).unwrap();
     let out = root.join("published.bundle.json");
     let output = knit_with_env(
         &root,
@@ -134,6 +137,7 @@ fn artifact_publish_records_bitbucket_review_and_syncs_body() {
         published["publications"][0]["url"],
         "https://bitbucket.org/acme/backend/pull-requests/101"
     );
+    assert_eq!(published["publications"][0]["headSha"], full_head);
     // Both the initial create and the artifact-mode body sync fence the
     // managed block with reference definitions, never HTML comments.
     let create: Value =
@@ -214,6 +218,8 @@ fn workspace_publish_status_and_land_apply_archive_through_bitbucket() {
     .unwrap();
     let state = root.join("fake-bitbucket-workspace");
     let base = spawn_fake_bitbucket_api(&state);
+    let feature_head = git(&feature, ["rev-parse", "HEAD"]).trim().to_string();
+    fs::write(state.join("head-sha"), &feature_head[..12]).unwrap();
     let env = [
         ("KNIT_BITBUCKET_API_BASE", base.as_str()),
         ("KNIT_BITBUCKET_ACCESS_TOKEN", "workspace-token"),
@@ -232,10 +238,22 @@ fn workspace_publish_status_and_land_apply_archive_through_bitbucket() {
     );
     assert!(publish.contains("created"), "{publish}");
     assert!(publish.contains("synced"), "{publish}");
+    assert_eq!(
+        publish
+            .matches("with a Bitbucket token from the environment")
+            .count(),
+        1,
+        "{publish}"
+    );
+    assert!(
+        publish.contains("`knit auth add bitbucket --provider bitbucket --host bitbucket.org --token-type access_token`"),
+        "{publish}"
+    );
     let published: Value =
         serde_json::from_str(&fs::read_to_string(&bundle_path).unwrap()).unwrap();
     assert_eq!(published["publications"][0]["provider"], "bitbucket");
     assert_eq!(published["publications"][0]["kind"], "pull_request");
+    assert_eq!(published["publications"][0]["headSha"], feature_head);
 
     // Bitbucket shows HTML comments as text, so both the initial body and the
     // synced body fence the managed block with reference definitions.
@@ -397,6 +415,10 @@ fn bitbucket_provider_filter_skips_github_and_uses_basic_auth() {
     );
     assert!(output.contains("backend"), "{output}");
     assert!(!output.contains("frontend"), "{output}");
+    assert!(
+        output.contains("--username user@example.test --token-type atlassian_api_token`"),
+        "{output}"
+    );
     assert!(bitbucket_state.join("bitbucket-create.json").exists());
     assert!(!fake_gh.join("create-frontend.args").exists());
     assert!(!fake_gh.join("api-frontend.json").exists());
@@ -511,6 +533,10 @@ fn artifact_publish_leads_bitbucket_descriptions_with_the_hosted_link() {
     assert_eq!(edited_description.matches(&link).count(), 1);
 
     let published: Value = serde_json::from_str(&fs::read_to_string(out).unwrap()).unwrap();
+    assert!(
+        published["publications"][0].get("headSha").is_none(),
+        "an abbreviated head nobody can expand is not recorded: {published}"
+    );
     assert_eq!(
         published["syncTargets"][0]["webUrl"],
         Value::String(hosted_url.to_string())
@@ -653,6 +679,15 @@ fn handle_fake_bitbucket_request(
                 format!("{{\"values\":[{{\"key\":\"ci\",\"state\":\"{state}\"}}]}}"),
             )
         }
+        ("GET", ["repositories", "acme", "backend", "commit", sha]) => {
+            match fs::read_to_string(dir.join(format!("commit-{sha}"))) {
+                Ok(full) => (200, serde_json::json!({ "hash": full.trim() }).to_string()),
+                Err(_) => (
+                    404,
+                    format!("{{\"error\":{{\"message\":\"No commit {sha}\"}}}}"),
+                ),
+            }
+        }
         ("GET", ["repositories", "acme", "backend", "commit", _, "statuses", "build"]) => {
             (200, "{\"values\":[]}".to_string())
         }
@@ -718,4 +753,91 @@ fn configure_landing_fixture(
         [merged.trim(), base.trim(), head.trim()]
     );
     merged.trim().to_owned()
+}
+
+#[test]
+fn environment_token_child() {
+    let Ok(expected) = std::env::var("ENVIRONMENT_TOKEN_CHILD") else {
+        return;
+    };
+    let target = PrTarget::checkout(std::env::current_dir().unwrap());
+    let options = knit::providers::bitbucket::environment_token_options(&target).unwrap();
+    assert_eq!(
+        options.as_deref(),
+        (!expected.is_empty()).then_some(expected.as_str())
+    );
+}
+
+#[test]
+fn only_an_unsaved_environment_token_is_reported() {
+    let root = unique_temp_dir();
+    let repo = root.join("backend");
+    common::init_repo(&repo, "backend");
+    git(
+        &repo,
+        [
+            "remote",
+            "add",
+            "origin",
+            "https://bitbucket.org/acme/backend.git",
+        ],
+    );
+    let home = root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let child = |expected: &str| {
+        let mut command = common::hermetic(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "environment_token_child", "--nocapture"])
+            .current_dir(&repo)
+            .env("KNIT_HOME", &home);
+        common::scrub_ambient_forge_env(&mut command);
+        command
+            .env("KNIT_BITBUCKET_ACCESS_TOKEN", "environment-token")
+            .env("ENVIRONMENT_TOKEN_CHILD", expected);
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    child("--token-type access_token");
+
+    let mut add = common::hermetic(env!("CARGO_BIN_EXE_knit"));
+    add.args([
+        "auth",
+        "add",
+        "bitbucket",
+        "--provider",
+        "bitbucket",
+        "--token-type",
+        "access_token",
+        "--token-stdin",
+    ])
+    .current_dir(&root)
+    .env("KNIT_HOME", &home)
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+    let mut process = add.spawn().unwrap();
+    {
+        use std::io::Write as _;
+        process
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"saved-token")
+            .unwrap();
+    }
+    let output = process.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    child("");
+    fs::remove_dir_all(root).unwrap();
 }

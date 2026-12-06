@@ -558,6 +558,11 @@ pub fn publication_for_repo<'a>(
         .find(|publication| publication.repo_id == repo_id && is_review_kind(&publication.kind))
 }
 
+/// Whether `sha` is a full commit id: 40 (SHA-1) or 64 (SHA-256) lowercase hex characters.
+pub fn is_full_commit_id(sha: &str) -> bool {
+    matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Insert or update the recorded review publication for a repo. Returns
 /// whether the bundle actually changed: a refresh that reports exactly the
 /// recorded review leaves the artifact untouched (including its timestamps),
@@ -585,6 +590,7 @@ pub fn upsert_publication(
             .unwrap_or_default(),
         state: pr.state.clone().unwrap_or_else(|| "UNKNOWN".to_string()),
         title: pr.title.clone(),
+        head_sha: pr.head_ref_oid.clone().filter(|sha| is_full_commit_id(sha)),
         author: pr.author.clone().and_then(clean_author),
         applied: None,
         gates: None,
@@ -603,6 +609,9 @@ pub fn upsert_publication(
         if entry.author.is_none() && existing.number == entry.number {
             entry.author = existing.author.clone();
         }
+        if entry.head_sha.is_none() && existing.number == entry.number {
+            entry.head_sha = existing.head_sha.clone();
+        }
         if existing.number == entry.number {
             entry.applied = existing.applied.clone();
             entry.gates = existing.gates.clone();
@@ -616,6 +625,7 @@ pub fn upsert_publication(
             && existing.head_branch == entry.head_branch
             && existing.state == entry.state
             && existing.title == entry.title
+            && existing.head_sha == entry.head_sha
             && existing.author == entry.author;
         if unchanged {
             return false;
@@ -1634,6 +1644,93 @@ mod tests {
         let json = serde_json::to_value(&bundle.publications[0]).unwrap();
         assert_eq!(json["author"]["login"], "dana");
         assert_eq!(json["author"]["avatarUrl"], "https://github.com/dana.png");
+    }
+
+    #[test]
+    fn publication_records_the_head_commit_and_keeps_it_when_a_refresh_omits_it() {
+        let (mut bundle, repo) = publication_bundle();
+        let forge = github::GitHub;
+        let with_head = |head: Option<&str>| {
+            let mut pr = pr_with_author(None);
+            pr.head_ref_oid = head.map(str::to_string);
+            pr
+        };
+
+        assert!(upsert_publication(
+            &mut bundle,
+            &repo,
+            &forge,
+            &with_head(Some(""))
+        ));
+        assert_eq!(bundle.publications[0].head_sha, None);
+        let json = serde_json::to_value(&bundle.publications[0]).unwrap();
+        assert!(
+            json.get("headSha").is_none(),
+            "unknown heads are not written"
+        );
+
+        assert!(upsert_publication(
+            &mut bundle,
+            &repo,
+            &forge,
+            &with_head(Some("1111111111111111111111111111111111111111"))
+        ));
+        assert!(!upsert_publication(
+            &mut bundle,
+            &repo,
+            &forge,
+            &with_head(None)
+        ));
+        assert_eq!(
+            bundle.publications[0].head_sha.as_deref(),
+            Some("1111111111111111111111111111111111111111")
+        );
+
+        assert!(upsert_publication(
+            &mut bundle,
+            &repo,
+            &forge,
+            &with_head(Some("2222222222222222222222222222222222222222"))
+        ));
+        let json = serde_json::to_value(&bundle.publications[0]).unwrap();
+        assert_eq!(json["headSha"], "2222222222222222222222222222222222222222");
+    }
+
+    #[test]
+    fn only_full_lowercase_commit_ids_are_recorded_as_the_review_head() {
+        let sha1 = "0123456789abcdef0123456789abcdef01234567";
+        let sha256 = "0123456789abcdef".repeat(4);
+        assert!(is_full_commit_id(sha1));
+        assert!(is_full_commit_id(&sha256));
+        for invalid in [
+            "",
+            "deadbeefcafe",
+            &sha1[..39],
+            &format!("{sha1}0"),
+            &sha1.to_uppercase(),
+            &format!(" {}", &sha1[1..]),
+            "g123456789abcdef0123456789abcdef01234567",
+        ] {
+            assert!(!is_full_commit_id(invalid), "{invalid:?}");
+        }
+
+        let (mut bundle, repo) = publication_bundle();
+        let forge = github::GitHub;
+        let with_head = |head: &str| {
+            let mut pr = pr_with_author(None);
+            pr.head_ref_oid = Some(head.to_string());
+            pr
+        };
+        upsert_publication(&mut bundle, &repo, &forge, &with_head(sha1));
+        for invalid in ["deadbeefcafe", "not a commit", &sha1.to_uppercase()] {
+            upsert_publication(&mut bundle, &repo, &forge, &with_head(invalid));
+            assert_eq!(bundle.publications[0].head_sha.as_deref(), Some(sha1));
+        }
+        upsert_publication(&mut bundle, &repo, &forge, &with_head(&sha256));
+        assert_eq!(
+            bundle.publications[0].head_sha.as_deref(),
+            Some(sha256.as_str())
+        );
     }
 
     fn credential(provider: &str, host: &str, token: &str) -> crate::auth::ResolvedCredential {

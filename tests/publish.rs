@@ -1964,3 +1964,36 @@ fn artifact_publish_writes_the_reviews_it_opened_before_failing() {
 
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn publish_records_the_review_head_commit_and_sync_follows_a_new_push() {
+    let root = unique_temp_dir();
+    let (workspace, feature) = one_repo_ready_to_publish(&root);
+    let fake_gh_dir = root.join("fake-gh");
+    let fake_bin = root.join("fake-bin");
+    write_fake_gh(&fake_bin, &fake_gh_dir);
+
+    let first = git(&feature, ["rev-parse", "HEAD"]).trim().to_string();
+    fs::write(fake_gh_dir.join("head-backend"), &first).unwrap();
+    knit_with_fake_gh(&workspace, ["publish", "create"], &fake_bin, &fake_gh_dir);
+    let bundle = read_bundle(&workspace);
+    assert_eq!(
+        bundle["publications"][0]["headSha"].as_str(),
+        Some(first.as_str())
+    );
+
+    append_line(&feature.join("app.txt"), "second change");
+    knit(&workspace, ["commit", "--all", "-m", "Second change"]);
+    knit_with_fake_gh(&workspace, ["push", "--no-remote"], &fake_bin, &fake_gh_dir);
+    let second = git(&feature, ["rev-parse", "HEAD"]).trim().to_string();
+    assert_ne!(first, second);
+    fs::write(fake_gh_dir.join("head-backend"), &second).unwrap();
+    knit_with_fake_gh(&workspace, ["publish", "sync"], &fake_bin, &fake_gh_dir);
+    let bundle = read_bundle(&workspace);
+    assert_eq!(
+        bundle["publications"][0]["headSha"].as_str(),
+        Some(second.as_str())
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}

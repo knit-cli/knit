@@ -317,6 +317,7 @@ mod tests {
                 head_branch: "knit/sample".to_string(),
                 state: "OPEN".to_string(),
                 title: None,
+                head_sha: None,
                 author: None,
                 applied: None,
                 gates: gates.as_ref().map(|(items, at)| ReviewGates {
