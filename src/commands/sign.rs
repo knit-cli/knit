@@ -185,6 +185,7 @@ pub fn sign_bundle_commits(
                     false,
                     crate::commands::push::PushForce::WithLease,
                     true,
+                    &[],
                 ) {
                     println!(
                         "{} {error:#}",

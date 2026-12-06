@@ -168,15 +168,20 @@ fn fetch_runs_at_most_five_git_processes_per_repository() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Like [`three_repo_bundle`], with each repository's bare `origin` added
+/// before the project records it, and one recorded commit in each checkout.
 #[cfg(unix)]
-#[test]
-fn push_runs_at_most_nineteen_git_processes_per_repository_and_fewer_when_nothing_is_new() {
-    let root = unique_temp_dir();
-    let (workspace, sources) = three_repo_bundle(&root);
-    for (id, source) in REPOS.iter().zip(&sources) {
+fn three_repo_bundle_with_origins(root: &Path) -> (PathBuf, Vec<PathBuf>) {
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["init", "demo"]);
+    let mut sources = Vec::new();
+    for id in REPOS {
+        let source = root.join(id);
+        init_repo(&source, id);
         let bare = root.join(format!("{id}.git"));
         git(
-            &root,
+            root,
             [
                 "clone",
                 "--bare",
@@ -185,22 +190,61 @@ fn push_runs_at_most_nineteen_git_processes_per_repository_and_fewer_when_nothin
                 bare.to_str().unwrap(),
             ],
         );
-        git(source, ["remote", "add", "origin", bare.to_str().unwrap()]);
+        git(&source, ["remote", "add", "origin", bare.to_str().unwrap()]);
+        knit(&workspace, ["project", "add", id, source.to_str().unwrap()]);
+        sources.push(source);
+    }
+    knit(&workspace, ["bundle", "feat"]);
+    for id in REPOS {
         append_line(&worktree(&workspace, id).join("app.txt"), "change");
     }
     knit(
         &workspace,
         ["--bundle", "feat", "commit", "--all", "-m", "Change"],
     );
+    (workspace, sources)
+}
+
+/// Run `knit` with `args` under [`logging_git`]; returns its output and the
+/// git processes it started.
+#[cfg(unix)]
+fn logged_knit(
+    workspace: &Path,
+    path: &std::ffi::OsStr,
+    log: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> (String, String) {
+    fs::write(log, "").unwrap();
+    let mut command = knit_command(workspace, args, env);
+    command.env("PATH", path);
+    let (ok, output) = run(command);
+    assert!(ok, "{output}");
+    (output, fs::read_to_string(log).unwrap_or_default())
+}
+
+#[cfg(unix)]
+fn count_lines(calls: &str, prefix: &str) -> usize {
+    calls
+        .lines()
+        .filter(|line| line.starts_with(prefix))
+        .count()
+}
+
+#[cfg(unix)]
+#[test]
+fn push_runs_at_most_fourteen_git_processes_per_repository_and_fewer_when_nothing_is_new() {
+    let root = unique_temp_dir();
+    let (workspace, sources) = three_repo_bundle_with_origins(&root);
     let (path, log) = logging_git(&root);
     let push = || {
-        fs::write(&log, "").unwrap();
-        let mut command =
-            knit_command(&workspace, ["--bundle", "feat", "push", "--no-remote"], &[]);
-        command.env("PATH", &path);
-        let (ok, output) = run(command);
-        assert!(ok, "{output}");
-        let calls = fs::read_to_string(&log).unwrap_or_default();
+        let (output, calls) = logged_knit(
+            &workspace,
+            &path,
+            &log,
+            &["--bundle", "feat", "push", "--no-remote"],
+            &[],
+        );
         for id in REPOS {
             assert!(output.contains(&format!("{id}: pushed")), "{output}");
         }
@@ -208,23 +252,32 @@ fn push_runs_at_most_nineteen_git_processes_per_repository_and_fewer_when_nothin
     };
 
     let first = push();
+    assert_eq!(count_lines(&first, "push"), REPOS.len(), "{first}");
+    // Base and feature branch live at one URL: one listing asks for both.
     assert_eq!(
         first
             .lines()
-            .filter(|line| line.starts_with("push"))
+            .filter(|line| line.contains("ls-remote")
+                && line.contains("refs/heads/main")
+                && line.contains("refs/heads/knit/feat"))
             .count(),
         REPOS.len(),
         "{first}"
     );
+    assert_eq!(
+        count_lines(&first, "rev-parse HEAD"),
+        REPOS.len(),
+        "{first}"
+    );
     assert!(
-        first.lines().count() <= 19 * REPOS.len(),
+        first.lines().count() <= 14 * REPOS.len(),
         "the first knit push ran {} git processes for {} repositories:\n{first}",
         first.lines().count(),
         REPOS.len()
     );
     let again = push();
     assert!(
-        again.lines().count() <= 13 * REPOS.len(),
+        again.lines().count() <= 7 * REPOS.len(),
         "a knit push with nothing new ran {} git processes for {} repositories:\n{again}",
         again.lines().count(),
         REPOS.len()
@@ -236,6 +289,191 @@ fn push_runs_at_most_nineteen_git_processes_per_repository_and_fewer_when_nothin
             git(source, ["rev-parse", "refs/heads/knit/feat"])
         );
     }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn push_with_a_sync_remote_checks_no_branch_it_just_pushed() {
+    let root = unique_temp_dir();
+    let (workspace, sources) = three_repo_bundle_with_origins(&root);
+    let hosted = root.join("hosted");
+    let base = spawn_fake_remote_push_api(&hosted);
+    knit(&workspace, ["remote", "add", "hosted", &base]);
+    let (path, log) = logging_git(&root);
+    let env = [("KNIT_REMOTE_TOKEN", "synthetic-token")];
+    let args = ["--bundle", "feat", "push"];
+
+    let (output, first) = logged_knit(&workspace, &path, &log, &args, &env);
+    assert!(hosted.join("artifact-feat.states").exists(), "{output}");
+    assert_eq!(count_lines(&first, "push"), REPOS.len(), "{first}");
+    assert_eq!(
+        first
+            .lines()
+            .filter(|line| line.contains("ls-remote"))
+            .count(),
+        REPOS.len(),
+        "{first}"
+    );
+    assert!(
+        first.lines().count() <= 18 * REPOS.len(),
+        "the first knit push with a sync remote ran {} git processes for {} repositories:\n{first}",
+        first.lines().count(),
+        REPOS.len()
+    );
+    let (output, again) = logged_knit(&workspace, &path, &log, &args, &env);
+    assert!(!output.contains("not synced"), "{output}");
+    assert_eq!(count_lines(&again, "push"), 0, "{again}");
+    assert!(
+        again.lines().count() <= 11 * REPOS.len(),
+        "a knit push with a sync remote and nothing new ran {} git processes for {} repositories:\n{again}",
+        again.lines().count(),
+        REPOS.len()
+    );
+    for (id, source) in REPOS.iter().zip(&sources) {
+        let bare = root.join(format!("{id}.git"));
+        assert_eq!(
+            git(&bare, ["rev-parse", "refs/heads/knit/feat"]),
+            git(source, ["rev-parse", "refs/heads/knit/feat"])
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn push_with_a_sync_remote_still_checks_the_branches_it_did_not_push() {
+    let root = unique_temp_dir();
+    let (workspace, sources) = three_repo_bundle_with_origins(&root);
+    let hosted = root.join("hosted");
+    let base = spawn_fake_remote_push_api(&hosted);
+    knit(&workspace, ["remote", "add", "hosted", &base]);
+    let (path, log) = logging_git(&root);
+
+    let (output, calls) = logged_knit(
+        &workspace,
+        &path,
+        &log,
+        &["--bundle", "feat", "push", "alpha"],
+        &[("KNIT_REMOTE_TOKEN", "synthetic-token")],
+    );
+
+    // The sync step checked the two branches this push left alone, found
+    // them missing on origin and pushed them. alpha's was listed once, before
+    // its push, and not checked again.
+    for id in ["beta", "gamma"] {
+        assert!(
+            output.contains(&format!("{id}: pushed origin/knit/feat")),
+            "{output}"
+        );
+    }
+    assert!(hosted.join("artifact-feat.states").exists(), "{output}");
+    assert_eq!(
+        count_lines(
+            &calls,
+            "-c core.askPass= ls-remote origin refs/heads/knit/feat"
+        ),
+        2,
+        "{calls}"
+    );
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.contains("ls-remote") && line.contains("alpha.git"))
+            .count(),
+        1,
+        "{calls}"
+    );
+    for (id, source) in REPOS.iter().zip(&sources) {
+        let bare = root.join(format!("{id}.git"));
+        assert_eq!(
+            git(&bare, ["rev-parse", "refs/heads/knit/feat"]),
+            git(source, ["rev-parse", "refs/heads/knit/feat"])
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// The base branch is read from the fetch URL and the feature branch from the
+/// push URL, each by its own name: one listing when both are one URL, two when
+/// they differ, and a ref missing on the remote reads as missing.
+#[cfg(unix)]
+#[test]
+fn push_lists_base_and_feature_branch_once_per_url() {
+    let root = unique_temp_dir();
+    let (workspace, sources) = three_repo_bundle_with_origins(&root);
+    // beta pushes somewhere other than where it fetches from.
+    let beta_push = root.join("beta-push.git");
+    git(
+        &root,
+        [
+            "clone",
+            "--bare",
+            "-q",
+            root.join("beta.git").to_str().unwrap(),
+            beta_push.to_str().unwrap(),
+        ],
+    );
+    git(
+        &sources[1],
+        [
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            beta_push.to_str().unwrap(),
+        ],
+    );
+    // gamma's remote has no base branch, only the feature branch once pushed.
+    git(
+        &root.join("gamma.git"),
+        ["symbolic-ref", "HEAD", "refs/heads/knit/feat"],
+    );
+    git(
+        &root.join("gamma.git"),
+        ["update-ref", "-d", "refs/heads/main"],
+    );
+    let (path, log) = logging_git(&root);
+    let args = ["--bundle", "feat", "push", "--no-remote"];
+
+    let (output, first) = logged_knit(&workspace, &path, &log, &args, &[]);
+    for id in REPOS {
+        assert!(output.contains(&format!("{id}: pushed")), "{output}");
+    }
+    let listings = |calls: &str, url: &Path| -> Vec<String> {
+        let url = url.to_str().unwrap().to_string();
+        calls
+            .lines()
+            .filter(|line| line.contains("ls-remote") && line.contains(&format!("{url} ")))
+            .map(|line| line.split_once(&url).unwrap().1.trim().to_string())
+            .collect()
+    };
+    let both = "refs/heads/main refs/heads/main^{} refs/heads/knit/feat refs/heads/knit/feat^{}";
+    assert_eq!(listings(&first, &root.join("alpha.git")), [both], "{first}");
+    assert_eq!(
+        listings(&first, &root.join("beta.git")),
+        ["refs/heads/main refs/heads/main^{}"],
+        "{first}"
+    );
+    assert_eq!(
+        listings(&first, &beta_push),
+        ["refs/heads/knit/feat refs/heads/knit/feat^{}"],
+        "{first}"
+    );
+    assert_eq!(listings(&first, &root.join("gamma.git")), [both], "{first}");
+    assert!(!git_success(
+        &root.join("beta.git"),
+        ["rev-parse", "--verify", "refs/heads/knit/feat"]
+    ));
+    assert_eq!(
+        git(&beta_push, ["rev-parse", "refs/heads/knit/feat"]),
+        git(&sources[1], ["rev-parse", "refs/heads/knit/feat"])
+    );
+
+    // Nothing new: every feature tip was read right, so nothing is pushed,
+    // including on gamma, whose listing has no base branch.
+    let (_, again) = logged_knit(&workspace, &path, &log, &args, &[]);
+    assert_eq!(count_lines(&again, "push"), 0, "{again}");
     fs::remove_dir_all(root).unwrap();
 }
 

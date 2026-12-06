@@ -66,9 +66,20 @@ pub fn ensure_checkouts_not_behind(
     active: &ActiveBundle,
     repo_ids: Option<&[String]>,
 ) -> Result<()> {
-    let behind: Vec<String> = detect_behind_checkouts(active)?
+    ensure_checkouts_not_behind_at(active, repo_ids, &BTreeMap::new())
+}
+
+/// [`ensure_checkouts_not_behind`] for a caller that already read some
+/// checkouts' HEAD in this command: `heads` maps repo id to that commit.
+pub fn ensure_checkouts_not_behind_at(
+    active: &ActiveBundle,
+    repo_ids: Option<&[String]>,
+    heads: &BTreeMap<String, String>,
+) -> Result<()> {
+    let heads = checkout_heads(active, repo_ids, heads)?;
+    let behind: Vec<String> = ledger_drift_for_heads(active, &heads)?
+        .behind
         .iter()
-        .filter(|behind| repo_ids.is_none_or(|ids| ids.contains(&behind.repo_id)))
         .map(|behind| format!("{}: {}", behind.repo_id, behind_note(behind)))
         .collect();
     if !behind.is_empty() {
@@ -81,13 +92,32 @@ pub fn ensure_checkouts_not_behind(
 }
 
 pub fn detect_ledger_drift(active: &ActiveBundle) -> Result<LedgerDrift> {
+    let heads = checkout_heads(active, None, &BTreeMap::new())?;
+    ledger_drift_for_heads(active, &heads)
+}
+
+/// HEAD of each checkout in the bundle's repo order, for
+/// [`ledger_drift_for_heads`]. Only the repositories in `repo_ids` are read,
+/// and a HEAD found in `known` is not read again. `None` for a repo left out,
+/// one without a checkout, and one where a rebase stopped.
+fn checkout_heads(
+    active: &ActiveBundle,
+    repo_ids: Option<&[String]>,
+    known: &BTreeMap<String, String>,
+) -> Result<Vec<Option<String>>> {
     let checkouts: Vec<(&RepoEntry, Option<PathBuf>)> = active
         .bundle
         .repos
         .iter()
-        .map(|repo| (repo, repo_worktree_dir(active, repo)))
+        .map(|repo| {
+            let selected = repo_ids.is_none_or(|ids| ids.contains(&repo.id));
+            (
+                repo,
+                selected.then(|| repo_worktree_dir(active, repo)).flatten(),
+            )
+        })
         .collect();
-    let heads = crate::parallel::fan_out(
+    crate::parallel::fan_out(
         &checkouts,
         crate::parallel::local_jobs()?,
         |(repo, _)| repo.id.clone(),
@@ -98,6 +128,9 @@ pub fn detect_ledger_drift(active: &ActiveBundle) -> Result<LedgerDrift> {
             if rebase_in_progress(dir)? {
                 return Ok(None);
             }
+            if let Some(head) = known.get(&repo.id) {
+                return Ok(Some(head.clone()));
+            }
             rev_parse(dir, "HEAD")
                 .map(Some)
                 .with_context(|| format!("{}: failed to read worktree HEAD", repo.id))
@@ -105,8 +138,7 @@ pub fn detect_ledger_drift(active: &ActiveBundle) -> Result<LedgerDrift> {
         |_, _| {},
     )
     .into_iter()
-    .collect::<Result<Vec<_>>>()?;
-    ledger_drift_for_heads(active, &heads)
+    .collect()
 }
 
 /// Drift of each checkout whose HEAD is already known. `heads` follows the
@@ -398,15 +430,35 @@ pub fn sync_observed_changes_for_repo_ids(
     active: &mut ActiveBundle,
     repo_ids: Option<&[String]>,
 ) -> Result<Vec<RepoChange>> {
-    Ok(sync_observed_changes_and_behind(active, repo_ids)?.0)
+    sync_observed_changes_at(active, repo_ids, &BTreeMap::new())
+}
+
+/// [`sync_observed_changes_for_repo_ids`] for a caller that already read some
+/// checkouts' HEAD in this command and changed none of them since: `heads`
+/// maps repo id to that commit.
+pub fn sync_observed_changes_at(
+    active: &mut ActiveBundle,
+    repo_ids: Option<&[String]>,
+    heads: &BTreeMap<String, String>,
+) -> Result<Vec<RepoChange>> {
+    Ok(observe(active, repo_ids, heads)?.0)
 }
 
 /// Record unrecorded work like [`sync_observed_changes_for_repo_ids`], and
 /// return the checkouts that are behind their recorded head from the same
-/// reading, so a caller does not read every checkout twice.
+/// reading, so a caller does not read every checkout twice. With `repo_ids`,
+/// only those repositories are read.
 pub fn sync_observed_changes_and_behind(
     active: &mut ActiveBundle,
     repo_ids: Option<&[String]>,
+) -> Result<(Vec<RepoChange>, Vec<BehindCheckout>)> {
+    observe(active, repo_ids, &BTreeMap::new())
+}
+
+fn observe(
+    active: &mut ActiveBundle,
+    repo_ids: Option<&[String]>,
+    heads: &BTreeMap<String, String>,
 ) -> Result<(Vec<RepoChange>, Vec<BehindCheckout>)> {
     // A multi-repository command can have completed some Git rebases while
     // others are still pending. Its recovery record owns the entire ledger.
@@ -425,17 +477,11 @@ pub fn sync_observed_changes_and_behind(
             }
         }
     }
+    let heads = checkout_heads(active, repo_ids, heads)?;
     let LedgerDrift {
         unrecorded: changes,
         behind,
-    } = detect_ledger_drift(active)?;
-    let changes = match repo_ids {
-        Some(repo_ids) => changes
-            .into_iter()
-            .filter(|change| repo_ids.iter().any(|repo_id| repo_id == &change.repo_id))
-            .collect::<Vec<_>>(),
-        None => changes,
-    };
+    } = ledger_drift_for_heads(active, &heads)?;
     if changes.is_empty() {
         return Ok((changes, behind));
     }

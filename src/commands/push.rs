@@ -88,18 +88,12 @@ pub fn push_repos(
     }
 
     let indexes = resolve_repo_indexes(&active, selectors, all)?;
-    // Before anything is pushed: a checkout that is behind the ledger would
-    // publish an older head. Git rejects that as a non-fast-forward, but a
-    // forced push replaces commits made elsewhere, on origin and then, with
-    // the ledger that follows, on the sync remote.
     let selected: Vec<String> = indexes
         .iter()
         .map(|&index| active.bundle.repos[index].id.clone())
         .collect();
-    crate::tracking::ensure_checkouts_not_behind(&active, Some(&selected))?;
     let limit = crate::parallel::git_jobs()?;
-    let mut checkouts = Vec::new();
-    for read in crate::parallel::fan_out(
+    let reads = crate::parallel::fan_out(
         &indexes,
         limit,
         |&index| active.bundle.repos[index].id.clone(),
@@ -109,7 +103,23 @@ pub fn push_repos(
                 .transpose()
         },
         |_, _| {},
-    ) {
+    );
+    // Pushing moves no HEAD, so these stay true for the whole command.
+    let heads: BTreeMap<String, String> = indexes
+        .iter()
+        .zip(&reads)
+        .filter_map(|(&index, read)| {
+            let head = read.as_ref().ok()?.as_ref()?.0.head.clone()?;
+            Some((active.bundle.repos[index].id.clone(), head))
+        })
+        .collect();
+    // Before anything is pushed: a checkout that is behind the ledger would
+    // publish an older head. Git rejects that as a non-fast-forward, but a
+    // forced push replaces commits made elsewhere, on origin and then, with
+    // the ledger that follows, on the sync remote.
+    crate::tracking::ensure_checkouts_not_behind_at(&active, Some(&selected), &heads)?;
+    let mut checkouts = Vec::new();
+    for read in reads {
         checkouts.push(read?);
     }
     let mut discovered = false;
@@ -223,12 +233,7 @@ pub fn push_repos(
     // A successful push may publish commits authored or rewritten outside
     // Knit. Record those heads before uploading the bundle artifact, so its
     // ledger and contribution identity describe the branches just published.
-    let repo_ids: Vec<String> = indexes
-        .iter()
-        .map(|&index| active.bundle.repos[index].id.clone())
-        .collect();
-    let changes =
-        crate::tracking::sync_observed_changes_for_repo_ids(&mut active, Some(&repo_ids))?;
+    let changes = crate::tracking::sync_observed_changes_at(&mut active, Some(&selected), &heads)?;
     if !changes.is_empty() {
         save_active_bundle(&active)?;
     }
@@ -246,6 +251,7 @@ pub fn push_repos(
         no_remote,
         force,
         !no_history,
+        &selected,
     )?;
 
     Ok(())
@@ -612,11 +618,14 @@ impl OriginHeads {
 ///
 /// Returns one human-readable line per branch that was actually pushed, in
 /// the same shape as `knit push` output, so callers can print them. Branch
-/// tips found in `origin` are not asked for again.
+/// tips found in `origin` are not asked for again, and neither are the
+/// branches of the repositories in `pushed`, which the calling command just
+/// pushed from their checkouts.
 pub(crate) fn ensure_open_bundle_branches_on_origin(
     root: &Path,
     bundle: &ChangeGroup,
     origin: Option<&OriginHeads>,
+    pushed: &[String],
 ) -> Result<Vec<String>> {
     if !matches!(bundle.state, None | Some(BundleState::Open)) {
         return Ok(Vec::new());
@@ -624,8 +633,13 @@ pub(crate) fn ensure_open_bundle_branches_on_origin(
 
     ensure_no_pending_rewrite(root, bundle)?;
     crate::contribution::validate_bundle(bundle)?;
+    let repos: Vec<&RepoEntry> = bundle
+        .repos
+        .iter()
+        .filter(|repo| !pushed.contains(&repo.id))
+        .collect();
     let mut checkouts = Vec::new();
-    for repo in &bundle.repos {
+    for &repo in &repos {
         let checkout = match branch_push_dir(root, repo) {
             Some(cwd) => {
                 let remotes = CheckoutRemotes::read(&cwd)?;
@@ -643,7 +657,7 @@ pub(crate) fn ensure_open_bundle_branches_on_origin(
         checkouts.push(checkout);
     }
     let mut pending = Vec::new();
-    for (repo, checkout) in bundle.repos.iter().zip(checkouts) {
+    for (repo, checkout) in repos.into_iter().zip(checkouts) {
         // No git remote recorded: the branch/artifact coupling cannot apply.
         let Some(remote_url) = crate::contribution::source(repo) else {
             continue;
