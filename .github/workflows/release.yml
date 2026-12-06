@@ -90,6 +90,14 @@ jobs:
       - uses: taiki-e/create-gh-release-action@v1
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+      # Once, here: five matrix jobs editing the same release at the same
+      # moment made one of them fail with "release not found".
+      - name: Mark as pre-release
+        if: contains(github.ref_name, '-')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: gh release edit "$RELEASE_TAG" --prerelease
 
   upload-assets:
     needs: create-release
@@ -169,13 +177,6 @@ jobs:
         run: >-
           python3 scripts/release_assets.py publish --repo "$GITHUB_REPOSITORY"
           --tag "$RELEASE_TAG" --target "$RELEASE_TARGET"
-      - name: Mark as pre-release
-        if: contains(github.ref_name, '-')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        shell: bash
-        run: gh release edit "$RELEASE_TAG" --prerelease
 
   # Repackage the just-uploaded raw binaries into Homebrew bottles, publish
   # them plus the complete generated formula to this release, verify the
