@@ -5,7 +5,8 @@
 use super::bundle_primary_provider;
 use crate::checkout::checkout_dir;
 use crate::git::{
-    commit_details, current_branch, git_output, is_ancestor, ref_commit_sha, rev_list, rev_parse,
+    commit_details, current_branch, git_output, is_ancestor, ref_commit_sha, rev_list_first_parent,
+    rev_parse,
 };
 use crate::ids::{node_id, short_sha};
 use crate::model::{BundleNode, Movement, RepoChange};
@@ -364,8 +365,8 @@ fn advanced_change(
             short_sha(&after_sha)
         );
     }
-    let commits =
-        rev_list(cwd, &before_sha, &after_sha).context("failed to list update commits")?;
+    let commits = rev_list_first_parent(cwd, &before_sha, &after_sha)
+        .context("failed to list update commits")?;
     Ok(RepoChange {
         base_before_sha: None,
         base_after_sha: None,

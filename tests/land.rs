@@ -1407,7 +1407,8 @@ fn land_update_merges_base_and_records_explicit_node() {
     assert!(log.contains("updated from base"));
     let show = knit(&workspace, ["show", "HEAD"]);
     assert!(show.contains("land.update"));
-    assert!(show.contains("Base branch update"));
+    assert!(show.contains("Merge commit"), "{show}");
+    assert!(!show.contains("Base branch update"), "{show}");
 
     fs::remove_dir_all(root).unwrap();
 }
@@ -1556,6 +1557,29 @@ fn sync_records_the_base_a_hand_merge_brought_in() {
         stat.contains("app.txt") && !stat.contains("base.txt"),
         "{stat}"
     );
+
+    fs::remove_dir_all(f.root).unwrap();
+}
+
+#[test]
+fn land_update_records_only_the_merge_commit_as_bundle_work() {
+    let f = published_bundle_with_moved_base();
+    knit_with_fake_gh(
+        &f.workspace,
+        ["land", "update"],
+        &f.fake_bin,
+        &f.fake_gh_dir,
+    );
+
+    let merge = git(&f.feature, ["rev-parse", "HEAD"]).trim().to_owned();
+    let bundle = read_bundle(&f.workspace);
+    let latest = bundle["nodes"].as_array().unwrap().last().unwrap();
+    assert_eq!(latest["type"].as_str(), Some("land.update"));
+    assert_eq!(latest["repoChanges"][0]["commits"], json!([merge]));
+
+    let log = knit(&f.workspace, ["log"]);
+    assert!(log.contains(&merge[..7]), "{log}");
+    assert!(!log.contains(&f.moved_base[..7]), "{log}");
 
     fs::remove_dir_all(f.root).unwrap();
 }
