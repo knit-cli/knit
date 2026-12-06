@@ -616,7 +616,10 @@ fn observe(
             .or(merge_base(&path, &old_head, &change.after_sha)?)
             .context("rewrite has no recorded or common base")?;
         let new_base = if change.movement == Movement::Diverged {
-            observed_base(&path, repo, &old_base, &change.after_sha)?
+            match observed_base(&path, repo, &old_base, &change.after_sha)? {
+                (contained, newest) if newest != contained => newest,
+                _ => old_base.clone(),
+            }
         } else {
             old_base.clone()
         };
@@ -689,11 +692,20 @@ fn observe(
             }
         }
     }
-    let ordinary: Vec<_> = changes
+    let mut ordinary: Vec<_> = changes
         .iter()
         .filter(|c| !rewrites.iter().any(|r| r.repo_id == c.repo_id))
         .cloned()
         .collect();
+    for change in &mut ordinary {
+        let Some(repo) = active.bundle.repos.iter().find(|r| r.id == change.repo_id) else {
+            continue;
+        };
+        if let Some(base) = merged_base(active, repo, change)? {
+            change.base_before_sha = repo.base_sha.clone();
+            change.base_after_sha = Some(base);
+        }
+    }
     if !ordinary.is_empty() {
         for change in &ordinary {
             if let Some(repo) = active
@@ -703,6 +715,9 @@ fn observe(
                 .find(|r| r.id == change.repo_id)
             {
                 repo.head_sha = Some(change.after_sha.clone());
+                if let Some(base) = &change.base_after_sha {
+                    repo.base_sha = Some(base.clone());
+                }
             }
         }
         // Preserve ordinary observation additions/drops, but active groups
@@ -1077,7 +1092,39 @@ fn rebase_in_progress(path: &Path) -> Result<bool> {
     crate::status::rebase_in_progress(path)
 }
 
-fn observed_base(path: &Path, repo: &RepoEntry, recorded: &str, head: &str) -> Result<String> {
+/// The base to record after an advance: a newer base commit a merge among the
+/// change's new commits brought in, as `knit land update` records it, or the
+/// fork point when the recorded base is a commit the branch lacks. Commits on
+/// the branch's own first-parent line are the bundle's work, never its base.
+fn merged_base(
+    active: &ActiveBundle,
+    repo: &RepoEntry,
+    change: &RepoChange,
+) -> Result<Option<String>> {
+    let (Movement::Advanced, Some(before), Some(recorded), Some(path)) = (
+        change.movement,
+        change.before_sha.as_deref(),
+        repo.base_sha.as_deref(),
+        repo_worktree_dir(active, repo),
+    ) else {
+        return Ok(None);
+    };
+    let (contained, candidate) = observed_base(&path, repo, recorded, &change.after_sha)?;
+    let merged_in = candidate != contained
+        && !is_ancestor(&path, &candidate, before)
+        && !rev_list_first_parent(&path, before, &change.after_sha)?.contains(&candidate);
+    let base = if merged_in { candidate } else { contained };
+    Ok((base != recorded).then_some(base))
+}
+
+/// The base `head` contains (the recorded one, or where `head` forked from a
+/// recorded base it lacks) and the newest cached base commit it contains.
+fn observed_base(
+    path: &Path,
+    repo: &RepoEntry,
+    recorded: &str,
+    head: &str,
+) -> Result<(String, String)> {
     let mut refs = vec![
         format!("refs/remotes/origin/{}", repo.base_branch),
         format!("refs/heads/{}", repo.base_branch),
@@ -1090,20 +1137,41 @@ fn observed_base(path: &Path, repo: &RepoEntry, recorded: &str, head: &str) -> R
             refs = vec![destination];
         }
     }
-    let mut newest = recorded.to_owned();
+    let mut candidates = Vec::new();
     for reference in refs {
         let Some(target) = crate::git::ref_commit_sha(path, &reference)? else {
             continue;
         };
-        let Some(candidate) = merge_base(path, head, &target)? else {
-            continue;
-        };
-        if candidate != recorded
-            && is_ancestor(path, recorded, &candidate)
-            && is_ancestor(path, &newest, &candidate)
-        {
-            newest = candidate;
+        if let Some(candidate) = merge_base(path, head, &target)? {
+            candidates.push(candidate);
         }
     }
-    Ok(newest)
+    let (newest, contains_recorded) = newest_descendant(path, recorded, &candidates);
+    if contains_recorded {
+        return Ok((recorded.to_owned(), newest));
+    }
+    let contained = crate::git::contained_base(path, recorded, head)?;
+    if contained == recorded {
+        return Ok((contained, newest));
+    }
+    let (newest, _) = newest_descendant(path, &contained, &candidates);
+    Ok((contained, newest))
+}
+
+/// The newest candidate descending from `base`, and whether any candidate (all
+/// ancestors of one head) shows that head contains `base`.
+fn newest_descendant(path: &Path, base: &str, candidates: &[String]) -> (String, bool) {
+    let mut newest = base.to_owned();
+    let mut contains_base = false;
+    for candidate in candidates {
+        if candidate == base {
+            contains_base = true;
+        } else if is_ancestor(path, base, candidate) {
+            contains_base = true;
+            if is_ancestor(path, &newest, candidate) {
+                newest = candidate.clone();
+            }
+        }
+    }
+    (newest, contains_base)
 }

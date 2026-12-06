@@ -4,6 +4,7 @@ pub(crate) mod gates;
 pub mod github;
 pub mod gitlab;
 
+use crate::ids::short_sha;
 use crate::model::{
     ChangeGroup, CheckRecord, ForgeAuthor, Gate, PublicationEntry, RepoEntry, ReviewChecks,
     ReviewGates,
@@ -150,6 +151,67 @@ fn settle_mergeability_within(
         pr = forge.view(target, selector)?;
     }
     Ok(pr)
+}
+
+/// How long Knit keeps re-reading a review whose host still shows the head
+/// from before Knit's push.
+pub const PUSHED_HEAD_WAIT_SECONDS: u32 = 30;
+const PUSHED_HEAD_RECHECK_MAX: u32 = 8;
+
+/// The host still showed an older head of the review when the wait ran out.
+#[derive(Debug)]
+pub struct PushedHeadNotShown(pub String);
+
+impl std::fmt::Display for PushedHeadNotShown {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PushedHeadNotShown {}
+
+/// Read a review Knit just pushed `pushed` to, re-reading while the host
+/// still shows an ancestor of it.
+pub fn view_pushed_head(
+    forge: &dyn Forge,
+    target: &PrTarget,
+    selector: &str,
+    label: &str,
+    pushed: &str,
+) -> Result<PullRequest> {
+    let step = crate::retry::base_delay()?;
+    let mut lookup = target.clone();
+    lookup.verify_head = false;
+    let mut waited = 0;
+    let mut delay = 1;
+    loop {
+        let pr = forge.view(&lookup, selector)?;
+        let shown = pr.head_ref_oid.clone().unwrap_or_default();
+        let behind = !shown.is_empty()
+            && shown.bytes().all(|b| b.is_ascii_hexdigit())
+            && shown != pushed
+            && crate::git::is_ancestor(&target.cwd, &shown, pushed);
+        if !behind {
+            if shown == pushed || !target.verify_head || target.contribution.is_none() {
+                return Ok(pr);
+            }
+            return forge.view(target, selector);
+        }
+        if waited >= PUSHED_HEAD_WAIT_SECONDS {
+            return Err(anyhow::Error::new(PushedHeadNotShown(format!(
+                "{label}: pushed {} to review {selector}, but after {PUSHED_HEAD_WAIT_SECONDS}s the host still shows {} as its head. The push succeeded; once the host shows {}, run `knit publish sync` to record the review.",
+                short_sha(pushed),
+                short_sha(&shown),
+                short_sha(pushed)
+            ))));
+        }
+        let pause = delay.min(PUSHED_HEAD_WAIT_SECONDS - waited);
+        if !step.is_zero() {
+            thread::sleep(step * pause);
+        }
+        waited += pause;
+        delay = (delay * 2).min(PUSHED_HEAD_RECHECK_MAX);
+    }
 }
 
 /// Knit could not read a review's checks, so the checks gate is open rather

@@ -120,9 +120,15 @@ pub(super) fn publish_repo_remote(
 
     let head = crate::contribution::head(repo, branch)?;
     if let Some(existing) = publication_for_repo(bundle, &repo.id) {
-        if let Some(status) =
-            reconcile_recorded_base(repo, forge.as_ref(), &target, existing, base_branch, renew)?
-        {
+        if let Some(status) = reconcile_recorded_base(
+            repo,
+            forge.as_ref(),
+            &target,
+            existing,
+            base_branch,
+            renew,
+            Some(pushed_sha),
+        )? {
             return Ok(PublishRemoteResult {
                 repo_index: job.repo_index,
                 repo_id: repo.id.clone(),
@@ -131,7 +137,13 @@ pub(super) fn publish_repo_remote(
         }
         if !renew {
             if target.contribution.is_some() {
-                forge.view(&target, &existing.url)?;
+                providers::view_pushed_head(
+                    forge.as_ref(),
+                    &target,
+                    &existing.url,
+                    &repo.id,
+                    pushed_sha,
+                )?;
             }
             return Ok(PublishRemoteResult {
                 repo_index: job.repo_index,
@@ -154,11 +166,22 @@ pub(super) fn publish_repo_remote(
     }
 
     let mut lookup = target.clone();
-    lookup.verify_head = !renew;
+    lookup.verify_head = false;
     if let Some(existing) = forge.find_existing(&lookup, &head, base_branch)? {
         if renew && review_is_terminal(&existing) {
             ensure_review_has_new_head(repo, &existing, Some(pushed_sha))?;
         } else {
+            let existing = if !renew && target.contribution.is_some() {
+                providers::view_pushed_head(
+                    forge.as_ref(),
+                    &target,
+                    &existing.url,
+                    &repo.id,
+                    pushed_sha,
+                )?
+            } else {
+                existing
+            };
             return Ok(PublishRemoteResult {
                 repo_index: job.repo_index,
                 repo_id: repo.id.clone(),
@@ -203,9 +226,15 @@ pub(super) fn publish_repo_remote_from_artifact(
 
     let head = crate::contribution::head(repo, branch)?;
     if let Some(existing) = publication_for_repo(bundle, &repo.id) {
-        if let Some(status) =
-            reconcile_recorded_base(repo, forge.as_ref(), &target, existing, base_branch, renew)?
-        {
+        if let Some(status) = reconcile_recorded_base(
+            repo,
+            forge.as_ref(),
+            &target,
+            existing,
+            base_branch,
+            renew,
+            None,
+        )? {
             return Ok(ArtifactPublishResult {
                 repo_index: job.repo_index,
                 repo_id: repo.id.clone(),
@@ -286,6 +315,7 @@ fn reconcile_recorded_base(
     existing: &crate::model::PublicationEntry,
     base_branch: &str,
     renew: bool,
+    pushed: Option<&str>,
 ) -> Result<Option<PublishStatus>> {
     if renew || existing.base_branch == base_branch {
         return Ok(None);
@@ -294,13 +324,16 @@ fn reconcile_recorded_base(
     if let Some(id) = &mut previous.contribution {
         id.base = existing.base_branch.clone();
     }
-    let current = forge
-        .view(&previous, &existing.url)
+    let read = |target: &PrTarget| match pushed {
+        Some(pushed) => providers::view_pushed_head(forge, target, &existing.url, &repo.id, pushed),
+        None => forge.view(target, &existing.url),
+    };
+    let current = read(&previous)
         .or_else(|error| {
-            if previous.contribution.is_none() {
+            if previous.contribution.is_none() || error.is::<providers::PushedHeadNotShown>() {
                 return Err(error);
             }
-            forge.view(target, &existing.url)
+            read(target)
         })
         .with_context(|| {
             format!(

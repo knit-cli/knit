@@ -496,11 +496,15 @@ fn start_selected(
             bail!("{}: finish the existing Git operation first", repo.id);
         }
         let old_head = rev_parse(&checkout, "HEAD")?;
-        let old_base = rev_parse(
+        let old_base = crate::git::contained_base(
             &checkout,
-            repo.base_sha
-                .as_deref()
-                .context("Missing recorded base SHA")?,
+            &rev_parse(
+                &checkout,
+                repo.base_sha
+                    .as_deref()
+                    .context("Missing recorded base SHA")?,
+            )?,
+            &old_head,
         )?;
         if squash && !is_ancestor(&checkout, &old_base, &old_head) {
             bail!(

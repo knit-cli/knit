@@ -1,5 +1,7 @@
 use crate::checkout::{checkout_dir, checkout_display_path};
-use crate::git::{current_branch, display_color_args, git_output, resolve_base_ref};
+use crate::git::{
+    contained_base, current_branch, display_color_args, git_output, resolve_base_ref,
+};
 use crate::ids::short_sha;
 use crate::model::{BundleState, RepoEntry};
 use crate::output as out;
@@ -155,7 +157,7 @@ fn render_repo_diff(
         let shown = show_committed_diff(&mut text, active, repo, stat, selected)?;
         return Ok(RenderedDiff { text, shown });
     };
-    let base = diff_base(repo, &checkout)?;
+    let base = contained_base(&checkout, &diff_base(repo, &checkout)?, "HEAD")?;
     let output = run_diff(&checkout, &base, stat)
         .with_context(|| format!("{}: failed to diff against {base}", repo.id))?;
 

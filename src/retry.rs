@@ -106,7 +106,7 @@ pub fn note(message: impl Into<String>) {
 
 /// Base backoff step. Tests set `KNIT_RETRY_BASE_MS=0` so a retry path can be
 /// exercised without waiting for it.
-fn base_delay() -> Result<Duration> {
+pub(crate) fn base_delay() -> Result<Duration> {
     Ok(Duration::from_millis(crate::parallel::env_number(
         "KNIT_RETRY_BASE_MS",
         1000,
