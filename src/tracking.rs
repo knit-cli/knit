@@ -535,11 +535,20 @@ pub fn sync_observed_changes_and_behind(
             }
         }
     }
-    let ordinary: Vec<_> = changes
+    let mut ordinary: Vec<_> = changes
         .iter()
         .filter(|c| !rewrites.iter().any(|r| r.repo_id == c.repo_id))
         .cloned()
         .collect();
+    for change in &mut ordinary {
+        let Some(repo) = active.bundle.repos.iter().find(|r| r.id == change.repo_id) else {
+            continue;
+        };
+        if let Some(base) = merged_base(active, repo, change)? {
+            change.base_before_sha = repo.base_sha.clone();
+            change.base_after_sha = Some(base);
+        }
+    }
     if !ordinary.is_empty() {
         for change in &ordinary {
             if let Some(repo) = active
@@ -549,6 +558,9 @@ pub fn sync_observed_changes_and_behind(
                 .find(|r| r.id == change.repo_id)
             {
                 repo.head_sha = Some(change.after_sha.clone());
+                if let Some(base) = &change.base_after_sha {
+                    repo.base_sha = Some(base.clone());
+                }
             }
         }
         // Preserve ordinary observation additions/drops, but active groups
@@ -921,6 +933,32 @@ fn described(worktree_dir: &Path, mut change: RepoChange) -> RepoChange {
 /// A detached, intermediate rebase HEAD must never become durable ledger state.
 fn rebase_in_progress(path: &Path) -> Result<bool> {
     crate::status::rebase_in_progress(path)
+}
+
+/// The newer base commit a merge among the change's new commits brought in,
+/// as `knit land update` records it. Commits on the branch's own first-parent
+/// line are the bundle's work, never its base.
+fn merged_base(
+    active: &ActiveBundle,
+    repo: &RepoEntry,
+    change: &RepoChange,
+) -> Result<Option<String>> {
+    let (Movement::Advanced, Some(before), Some(recorded), Some(path)) = (
+        change.movement,
+        change.before_sha.as_deref(),
+        repo.base_sha.as_deref(),
+        repo_worktree_dir(active, repo),
+    ) else {
+        return Ok(None);
+    };
+    let candidate = observed_base(&path, repo, recorded, &change.after_sha)?;
+    if candidate == recorded
+        || is_ancestor(&path, &candidate, before)
+        || rev_list_first_parent(&path, before, &change.after_sha)?.contains(&candidate)
+    {
+        return Ok(None);
+    }
+    Ok(Some(candidate))
 }
 
 fn observed_base(path: &Path, repo: &RepoEntry, recorded: &str, head: &str) -> Result<String> {

@@ -4,7 +4,9 @@
 
 use super::bundle_primary_provider;
 use crate::checkout::checkout_dir;
-use crate::git::{commit_details, current_branch, git_output, is_ancestor, rev_list, rev_parse};
+use crate::git::{
+    commit_details, current_branch, git_output, is_ancestor, ref_commit_sha, rev_list, rev_parse,
+};
 use crate::ids::{node_id, short_sha};
 use crate::model::{BundleNode, Movement, RepoChange};
 use crate::output as out;
@@ -96,15 +98,15 @@ pub(super) fn run_branch_update(
         }
     }
 
-    let recorded_updates = !changes.is_empty();
-    if recorded_updates {
+    let moved_heads = changes.iter().any(|change| !change.commits.is_empty());
+    if changes.is_empty() {
+        println!("{}", out::ok("No feature branches needed base updates."));
+    } else {
         append_land_update_node(&mut active, changes)?;
         save_active_bundle(&active)?;
-    } else {
-        println!("{}", out::ok("No feature branches needed base updates."));
     }
 
-    if !push && recorded_updates {
+    if !push && moved_heads {
         println!(
             "{} updated branches are local only. Push them with `knit push` (or rerun with --push) before `knit land check`/`apply`, or the host PR will still show the old head.",
             out::warn("Note:")
@@ -281,26 +283,52 @@ fn merge_base_into_feature(
     let before = rev_parse(&target.cwd, "HEAD")
         .with_context(|| format!("{}: failed to read feature head", target.repo_id))?;
 
-    if is_ancestor(&target.cwd, &base_sha, &before) {
-        return Ok(None);
+    if !is_ancestor(&target.cwd, &base_sha, &before) {
+        git_output(
+            &target.cwd,
+            [
+                OsString::from("merge"),
+                OsString::from("--no-ff"),
+                OsString::from("--no-edit"),
+                OsString::from(&base_sha),
+            ],
+        )
+        .with_context(|| format!("{}: git merge {base_sha} failed", target.repo_id))?;
     }
-
-    let base_label = base_sha;
-    git_output(
-        &target.cwd,
-        [
-            OsString::from("merge"),
-            OsString::from("--no-ff"),
-            OsString::from("--no-edit"),
-            OsString::from(&base_label),
-        ],
-    )
-    .with_context(|| format!("{}: git merge {base_label} failed", target.repo_id))?;
 
     let after = rev_parse(&target.cwd, "HEAD")
         .with_context(|| format!("{}: failed to read updated feature head", target.repo_id))?;
-    let change = advanced_change(&target.cwd, target.repo_id.clone(), before, after)?;
-    active.bundle.repos[target.repo_index].head_sha = Some(change.after_sha.clone());
+    record_update(active, target, before, after, Some(&base_sha))
+}
+
+/// Record the feature branch's move and, when it now contains a newer base
+/// commit, that commit as the repository's base: the bundle's own changes are
+/// what lies between the two.
+fn record_update(
+    active: &mut ActiveBundle,
+    target: &LandUpdateTarget,
+    before: String,
+    after: String,
+    base_tip: Option<&str>,
+) -> Result<Option<RepoChange>> {
+    let recorded_base = active.bundle.repos[target.repo_index].base_sha.clone();
+    let new_base = base_tip.filter(|tip| {
+        is_ancestor(&target.cwd, tip, &after)
+            && !recorded_base
+                .as_deref()
+                .is_some_and(|recorded| is_ancestor(&target.cwd, tip, recorded))
+    });
+    if before == after && new_base.is_none() {
+        return Ok(None);
+    }
+    let mut change = advanced_change(&target.cwd, target.repo_id.clone(), before, after)?;
+    let repo = &mut active.bundle.repos[target.repo_index];
+    if let Some(new_base) = new_base {
+        change.base_before_sha = recorded_base;
+        change.base_after_sha = Some(new_base.to_owned());
+        repo.base_sha = Some(new_base.to_owned());
+    }
+    repo.head_sha = Some(change.after_sha.clone());
     Ok(Some(change))
 }
 
@@ -310,17 +338,17 @@ fn record_existing_update(
 ) -> Result<Option<RepoChange>> {
     let after = rev_parse(&target.cwd, "HEAD")
         .with_context(|| format!("{}: failed to read feature head", target.repo_id))?;
-    if after == target.recorded_head {
-        return Ok(None);
-    }
-    let change = advanced_change(
-        &target.cwd,
-        target.repo_id.clone(),
+    let reference = target
+        .base
+        .tracking_ref(&active.bundle.repos[target.repo_index])?;
+    let base_tip = ref_commit_sha(&target.cwd, &reference)?;
+    record_update(
+        active,
+        target,
         target.recorded_head.clone(),
         after,
-    )?;
-    active.bundle.repos[target.repo_index].head_sha = Some(change.after_sha.clone());
-    Ok(Some(change))
+        base_tip.as_deref(),
+    )
 }
 
 fn advanced_change(
@@ -449,17 +477,41 @@ fn refresh_update_publications(
 }
 
 fn print_update_change(change: &RepoChange, verb: &str) {
+    let short = |sha: Option<&str>| {
+        sha.map(short_sha)
+            .map(out::sha)
+            .unwrap_or_else(|| out::muted("-"))
+    };
+    let base = change
+        .base_after_sha
+        .as_deref()
+        .map(|after| {
+            format!(
+                "base {} -> {}",
+                short(change.base_before_sha.as_deref()),
+                short(Some(after))
+            )
+        })
+        .unwrap_or_default();
+    if change.commits.is_empty() {
+        println!(
+            "{}: {} {base}",
+            out::repo(&change.repo_id),
+            out::muted("already contains latest base; recorded")
+        );
+        return;
+    }
     println!(
-        "{}: {} {} -> {} ({} commit(s))",
+        "{}: {} {} -> {} ({} commit(s)){}",
         out::repo(&change.repo_id),
         out::movement(verb),
-        change
-            .before_sha
-            .as_deref()
-            .map(short_sha)
-            .map(out::sha)
-            .unwrap_or_else(|| out::muted("-")),
-        out::sha(short_sha(&change.after_sha)),
-        change.commits.len()
+        short(change.before_sha.as_deref()),
+        short(Some(&change.after_sha)),
+        change.commits.len(),
+        if base.is_empty() {
+            String::new()
+        } else {
+            format!(", {base}")
+        }
     );
 }
