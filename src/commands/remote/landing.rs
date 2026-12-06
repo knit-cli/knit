@@ -310,7 +310,10 @@ fn validate_historical_run(run: &Value, bundle: &str, project_id: &str) -> Resul
     if let Some(project) = run.get("sourceProject") {
         let source = crate::commands::land::v2::validation(plan, Some(&run["sourceBundle"]), None);
         if source["valid"] != true {
-            bail!("Invalid historical landing source: {}", source["errors"]);
+            bail!(
+                "Invalid historical landing source: {}",
+                crate::commands::land::v2::plan_errors(&source, "The landing run's plan")
+            );
         }
         if project["id"] != project_id {
             bail!("Invalid historical landing project snapshot: it belongs to another project");
@@ -356,9 +359,31 @@ fn outgoing_scoped(root: &Path, index: &SyncIndex, bundle_slug: Option<&str>) ->
                 .as_str()
                 .is_none_or(|state| state == "open")
             {
+                let edited = (|| -> Result<bool> {
+                    let active = crate::store::ActiveBundle::unlocked(
+                        root.to_path_buf(),
+                        bundle_path(root, bundle)?,
+                        serde_json::from_value(bundle_value.clone())?,
+                    );
+                    Ok(matches!(
+                        crate::commands::land::v2::assess(
+                            &active,
+                            &plan,
+                            plan["targetBranch"].as_str(),
+                            plan["lane"].as_str(),
+                        )?,
+                        crate::commands::land::v2::Freshness::StaleEdited(_)
+                    ))
+                })()
+                .unwrap_or(false);
                 crate::human!(
-                    "{} {bundle}: the bundle changed after the plan was generated. Regenerate it with `knit --bundle {bundle} land plan --force`.",
-                    crate::output::warn("Landing plan not synced:")
+                    "{} {bundle}: the bundle changed after the plan was generated. Regenerate it with `knit --bundle {bundle} land plan --force`{}.",
+                    crate::output::warn("Landing plan not synced:"),
+                    if edited {
+                        ", then make the plan's edits again"
+                    } else {
+                        ""
+                    }
                 );
             }
             continue;
@@ -598,7 +623,10 @@ fn outgoing_scoped(root: &Path, index: &SyncIndex, bundle_slug: Option<&str>) ->
                 if validation["valid"] != true {
                     bail!(
                         "Invalid historical landing source: {}",
-                        validation["errors"]
+                        crate::commands::land::v2::plan_errors(
+                            &validation,
+                            "The landing run's plan"
+                        )
                     );
                 }
                 if record.project_snapshot.is_none() {

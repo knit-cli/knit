@@ -89,6 +89,10 @@ pub(crate) fn bundle_fingerprint(value: &Value) -> String {
         &json!({"id":value["id"],"projectId":value["projectId"],"repos":repos,"publications":pubs,"changedRepos":changed}),
     )
 }
+/// The fields of a project repository the project fingerprint covers.
+pub(crate) const PROJECT_REPO_KEYS: [&str; 5] =
+    ["id", "remote", "sourceRemote", "targetRemote", "baseBranch"];
+
 fn project_repos(value: &Value) -> Vec<Value> {
     let mut repos: Vec<_> = value["repos"]
         .as_array()
@@ -96,7 +100,7 @@ fn project_repos(value: &Value) -> Vec<Value> {
         .flatten()
         .map(|r| {
             let mut v = serde_json::Map::new();
-            for key in ["id", "remote", "sourceRemote", "targetRemote", "baseBranch"] {
+            for key in PROJECT_REPO_KEYS {
                 if let Some(x) = r.get(key).filter(|v| !v.is_null()) {
                     v.insert(key.into(), x.clone());
                 }
@@ -112,8 +116,8 @@ pub(crate) fn project_fingerprint(value: &Value) -> String {
     canonical_hash(&project_shape(value))
 }
 
-/// What the project fingerprint covers, kept in the plan so a stale
-/// fingerprint can name what changed.
+/// What the project fingerprint covers. Kept in the plan, so a stale
+/// fingerprint can name what changed and the plan can be rebuilt from it.
 pub(crate) fn project_shape(value: &Value) -> Value {
     json!({"id":value["id"],"landing":value["landing"],"repos":project_repos(value)})
 }
@@ -131,7 +135,7 @@ const STALE_PROJECT_NEXT: &str = ". Next, either";
 /// The validation error for a plan made from another version of `project`,
 /// with the differences and the commands that resolve them. A sync remote
 /// passes it through, so it names the commands for that case.
-fn stale_project(plan: &Value, project: &Value) -> String {
+pub(crate) fn stale_project(plan: &Value, project: &Value) -> String {
     let differences = project_differences(plan, project);
     let take = if plan["projectShape"].is_object() {
         let mut take = Vec::new();
@@ -957,6 +961,12 @@ pub(crate) fn validation(plan: &Value, bundle: Option<&Value>, project: Option<&
         errors.push(format!("{e:#}"));
     }
     json!({"valid":errors.is_empty(),"errors":errors,"waves":waves,"recovery":{"automatic":manual.is_empty(),"manualSteps":manual}})
+}
+
+/// The errors of a failed `validation` as sentences about `plan`, without
+/// advice.
+pub(crate) fn plan_errors(result: &Value, plan: &str) -> String {
+    plan_error_lines(result, plan).0.join(" ")
 }
 
 /// The errors of a failed `validation` as sentences about the plan at `path`

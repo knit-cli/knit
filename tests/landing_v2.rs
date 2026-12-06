@@ -2828,3 +2828,157 @@ fn an_explicit_stale_plan_is_never_regenerated_and_names_the_command_that_fixes_
     assert_eq!(merge_calls(&fake_gh_dir, "backend"), 0);
     fs::remove_dir_all(root).unwrap();
 }
+
+/// A one-repository bundle of a workspace project, published and planned,
+/// with every review ready to merge.
+#[cfg(unix)]
+fn ready_project_bundle(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let (_backend_remote, backend, _backend_collaborator) = init_remote_repo(root, "backend");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["init", "demo"]);
+    knit(
+        &workspace,
+        ["project", "add", "backend", backend.to_str().unwrap()],
+    );
+    let project_path = workspace.join(".knit/projects/demo.project.json");
+    let mut project = read(&project_path);
+    project["landing"] = json!({ "provider": "github" });
+    write(&project_path, &project);
+    knit(&workspace, ["bundle", "venue capacity"]);
+    append_line(
+        &workspace.join(".knit/worktrees/venue-capacity/backend/app.txt"),
+        "backend land",
+    );
+    knit(&workspace, ["commit", "--all", "-m", "Landing change"]);
+    let fake_gh_dir = root.join("fake-gh");
+    let fake_bin = root.join("fake-bin");
+    write_fake_gh(&fake_bin, &fake_gh_dir);
+    knit_with_fake_gh(
+        &workspace,
+        ["publish", "create", "--github", "--no-sync"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    for repo in read_bundle(&workspace)["repos"].as_array().unwrap() {
+        let id = repo["id"].as_str().unwrap();
+        fs::write(
+            fake_gh_dir.join(format!("head-{id}")),
+            repo["headSha"].as_str().unwrap(),
+        )
+        .unwrap();
+        fs::write(fake_gh_dir.join(format!("ci-{id}")), "pass\n").unwrap();
+        fs::write(
+            fake_gh_dir.join(format!("clone-{id}")),
+            root.join(format!("{id}-collaborator")).to_str().unwrap(),
+        )
+        .unwrap();
+    }
+    wrap_fake_gh_merges(&fake_bin);
+    knit_with_fake_gh(&workspace, ["land"], &fake_bin, &fake_gh_dir);
+    (workspace, fake_bin, fake_gh_dir)
+}
+
+/// The project's landing configuration changes after `knit land`.
+#[cfg(unix)]
+fn change_project_after_planning(workspace: &Path) {
+    let project_path = workspace.join(".knit/projects/demo.project.json");
+    let mut project = read(&project_path);
+    project["landing"]["maxParallel"] = json!(3);
+    write(&project_path, &project);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_project_change_after_planning_regenerates_the_untouched_default_plan_on_apply() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) = ready_project_bundle(&root);
+    change_project_after_planning(&workspace);
+
+    let landed = knit_with_fake_gh_env(
+        &workspace,
+        ["land", "apply", "--no-remote", "--wait", "--timeout", "60s"],
+        &fake_bin,
+        &fake_gh_dir,
+        QUICK_RETRIES,
+    );
+    assert!(
+        landed.contains("The project's landing configuration or repositories changed after the landing plan was made, so Knit regenerated it"),
+        "{landed}"
+    );
+    assert_eq!(merge_calls(&fake_gh_dir, "backend"), 1);
+    assert_eq!(read_bundle(&workspace)["state"], "archived");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn an_edited_plan_made_before_a_project_change_is_refused_before_waiting() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) = ready_project_bundle(&root);
+    let plan_path = workspace.join(".knit/land-plans/venue-capacity.land.json");
+    let mut plan = read(&plan_path);
+    plan["maxParallel"] = json!(1);
+    write(&plan_path, &plan);
+    change_project_after_planning(&workspace);
+    let _ = fs::remove_file(fake_gh_dir.join("gh-calls.txt"));
+
+    let failed = knit_fails_with_fake_gh_env(
+        &workspace,
+        ["land", "apply", "--no-remote", "--wait", "--timeout", "60s"],
+        &fake_bin,
+        &fake_gh_dir,
+        QUICK_RETRIES,
+    );
+    assert!(
+        failed.contains(&format!(
+            "The landing plan {} was made before the project's landing configuration or repositories changed and has edits Knit will not overwrite, so nothing was landed.",
+            plan_path.display()
+        )),
+        "{failed}"
+    );
+    assert!(
+        failed.contains(
+            "Next: regenerate it with `knit --bundle venue-capacity land plan --force`, inspect it, and make the edits again."
+        ),
+        "{failed}"
+    );
+    assert!(!failed.contains("Waiting"), "{failed}");
+    assert!(!fake_gh_dir.join("gh-calls.txt").exists());
+    assert_eq!(read(&plan_path), plan);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn a_plain_git_commit_is_refused_before_waiting_with_the_commands_in_order() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) = ready_two_repo_bundle(&root);
+    let checkout = workspace.join(".knit/worktrees/venue-capacity/backend");
+    append_line(&checkout.join("app.txt"), "committed without knit");
+    git(
+        &checkout,
+        ["commit", "-q", "--all", "-m", "Committed without knit"],
+    );
+    let _ = fs::remove_file(fake_gh_dir.join("gh-calls.txt"));
+
+    let failed = knit_fails_with_fake_gh_env(
+        &workspace,
+        ["land", "apply", "--no-remote", "--wait", "--timeout", "60s"],
+        &fake_bin,
+        &fake_gh_dir,
+        QUICK_RETRIES,
+    );
+    assert!(
+        failed.contains("backend has commits Knit has not recorded, so the landing plan does not describe them and nothing was landed."),
+        "{failed}"
+    );
+    assert!(
+        failed.contains("Next: run, in this order, `knit --bundle venue-capacity sync` to record them, `knit --bundle venue-capacity push` to put them on the reviews, and `knit --bundle venue-capacity land plan --force` to make a plan that includes them; then apply again."),
+        "{failed}"
+    );
+    assert!(!failed.contains("Waiting"), "{failed}");
+    assert!(!fake_gh_dir.join("gh-calls.txt").exists());
+    assert_eq!(merge_calls(&fake_gh_dir, "backend"), 0);
+    fs::remove_dir_all(root).unwrap();
+}

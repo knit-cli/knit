@@ -1299,6 +1299,36 @@ pub(crate) struct LocalApply<'a> {
     pub(crate) flags: RunFlags,
 }
 
+/// Refuses commits in the bundle's checkouts that Knit has not recorded: the
+/// plan does not describe them. A resumed run also allows the repositories
+/// whose landing gate moves them.
+pub(crate) fn refuse_unrecorded_commits(
+    active: &crate::store::ActiveBundle,
+    plan: &Value,
+    plan_path: &Path,
+    resuming: bool,
+) -> Result<()> {
+    let mut live = super::branch_checkout::live_sources(plan);
+    if resuming {
+        live.extend(super::gates::gated_repos(plan));
+    }
+    let unrecorded: Vec<String> = crate::tracking::detect_unrecorded_changes(active)?
+        .into_iter()
+        .map(|change| change.repo_id)
+        .filter(|repo| !live.contains(repo))
+        .collect();
+    if unrecorded.is_empty() {
+        return Ok(());
+    }
+    let bundle = &active.bundle.id;
+    bail!(
+        "{} {} commits Knit has not recorded, so the landing plan does not describe them and nothing was landed.\nNext: run, in this order, `knit --bundle {bundle} sync` to record them, `knit --bundle {bundle} push` to put them on the reviews, and `{}` to make a plan that includes them; then apply again.",
+        unrecorded.join(", "),
+        if unrecorded.len() == 1 { "has" } else { "have" },
+        super::freshness::regenerate_command(active, plan, plan_path)
+    )
+}
+
 pub(crate) fn local_apply(
     active: &mut crate::store::ActiveBundle,
     request: LocalApply<'_>,
@@ -1345,16 +1375,10 @@ pub(crate) fn local_apply(
         });
     let skip_checks = request.flags.skip_checks;
     if !request.recovering && !finalization_only {
+        refuse_unrecorded_commits(active, &plan, request.plan_path, request.run_path.is_some())?;
         let mut live = super::branch_checkout::live_sources(&plan);
         if request.run_path.is_some() {
             live.extend(super::gates::gated_repos(&plan));
-        }
-        let unrecorded: Vec<_> = crate::tracking::detect_unrecorded_changes(active)?
-            .into_iter()
-            .filter(|change| !live.contains(&change.repo_id))
-            .collect();
-        if !unrecorded.is_empty() {
-            bail!("worktree heads changed; run knit sync and regenerate the plan");
         }
         let checked: Vec<String> = active
             .bundle

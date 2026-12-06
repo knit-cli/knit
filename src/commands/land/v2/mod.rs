@@ -7,7 +7,7 @@ mod destinations;
 mod freshness;
 mod gates;
 pub(crate) use freshness::{
-    assess, edited_error, is_stale, regenerate_command, stale_error, Freshness,
+    assess, edited_error, regenerate_command, stale_error, staleness, Freshness,
 };
 mod generate;
 pub use destinations::destinations;
@@ -43,12 +43,14 @@ pub(super) use generate::display_plan;
 pub use generate::generate;
 #[cfg(test)]
 pub(crate) use graph::bundle_fingerprint;
-pub(crate) use graph::{bundle_fingerprint_is_stale, canonical_hash, strings, validation};
+pub(crate) use graph::{
+    bundle_fingerprint_is_stale, canonical_hash, plan_errors, strings, validation,
+};
 pub(crate) use journal::{next_line, run_is_quiescent};
 pub(super) use recover::immutable_plan_path;
 pub use recover::recover;
 pub use runtime::{apply, ArtifactApply, RunFlags};
-pub(super) use runtime::{local_apply, LocalApply};
+pub(super) use runtime::{local_apply, refuse_unrecorded_commits, LocalApply};
 use serde_json::Value;
 use std::path::Path;
 

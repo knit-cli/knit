@@ -147,9 +147,10 @@ pub fn land_default_version(
     };
     if raw["schemaVersion"] == "0.2" {
         let freshness = v2::assess(&active, &raw, target_branch, lane_name)?;
-        if freshness == v2::Freshness::StaleUnedited {
+        if let v2::Freshness::StaleUnedited(cause) = freshness {
             println!(
-                "The bundle changed after the landing plan was made, so Knit regenerated it: {}",
+                "{} after the landing plan was made, so Knit regenerated it: {}",
+                cause.changed(),
                 candidate.display()
             );
             drop(active);
@@ -179,10 +180,11 @@ pub fn land_default_version(
             }
         }
         v2::display_plan(&active, &raw, &candidate)?;
-        if freshness == v2::Freshness::StaleEdited {
+        if let v2::Freshness::StaleEdited(cause) = freshness {
             println!(
-                "{} this plan was made before the bundle's latest commits and has edits Knit will not overwrite, so it cannot be applied. Regenerate it with `{}` and make the edits again.",
+                "{} this plan {} and has edits Knit will not overwrite, so it cannot be applied. Regenerate it with `{}` and make the edits again.",
                 crate::output::warn("Warning:"),
+                cause.made_before(),
                 v2::regenerate_command(&active, &raw, &candidate)
             );
         }
@@ -337,31 +339,34 @@ pub fn apply_land_plan(
     };
     if candidate.exists() && read_json::<serde_json::Value>(&candidate)?["schemaVersion"] == "0.2" {
         let mut raw: serde_json::Value = read_json(&candidate)?;
-        // Decided before waiting: a plan the bundle has moved past would only
-        // be refused once every review is ready.
-        if v2::is_stale(&active, &raw)?
-            && crate::commands::remote::landing::held_run_for_plan(&active.root, &raw)?.is_none()
-        {
+        // Decided before waiting: a plan the bundle or project has moved past
+        // would only be refused once every review is ready.
+        let held = crate::commands::remote::landing::held_run_for_plan(&active.root, &raw)?;
+        if let (Some(cause), None) = (v2::staleness(&active, &raw)?, &held) {
             if plan_path.is_some() || expected_plan_hash.is_some() {
-                return Err(v2::stale_error(&active, &raw, &candidate));
+                return Err(v2::stale_error(&active, &raw, &candidate, cause));
             }
             match v2::assess(&active, &raw, target_branch, lane_name)? {
                 v2::Freshness::Current => {}
-                v2::Freshness::StaleEdited => {
-                    return Err(v2::edited_error(&active, &raw, &candidate))
+                v2::Freshness::StaleEdited(cause) => {
+                    return Err(v2::edited_error(&active, &raw, &candidate, cause))
                 }
-                v2::Freshness::StaleUnedited => {
+                v2::Freshness::StaleUnedited(cause) => {
                     let Some(plan) = v2::regenerate_default(target_branch, lane_name)? else {
                         return Ok(());
                     };
                     crate::human!(
-                        "The bundle changed after the landing plan was made, so Knit regenerated it: {}",
+                        "{} after the landing plan was made, so Knit regenerated it: {}",
+                        cause.changed(),
                         candidate.display()
                     );
                     raw = plan;
                     active = crate::store::load_active_bundle()?;
                 }
             }
+        }
+        if held.is_none() {
+            v2::refuse_unrecorded_commits(&active, &raw, &candidate, false)?;
         }
         v2::verify_expected_hash(&raw, expected_plan_hash)?;
         if plan_path.is_none() || target_branch.is_some() || lane_name.is_some() {
