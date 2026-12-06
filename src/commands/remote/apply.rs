@@ -416,12 +416,28 @@ mod tests {
 
     const ID: &str = "feature";
 
-    fn workspace() -> PathBuf {
+    /// Removed when dropped, which is after the locks a test still holds on it.
+    struct Scratch(PathBuf);
+
+    impl std::ops::Deref for Scratch {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn workspace() -> Scratch {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!("knit-apply-test-{}-{n}", std::process::id()));
         std::fs::create_dir_all(root.join(".knit/bundles")).unwrap();
-        root
+        Scratch(root)
     }
 
     fn project() -> KnitProject {
@@ -515,7 +531,6 @@ mod tests {
         assert!(!applied.took_remote);
         assert!(saved(&root).is_none());
         assert_eq!(describe(&applied), "no local bundle artifact");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -538,7 +553,6 @@ mod tests {
         let created = saved(&root).unwrap();
         assert_eq!(nodes(&created), ["a", "created"]);
         assert_eq!(created.synced_artifact_hash("hosted"), Some("h1"));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -554,7 +568,6 @@ mod tests {
         let applied = apply(&root, "h1", Some(bundle(&["a"])), &policy);
         assert_eq!(applied.relation, Relation::DeletedHere);
         assert!(saved(&root).is_none());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -574,7 +587,6 @@ mod tests {
         let applied = apply(&root, "h2", None, &waiting());
         assert_eq!(applied.relation, Relation::NeedsPayload);
         assert_eq!(std::fs::read(bundle_path(&root, ID)).unwrap(), before);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -596,7 +608,6 @@ mod tests {
                 serde_json::to_value(&local.repos).unwrap()
             );
             assert_eq!(kept.synced_artifact_hash("hosted"), Some("h1"));
-            std::fs::remove_dir_all(root).unwrap();
         }
     }
 
@@ -615,7 +626,6 @@ mod tests {
             Some(".knit/worktrees/feature/backend")
         );
         assert_eq!(replaced.synced_artifact_hash("hosted"), Some("h1"));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -628,7 +638,6 @@ mod tests {
         assert_eq!(applied.relation, Relation::RemoteClosed);
         assert!(applied.took_remote);
         assert_eq!(saved(&root).unwrap().state, Some(BundleState::Archived));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -641,7 +650,6 @@ mod tests {
         assert!(!applied.took_remote);
         assert!(describe(&applied).contains("diverged"));
         assert_eq!(std::fs::read(bundle_path(&root, ID)).unwrap(), before);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -665,7 +673,6 @@ mod tests {
         .unwrap();
         assert!(format!("{error:#}").contains("pull --merge"), "{error:#}");
         assert_eq!(std::fs::read(bundle_path(&root, ID)).unwrap(), before);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -687,7 +694,6 @@ mod tests {
             Some(".knit/worktrees/feature/backend")
         );
         assert_eq!(merged.synced_artifact_hash("hosted"), Some("h1"));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -706,7 +712,6 @@ mod tests {
         assert!(applied.lock.is_none());
         drop(held);
         assert_eq!(std::fs::read(bundle_path(&root, ID)).unwrap(), before);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -722,7 +727,6 @@ mod tests {
         let newer = apply(&root, "h2", None, &ApplyPolicy::default());
         assert_eq!(newer.relation, Relation::Busy);
         drop(held);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -732,7 +736,7 @@ mod tests {
         let held = acquire_named_lock(&root, ID).unwrap();
         let (started, wait_started) = std::sync::mpsc::channel();
         let pull = {
-            let root = root.clone();
+            let root = root.to_path_buf();
             std::thread::spawn(move || {
                 started.send(()).unwrap();
                 let applied = apply(&root, "h1", Some(bundle(&["a", "b"])), &waiting());
@@ -746,6 +750,5 @@ mod tests {
         assert_eq!(relation, Relation::Diverged);
         assert!(!took_remote);
         assert_eq!(nodes(&saved(&root).unwrap()), ["a", "created", "local"]);
-        std::fs::remove_dir_all(root).unwrap();
     }
 }
