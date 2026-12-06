@@ -1490,3 +1490,59 @@ fn a_review_outside_origin_is_refused_until_its_target_is_recorded() {
         upstream_main
     );
 }
+
+/// Another clone of the fork commits on the feature branch; returns the commit.
+fn push_to_fork_from_elsewhere(f: &Fixture, name: &str, line: &str) -> String {
+    let clone = f.root.join(name);
+    git(
+        &f.root,
+        [
+            "clone",
+            "--branch",
+            "knit/contribution",
+            f.fork.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    configure_git_user(&clone);
+    append_line(&clone.join("app.txt"), line);
+    git(&clone, ["commit", "--all", "-m", line]);
+    git(&clone, ["push", "origin", "knit/contribution"]);
+    git(&clone, ["rev-parse", "HEAD"]).trim().to_string()
+}
+
+#[test]
+fn fork_feature_pull_fetches_the_fork_branch_after_publish() {
+    let f = Fixture::new();
+    f.create();
+    git(&f.upstream, ["branch", "knit/contribution", "main"]);
+    let pushed = push_to_fork_from_elsewhere(&f, "elsewhere-one", "fork follow-up");
+    f.run(&["pull", "--feature", "--no-remote"]);
+    assert_eq!(git(&f.checkout, ["rev-parse", "HEAD"]).trim(), pushed);
+
+    fs::write(f.checkout.join("other.txt"), "local follow-up\n").unwrap();
+    git(&f.checkout, ["add", "other.txt"]);
+    git(&f.checkout, ["commit", "-m", "Local follow-up"]);
+    let pushed = push_to_fork_from_elsewhere(&f, "elsewhere-two", "second fork follow-up");
+    f.run(&["pull", "--feature", "--rebase", "widget", "--no-remote"]);
+    assert_eq!(git(&f.checkout, ["rev-parse", "HEAD~1"]).trim(), pushed);
+    assert_eq!(
+        git(&f.checkout, ["log", "-1", "--format=%s"]).trim(),
+        "Local follow-up"
+    );
+}
+
+#[test]
+fn fork_feature_pull_before_the_first_push_reads_the_fork_not_upstream() {
+    let f = Fixture::new();
+    git(&f.upstream, ["branch", "knit/contribution", "main"]);
+    let head = git(&f.checkout, ["rev-parse", "HEAD"]);
+    let pull = f.run(&["pull", "--feature", "--no-remote"]);
+    assert!(
+        pull.contains(&format!(
+            "widget: knit/contribution is not on {SOURCE} yet; nothing to pull."
+        )),
+        "{pull}"
+    );
+    assert_eq!(git(&f.checkout, ["rev-parse", "HEAD"]), head);
+}

@@ -1575,8 +1575,8 @@ pub enum PublishCommand {
         /// Skip the second phase that updates every review body with cross-links.
         #[arg(long)]
         no_sync: bool,
-        /// Set each feature branch's upstream to origin/<branch> while pushing.
-        #[arg(long)]
+        /// Accepted for compatibility: publishing always sets each feature branch's upstream.
+        #[arg(long, hide = true)]
         set_upstream: bool,
         /// Also push the bundle artifact to these sync remotes. Repeat to push to multiple remotes and override push-sync config.
         #[arg(long, value_name = "REMOTE")]
