@@ -1,5 +1,6 @@
 //! Configured author identity and outgoing feature commit policy.
 use crate::{
+    contribution::CheckoutRemotes,
     git::{git_output, git_output_optional, ref_commit_sha, remote_ref_sha},
     model::RepoEntry,
 };
@@ -124,13 +125,23 @@ fn remote_tip(cwd: &Path, remote: &str, reference: &str) -> Result<Option<String
 /// Rewritten commits have new IDs and are checked even after an earlier push.
 /// The explicit bypass permits foreign authors, but never bypasses signing.
 /// This does not change tracking refs, push receipts or force-with-lease policy.
+/// Returns the feature branch tip found on the push URL.
 pub fn preflight_push(
     cwd: &Path,
+    remotes: &CheckoutRemotes,
     repo: &RepoEntry,
     push_remote: &str,
     allow_foreign_author: bool,
-) -> Result<()> {
-    preflight(cwd, repo, push_remote, None, allow_foreign_author, true)
+) -> Result<Option<String>> {
+    preflight(
+        cwd,
+        remotes,
+        repo,
+        push_remote,
+        None,
+        allow_foreign_author,
+        true,
+    )
 }
 
 /// Check the complete review feature set, including commits already pushed by
@@ -148,28 +159,34 @@ pub fn preflight_publish(
 ) -> Result<()> {
     preflight(
         cwd,
+        &CheckoutRemotes::read_config(cwd)?,
         repo,
         push_remote,
         target_override,
         allow_foreign_author,
         false,
-    )
+    )?;
+    Ok(())
 }
 
 fn preflight(
     cwd: &Path,
+    remotes: &CheckoutRemotes,
     repo: &RepoEntry,
     push_remote: &str,
     target_override: Option<&str>,
     allow_foreign_author: bool,
     outgoing_only: bool,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let branch = repo
         .feature_branch
         .as_deref()
         .context("missing feature branch")?;
     let feature_ref = format!("refs/heads/{branch}");
-    let head = ref_commit_sha(cwd, &feature_ref)?.context("missing local feature branch")?;
+    let head = match remotes.branch_head(branch) {
+        Some(head) => head.to_owned(),
+        None => ref_commit_sha(cwd, &feature_ref)?.context("missing local feature branch")?,
+    };
     let mut exclusions = Vec::new();
     if let Some(base) = &repo.base_sha {
         exclusions.push(ref_commit_sha(cwd, base)?.context("recorded bundle base is unavailable")?);
@@ -179,7 +196,7 @@ fn preflight(
             .context("missing contribution destination")?
             .to_owned()
     } else {
-        crate::contribution::git_remote_url(cwd, push_remote, false)?
+        remotes.git_remote_url(push_remote, false)?
     };
     let base_branch = target_override.unwrap_or(&repo.base_branch);
     if base_branch == branch {
@@ -193,11 +210,11 @@ fn preflight(
     if exclusions.is_empty() {
         bail!("cannot determine bundle base for author preflight");
     }
+    let mut feature_tip = None;
     if outgoing_only {
-        let push_url = crate::contribution::git_remote_url(cwd, push_remote, true)?;
-        if let Some(tip) = remote_tip(cwd, &push_url, &feature_ref)? {
-            exclusions.push(tip);
-        }
+        let push_url = remotes.git_remote_url(push_remote, true)?;
+        feature_tip = remote_tip(cwd, &push_url, &feature_ref)?;
+        exclusions.extend(feature_tip.clone());
     }
     let mut args = vec![
         "rev-list".to_owned(),
@@ -209,7 +226,7 @@ fn preflight(
     args.push("--".into());
     let commits = commit_authors(&git_output(cwd, args)?);
     if commits.is_empty() {
-        return Ok(());
+        return Ok(feature_tip);
     }
     let configured = if allow_foreign_author {
         None
@@ -248,7 +265,7 @@ fn preflight(
         let scope = if outgoing_only { "outgoing" } else { "review" };
         bail!("{}: {scope} commit preflight failed:\n{}\nUse --allow-foreign-author to explicitly permit other authors; signing requirements still apply.", repo.id, failures.join("\n"));
     }
-    Ok(())
+    Ok(feature_tip)
 }
 
 /// Only inspect the commits selected by the rewrite range.

@@ -1,7 +1,6 @@
 use crate::checkout::checkout_dir;
-use crate::git::{
-    current_branch, git_output, git_output_optional, ref_commit_sha, remote_ref_sha, rev_parse,
-};
+use crate::contribution::CheckoutRemotes;
+use crate::git::{git_output, ref_commit_sha, remote_ref_sha, rev_parse};
 use crate::ids::short_sha;
 use crate::model::{BundleState, ChangeGroup, KnitProject, RepoEntry};
 use crate::output as out;
@@ -98,35 +97,66 @@ pub fn push_repos(
         .map(|&index| active.bundle.repos[index].id.clone())
         .collect();
     crate::tracking::ensure_checkouts_not_behind(&active, Some(&selected))?;
+    let limit = crate::parallel::git_jobs()?;
+    let mut checkouts = Vec::new();
+    for read in crate::parallel::fan_out(
+        &indexes,
+        limit,
+        |&index| active.bundle.repos[index].id.clone(),
+        |&index| {
+            checkout_dir(&active, &active.bundle.repos[index])
+                .map(|cwd| Ok((CheckoutRemotes::read(&cwd)?, cwd)))
+                .transpose()
+        },
+        |_, _| {},
+    ) {
+        checkouts.push(read?);
+    }
     let mut discovered = false;
-    for &index in &indexes {
-        if let Some(cwd) = checkout_dir(&active, &active.bundle.repos[index]) {
-            discovered |= crate::contribution::discover(&cwd, &mut active.bundle.repos[index])?;
+    for (&index, checkout) in indexes.iter().zip(&checkouts) {
+        if let Some((remotes, _)) = checkout {
+            discovered |= remotes.discover(&mut active.bundle.repos[index])?;
         }
     }
     crate::contribution::validate_bundle(&active.bundle)?;
-    for &index in &indexes {
+    for (&index, checkout) in indexes.iter().zip(&checkouts) {
         let repo = &active.bundle.repos[index];
         if crate::contribution::configured(repo) {
             if force == PushForce::Unconditional && crate::contribution::cross_repository(repo)? {
                 bail!("force push is not supported for cross-repository contributions");
             }
-            let cwd = checkout_dir(&active, repo).context("missing contribution checkout")?;
-            crate::contribution::push_remote(&cwd, repo)?;
+            let (remotes, _) = checkout.as_ref().context("missing contribution checkout")?;
+            remotes.push_remote(repo)?;
         }
     }
     // Validate every selected repository before starting any parallel push.
-    for &index in &indexes {
-        let repo = &active.bundle.repos[index];
-        let cwd = checkout_dir(&active, repo).context("missing feature checkout")?;
-        let remote = crate::contribution::push_remote(&cwd, repo)?;
-        crate::author::preflight_push(&cwd, repo, &remote, allow_foreign_author)?;
+    let jobs: Vec<(usize, Option<(CheckoutRemotes, PathBuf)>)> =
+        indexes.iter().copied().zip(checkouts).collect();
+    let mut pushes = Vec::new();
+    for (preflight, (index, checkout)) in crate::parallel::fan_out(
+        &jobs,
+        limit,
+        |(index, _)| active.bundle.repos[*index].id.clone(),
+        |(index, checkout)| {
+            let repo = &active.bundle.repos[*index];
+            let (remotes, cwd) = checkout.as_ref().context("missing feature checkout")?;
+            let remote = remotes.push_remote(repo)?;
+            crate::author::preflight_push(cwd, remotes, repo, &remote, allow_foreign_author)
+        },
+        |_, _| {},
+    )
+    .into_iter()
+    .zip(jobs)
+    {
+        let remote_tip = preflight?;
+        if let Some((remotes, _)) = checkout {
+            pushes.push((index, remotes, remote_tip));
+        }
     }
     if discovered {
         save_active_bundle(&active)?;
     }
     let total = indexes.len();
-    let limit = crate::parallel::git_jobs()?;
     if total > 1 {
         let bound = if total > limit {
             format!(", {limit} at a time")
@@ -142,12 +172,21 @@ pub fn push_repos(
     let mut failures = Vec::new();
     let mut done = 0;
     crate::parallel::fan_out(
-        &indexes,
+        &pushes,
         limit,
-        |&index| active.bundle.repos[index].id.clone(),
-        |&index| push_repo(&active, &active.bundle.repos[index], set_upstream, force),
-        |&index, result| {
-            let repo_id = &active.bundle.repos[index].id;
+        |(index, _, _)| active.bundle.repos[*index].id.clone(),
+        |(index, remotes, remote_tip)| {
+            push_repo(
+                &active,
+                &active.bundle.repos[*index],
+                remotes,
+                remote_tip.as_deref(),
+                set_upstream,
+                force,
+            )
+        },
+        |(index, _, _), result| {
+            let repo_id = &active.bundle.repos[*index].id;
             done += 1;
             let progress = out::progress(done, total);
             match result {
@@ -215,6 +254,8 @@ pub fn push_repos(
 fn push_repo(
     active: &ActiveBundle,
     repo: &RepoEntry,
+    remotes: &CheckoutRemotes,
+    remote_tip: Option<&str>,
     set_upstream: bool,
     force: PushForce,
 ) -> Result<PushSuccess> {
@@ -227,27 +268,29 @@ fn push_repo(
     let Some(cwd) = checkout_dir(active, repo) else {
         bail!("{}: no feature checkout is recorded.", repo.id);
     };
-    ensure_feature_branch(repo, branch, &cwd)?;
-    if !crate::contribution::configured(repo) {
-        ensure_origin(repo, &cwd)?;
+    ensure_feature_branch(repo, branch, &cwd, remotes)?;
+    if !crate::contribution::configured(repo) && !remotes.has_url("origin") {
+        bail!(
+            "{}: no `origin` remote configured in {}",
+            repo.id,
+            cwd.display()
+        );
     }
 
-    let sha = rev_parse(&cwd, "HEAD")
+    let sha = remotes
+        .head
+        .clone()
         .with_context(|| format!("{}: failed to read feature branch HEAD", repo.id))?;
-    let remote = crate::contribution::push_remote(&cwd, repo)?;
-    let fork_source = if crate::contribution::cross_repository(repo)? {
-        crate::contribution::source(repo)
-    } else {
-        None
-    };
+    let remote = remotes.push_remote(repo)?;
     run_push_to_source(
         &cwd,
+        remotes,
         &remote,
         branch,
         set_upstream,
         force,
-        fork_source,
         Some((&active.bundle, repo)),
+        remote_tip,
     )
     .with_context(|| format!("{}: failed to push {branch}", repo.id))?;
 
@@ -264,8 +307,13 @@ fn push_repo(
     Ok(PushSuccess { upstream, sha })
 }
 
-fn ensure_feature_branch(repo: &RepoEntry, expected: &str, cwd: &Path) -> Result<()> {
-    let actual = current_branch(cwd)?.unwrap_or_else(|| "(detached HEAD)".to_string());
+fn ensure_feature_branch(
+    repo: &RepoEntry,
+    expected: &str,
+    cwd: &Path,
+    remotes: &CheckoutRemotes,
+) -> Result<()> {
+    let actual = remotes.branch.as_deref().unwrap_or("(detached HEAD)");
     if actual != expected {
         bail!(
             "{}: push expected feature branch `{expected}`, found `{actual}` in {}.",
@@ -274,17 +322,6 @@ fn ensure_feature_branch(repo: &RepoEntry, expected: &str, cwd: &Path) -> Result
         );
     }
 
-    Ok(())
-}
-
-fn ensure_origin(repo: &RepoEntry, cwd: &Path) -> Result<()> {
-    git_output_optional(cwd, ["remote", "get-url", "origin"])?.with_context(|| {
-        format!(
-            "{}: no `origin` remote configured in {}",
-            repo.id,
-            cwd.display()
-        )
-    })?;
     Ok(())
 }
 
@@ -304,29 +341,67 @@ pub(crate) fn run_push_to(
     set_upstream: bool,
     force: PushForce,
 ) -> Result<()> {
-    run_push_to_source(cwd, remote, branch, set_upstream, force, None, None)
+    let remotes = CheckoutRemotes::read(cwd)?;
+    run_push_to_source(
+        cwd,
+        &remotes,
+        remote,
+        branch,
+        set_upstream,
+        force,
+        None,
+        None,
+    )
 }
 
 /// Push a branch that exists only in `cwd`, with the same transient-retry and
 /// timeout handling as bundle pushes.
 pub(crate) fn push_new_branch(cwd: &Path, remote: &str, branch: &str) -> Result<()> {
-    run_push_to_source(cwd, remote, branch, false, PushForce::No, None, None)
+    run_push_to(cwd, remote, branch, false, PushForce::No)
 }
 
+/// `remote_tip` is the branch tip a preflight just found on the push URL: a
+/// plain push of that same commit, whose receipt is already recorded, is skipped.
+#[allow(clippy::too_many_arguments)]
 fn run_push_to_source(
     cwd: &Path,
+    remotes: &CheckoutRemotes,
     remote: &str,
     branch: &str,
     set_upstream: bool,
     force: PushForce,
-    recorded_source: Option<&str>,
     context: Option<(&ChangeGroup, &RepoEntry)>,
+    remote_tip: Option<&str>,
 ) -> Result<()> {
-    let tracking = crate::contribution::push_tracking(cwd, remote, branch, recorded_source)?;
+    let recorded_source = match context {
+        Some((_, repo)) if crate::contribution::cross_repository(repo)? => {
+            crate::contribution::source(repo)
+        }
+        _ => None,
+    };
+    let tracking =
+        crate::contribution::push_tracking(cwd, remotes, remote, branch, recorded_source)?;
+    let pushed_sha = match (&tracking, remotes.branch_head(branch)) {
+        (None, _) => None,
+        (Some(_), Some(head)) => Some(head.to_owned()),
+        (Some(_), None) => Some(rev_parse(cwd, &format!("refs/heads/{branch}"))?),
+    };
+    if force == PushForce::No
+        && !set_upstream
+        && pushed_sha.is_some()
+        && remote_tip == pushed_sha.as_deref()
+        && tracking
+            .as_ref()
+            .and_then(|tracking| tracking.expected.as_deref())
+            == remote_tip
+    {
+        return Ok(());
+    }
     // Resolve and validate once: a retry must never acquire a newer lease.
     let lease = if force.wants_lease() {
         Some(resolve_push_lease(
             cwd,
+            remotes,
             remote,
             branch,
             tracking.as_ref(),
@@ -335,10 +410,6 @@ fn run_push_to_source(
     } else {
         None
     };
-    let pushed_sha = tracking
-        .as_ref()
-        .map(|_| rev_parse(cwd, &format!("refs/heads/{branch}")))
-        .transpose()?;
     let result = crate::retry::retry_transient(
         "push",
         crate::retry::GIT_PUSH_ATTEMPTS,
@@ -393,12 +464,13 @@ struct PushLease {
 
 fn resolve_push_lease(
     cwd: &Path,
+    remotes: &CheckoutRemotes,
     remote: &str,
     branch: &str,
     tracking: Option<&crate::contribution::PushTracking>,
     context: Option<(&ChangeGroup, &RepoEntry)>,
 ) -> Result<PushLease> {
-    let raw_push_url = crate::contribution::git_remote_url(cwd, remote, true)?;
+    let raw_push_url = remotes.git_remote_url(remote, true)?;
     let push_url = sanitized_push_url(&raw_push_url);
     let reference = format!("refs/heads/{branch}");
     let tip = remote_ref_sha(cwd, &raw_push_url, &reference)
@@ -552,19 +624,26 @@ pub(crate) fn ensure_open_bundle_branches_on_origin(
 
     ensure_no_pending_rewrite(root, bundle)?;
     crate::contribution::validate_bundle(bundle)?;
+    let mut checkouts = Vec::new();
     for repo in &bundle.repos {
-        if let Some(cwd) = branch_push_dir(root, repo) {
-            let mut resolved = repo.clone();
-            if crate::contribution::discover(&cwd, &mut resolved)? {
-                bail!("{}: contribution identity is not recorded; run knit push or publish create for this repository before syncing", repo.id);
+        let checkout = match branch_push_dir(root, repo) {
+            Some(cwd) => {
+                let remotes = CheckoutRemotes::read(&cwd)?;
+                let mut resolved = repo.clone();
+                if remotes.discover(&mut resolved)? {
+                    bail!("{}: contribution identity is not recorded; run knit push or publish create for this repository before syncing", repo.id);
+                }
+                if crate::contribution::configured(repo) {
+                    remotes.push_remote(repo)?;
+                }
+                Some((cwd, remotes))
             }
-            if crate::contribution::configured(repo) {
-                crate::contribution::push_remote(&cwd, repo)?;
-            }
-        }
+            None => None,
+        };
+        checkouts.push(checkout);
     }
     let mut pending = Vec::new();
-    for repo in &bundle.repos {
+    for (repo, checkout) in bundle.repos.iter().zip(checkouts) {
         // No git remote recorded: the branch/artifact coupling cannot apply.
         let Some(remote_url) = crate::contribution::source(repo) else {
             continue;
@@ -574,7 +653,7 @@ pub(crate) fn ensure_open_bundle_branches_on_origin(
         };
         let reference = format!("refs/heads/{branch}");
 
-        let Some(cwd) = branch_push_dir(root, repo) else {
+        let Some((cwd, remotes)) = checkout else {
             // Artifact-only workspace (e.g. a pulled bundle without local
             // checkouts): nothing to push from, so verification-only against
             // the recorded remote URL.
@@ -591,13 +670,16 @@ pub(crate) fn ensure_open_bundle_branches_on_origin(
             continue;
         };
 
-        let local_tip = ref_commit_sha(&cwd, branch).with_context(|| {
-            format!(
-                "repo {}: failed to resolve feature branch {branch}",
-                repo.id
-            )
-        })?;
-        let push_remote = crate::contribution::push_remote(&cwd, repo)?;
+        let local_tip = match remotes.branch_head(branch) {
+            Some(head) => Some(head.to_owned()),
+            None => ref_commit_sha(&cwd, branch).with_context(|| {
+                format!(
+                    "repo {}: failed to resolve feature branch {branch}",
+                    repo.id
+                )
+            })?,
+        };
+        let push_remote = remotes.push_remote(repo)?;
         let verify_remote = if crate::contribution::configured(repo) {
             remote_url
         } else {
@@ -622,14 +704,24 @@ pub(crate) fn ensure_open_bundle_branches_on_origin(
         if remote_sha.as_deref() == Some(local_tip.as_str()) {
             continue;
         }
-        pending.push((repo, cwd, push_remote, branch, local_tip));
+        pending.push((repo, cwd, remotes, push_remote, branch, local_tip));
     }
-    for (repo, cwd, push_remote, _, _) in &pending {
-        crate::author::preflight_push(cwd, repo, push_remote, false)?;
+    for (repo, cwd, remotes, push_remote, _, _) in &pending {
+        crate::author::preflight_push(cwd, remotes, repo, push_remote, false)?;
     }
     let mut pushed = Vec::new();
-    for (repo, cwd, push_remote, branch, local_tip) in pending {
-        run_push_to(&cwd, &push_remote, branch, true, PushForce::No).map_err(|error| {
+    for (repo, cwd, remotes, push_remote, branch, local_tip) in pending {
+        run_push_to_source(
+            &cwd,
+            &remotes,
+            &push_remote,
+            branch,
+            true,
+            PushForce::No,
+            None,
+            None,
+        )
+        .map_err(|error| {
             anyhow!(
                 "repo {}: feature branch {branch} is not on origin and could not be pushed: {error:#}",
                 repo.id
