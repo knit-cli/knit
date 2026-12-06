@@ -362,3 +362,52 @@ fn a_live_blocker_that_is_not_a_conflict_holds_landing_without_land_update() {
 
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn a_reviewed_branch_behind_its_base_points_at_land_update_until_it_is_merged_in() {
+    let root = unique_temp_dir();
+    let (_remote, backend, collaborator) = init_remote_repo(&root, "backend");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["bundle", "venue capacity"]);
+    knit(&workspace, ["bundle", "add", backend.to_str().unwrap()]);
+    let feature = workspace.join(".knit/worktrees/venue-capacity/backend");
+    append_line(&feature.join("app.txt"), "feature update");
+    knit(&workspace, ["commit", "--all", "-m", "Feature update"]);
+    let fake_gh_dir = root.join("fake-gh");
+    let fake_bin = root.join("fake-bin");
+    write_fake_gh(&fake_bin, &fake_gh_dir);
+    knit_with_fake_gh(
+        &workspace,
+        ["publish", "create", "--github", "--no-sync"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    fs::write(collaborator.join("base.txt"), "upstream change\n").unwrap();
+    git(&collaborator, ["add", "base.txt"]);
+    git(&collaborator, ["commit", "-m", "Upstream change"]);
+    git(&collaborator, ["push", "origin", "main"]);
+    git(&backend, ["pull", "-q", "--ff-only"]);
+
+    let status = knit(&workspace, ["status"]);
+    assert!(status.contains("1 commit behind origin/main"), "{status}");
+    assert!(
+        status.contains("`knit land update --push backend`"),
+        "{status}"
+    );
+    assert!(!status.contains("knit rebase"), "{status}");
+    assert_eq!(status_json(&workspace)["repos"][0]["commitsBehindBase"], 1);
+
+    knit_with_fake_gh(
+        &workspace,
+        ["land", "update", "--push", "backend"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    let status = knit(&workspace, ["status"]);
+    assert!(!status.contains("behind"), "{status}");
+    assert!(status_json(&workspace)["repos"][0]
+        .get("commitsBehindBase")
+        .is_none());
+    fs::remove_dir_all(root).unwrap();
+}
