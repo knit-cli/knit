@@ -10,23 +10,39 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
-static PROJECT_OVERRIDE: Mutex<Option<String>> = Mutex::new(None);
-
-pub fn set_project_override(project: Option<String>) {
-    *PROJECT_OVERRIDE
-        .lock()
-        .expect("project override lock poisoned") = project;
+/// What credential selection needs beyond a checkout path: an explicitly
+/// selected project, and while a clone runs, the workspace being created
+/// (its project decides, whatever the caller's cwd or `--project`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CredentialContext {
+    pub project: Option<String>,
+    pub clone_root: Option<PathBuf>,
 }
 
-/// The currently selected project override, for callers that temporarily
-/// change it and must restore the previous value afterwards.
-pub fn current_project_override() -> Option<String> {
-    PROJECT_OVERRIDE
+// Git and forge calls reach credential selection from code that carries no
+// context, so the running command's context lives here and is read once by
+// each entry point of this module and `auth_git`.
+static COMMAND_CONTEXT: Mutex<CredentialContext> = Mutex::new(CredentialContext {
+    project: None,
+    clone_root: None,
+});
+
+fn command_slot() -> MutexGuard<'static, CredentialContext> {
+    COMMAND_CONTEXT
         .lock()
-        .expect("project override lock poisoned")
-        .clone()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The running command's credential context.
+pub fn command_context() -> CredentialContext {
+    command_slot().clone()
+}
+
+/// Select the project the running command resolves credentials for.
+pub fn set_project_override(project: Option<String>) {
+    command_slot().project = project;
 }
 
 /// Repo id → remote URL for repositories the project's full membership knows
@@ -72,14 +88,10 @@ pub fn save_known_pending_repos(
     store::write_json(&path, &Known { repos })
 }
 
-// Clone resolution uses the destination project, regardless of the caller's cwd.
-static CLONE_ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
-
+/// Resolve the running command's credentials in the clone destination
+/// `root` until the guard drops.
 pub fn activate_clone_root(root: PathBuf) -> CloneCredentialGuard {
-    let previous = CLONE_ROOT
-        .lock()
-        .expect("clone root lock poisoned")
-        .replace(root);
+    let previous = command_slot().clone_root.replace(root);
     CloneCredentialGuard { previous }
 }
 
@@ -89,12 +101,8 @@ pub struct CloneCredentialGuard {
 
 impl Drop for CloneCredentialGuard {
     fn drop(&mut self) {
-        *CLONE_ROOT.lock().expect("clone root lock poisoned") = self.previous.take();
+        command_slot().clone_root = self.previous.take();
     }
-}
-
-pub fn clone_credential_root() -> Option<PathBuf> {
-    CLONE_ROOT.lock().expect("clone root lock poisoned").clone()
 }
 
 /// Validate `--credential` names before a clone changes anything: each name
@@ -589,12 +597,20 @@ fn bitbucket_default_eligibility(
 /// `--credential` selection) covers the target, even when the assignment
 /// names the same default.
 pub(crate) fn bitbucket_host_default(cwd: &Path, remote: &str) -> Result<Option<String>> {
+    bitbucket_host_default_in(&command_context(), cwd, remote)
+}
+
+fn bitbucket_host_default_in(
+    ctx: &CredentialContext,
+    cwd: &Path,
+    remote: &str,
+) -> Result<Option<String>> {
     if is_local_remote(remote) {
         return Ok(None);
     }
     let target = remote_target(remote)?;
     let registry = load()?;
-    let context = credential_context(&registry, cwd)?;
+    let context = credential_context(&registry, ctx, cwd)?;
     bitbucket_default_eligibility(
         &registry,
         context
@@ -640,12 +656,20 @@ pub(crate) fn git_fallback_with_context(
 /// [`select_credential`] would use (active clone root included), then
 /// delegates to [`git_fallback_with_context`].
 pub(crate) fn git_fallback(cwd: &Path, remote: &str) -> Result<Option<GitFallback>> {
+    git_fallback_in(&command_context(), cwd, remote)
+}
+
+pub(crate) fn git_fallback_in(
+    ctx: &CredentialContext,
+    cwd: &Path,
+    remote: &str,
+) -> Result<Option<GitFallback>> {
     if is_local_remote(remote) {
         return Ok(None);
     }
     let target = remote_target(remote)?;
     let registry = load()?;
-    let context = credential_context(&registry, cwd)?;
+    let context = credential_context(&registry, ctx, cwd)?;
     git_fallback_with_context(
         &registry,
         context
@@ -682,7 +706,7 @@ pub(crate) fn record_git_fallback(
     }
     let _lock = lock()?;
     let registry = load()?;
-    let context = credential_context(&registry, cwd)?;
+    let context = credential_context(&registry, &command_context(), cwd)?;
     let selected = bitbucket_default_eligibility(
         &registry,
         context
@@ -1224,14 +1248,17 @@ pub(crate) fn optional_project_context(
     cwd: &Path,
     explicit: Option<&str>,
 ) -> Result<Option<(PathBuf, KnitProject)>> {
+    optional_project_context_in(&command_context(), cwd, explicit)
+}
+
+pub(crate) fn optional_project_context_in(
+    ctx: &CredentialContext,
+    cwd: &Path,
+    explicit: Option<&str>,
+) -> Result<Option<(PathBuf, KnitProject)>> {
     let root = context_root(cwd).context("No Knit workspace found for forge credential setup")?;
     let config = store::load_config(&root)?;
-    let selected = explicit.map(str::to_owned).or_else(|| {
-        PROJECT_OVERRIDE
-            .lock()
-            .expect("project override lock poisoned")
-            .clone()
-    });
+    let selected = explicit.map(str::to_owned).or_else(|| ctx.project.clone());
     let project = if let Some(project) = selected {
         project
     } else {
@@ -1457,6 +1484,7 @@ pub fn resolve_repository(
     provider: &str,
     repository: &str,
 ) -> Result<Option<ResolvedCredential>> {
+    let ctx = command_context();
     let registry = load()?;
     // With no Knit credentials or assignments, preserve the provider's own
     // authentication path. A process launched from a workspace must not make
@@ -1479,7 +1507,7 @@ pub fn resolve_repository(
         if context_root(cwd).is_none() {
             return Ok(None);
         }
-        let Some((root, project)) = optional_project_context(cwd, None)? else {
+        let Some((root, project)) = optional_project_context_in(&ctx, cwd, None)? else {
             return Ok(None);
         };
         let key = project_key(&root, &project.id)?;
@@ -1535,7 +1563,7 @@ pub fn resolve_repository(
         }
     })()?;
     if let Some(remote) = project_matches {
-        return resolve(cwd, Some(&remote));
+        return resolve_in(&ctx, cwd, Some(&remote));
     }
     // No project context: the checkout's actual origin is the only permitted
     // evidence, and only when it IS the explicit provider/repository target.
@@ -1551,7 +1579,7 @@ pub fn resolve_repository(
         .map(|forge| forge.id().to_owned())
         .map(|value| canonical_provider(&value));
     if origin_provider.as_deref() == Some(wanted.as_str()) && path == repository {
-        return resolve(cwd, Some(&origin));
+        return resolve_in(&ctx, cwd, Some(&origin));
     }
     bail!(
         "Checkout origin ({host}/{path}) does not match the explicit {provider} target \
@@ -1597,8 +1625,10 @@ pub(crate) fn provider_for_remote(cwd: &Path, remote: &str) -> Result<Option<Str
     }
     let registry = load()?;
     let target = remote_target(remote)?;
-    Ok(select_credential(&registry, cwd, &target)?
-        .map(|name| registry.credentials[&name].provider.clone()))
+    Ok(
+        select_credential(&registry, &command_context(), cwd, &target)?
+            .map(|name| registry.credentials[&name].provider.clone()),
+    )
 }
 
 /// A token for one GitHub repository from `KNIT_GITHUB_TOKENS`: a JSON object
@@ -1637,6 +1667,14 @@ fn github_account_token(raw: &str, repository: &str) -> Option<String> {
 }
 
 pub fn resolve(cwd: &Path, remote: Option<&str>) -> Result<Option<ResolvedCredential>> {
+    resolve_in(&command_context(), cwd, remote)
+}
+
+pub(crate) fn resolve_in(
+    ctx: &CredentialContext,
+    cwd: &Path,
+    remote: Option<&str>,
+) -> Result<Option<ResolvedCredential>> {
     let origin;
     let remote = match remote {
         Some(remote) => remote,
@@ -1654,7 +1692,7 @@ pub fn resolve(cwd: &Path, remote: Option<&str>) -> Result<Option<ResolvedCreden
     let origin = remote_origin(remote)?;
     let target = (origin.host.clone(), origin.path.clone());
     let registry = load()?;
-    let Some(name) = select_credential(&registry, cwd, &target)? else {
+    let Some(name) = select_credential(&registry, ctx, cwd, &target)? else {
         return Ok(None);
     };
     ensure_token_transport(&registry, &origin)?;
@@ -1671,13 +1709,14 @@ pub fn resolve(cwd: &Path, remote: Option<&str>) -> Result<Option<ResolvedCreden
 /// ambient access. A clone pins context to its destination, never its parent.
 pub(crate) fn select_credential(
     registry: &AuthStore,
+    ctx: &CredentialContext,
     cwd: &Path,
     target: &(String, String),
 ) -> Result<Option<String>> {
     if registry.projects.values().all(BTreeMap::is_empty) {
         return default_binding(registry, &target.0).map(|name| name.map(str::to_owned));
     }
-    let context = credential_context(registry, cwd)?;
+    let context = credential_context(registry, ctx, cwd)?;
     select_credential_with_context(
         registry,
         context
@@ -1687,17 +1726,21 @@ pub(crate) fn select_credential(
     )
 }
 
-/// The project context credential selection resolves in: the active clone
-/// root's project while a clone is in flight (ignoring outer `--project`
-/// and bundle context), else the context of `cwd` itself when it sits in a
+/// The project context credential selection resolves in: the clone root's
+/// project while a clone is in flight (ignoring outer `--project` and
+/// bundle context), else the context of `cwd` itself when it sits in a
 /// workspace. Factored out of [`select_credential`] so derived queries —
 /// like Bitbucket host-default fallback eligibility — resolve the exact
 /// same context instead of diverging.
-fn credential_context(registry: &AuthStore, cwd: &Path) -> Result<Option<(PathBuf, KnitProject)>> {
+fn credential_context(
+    registry: &AuthStore,
+    ctx: &CredentialContext,
+    cwd: &Path,
+) -> Result<Option<(PathBuf, KnitProject)>> {
     if registry.projects.values().all(BTreeMap::is_empty) {
         return Ok(None);
     }
-    match clone_credential_root() {
+    match ctx.clone_root.clone() {
         Some(root) => {
             // The clone's active project ignores outer --project and bundle context.
             let project = store::load_config(&root)?
@@ -1715,7 +1758,7 @@ fn credential_context(registry: &AuthStore, cwd: &Path) -> Result<Option<(PathBu
                 .flatten();
             Ok(project.map(|project| (root, project)))
         }
-        None if context_root(cwd).is_some() => optional_project_context(cwd, None),
+        None if context_root(cwd).is_some() => optional_project_context_in(ctx, cwd, None),
         None => Ok(None),
     }
 }
@@ -2587,7 +2630,13 @@ mod tests {
         upgrade(&mut registry);
         let cwd = std::env::temp_dir();
         let selected = |remote: &str| {
-            select_credential(&registry, &cwd, &remote_target(remote).unwrap()).unwrap()
+            select_credential(
+                &registry,
+                &CredentialContext::default(),
+                &cwd,
+                &remote_target(remote).unwrap(),
+            )
+            .unwrap()
         };
         assert_eq!(
             selected("https://gitlab.company.test:8443/group/app.git").as_deref(),
@@ -3312,27 +3361,31 @@ mod tests {
         store.ambient.clear();
         save(&store).unwrap();
 
-        // The outer process context selects the outer project (as a command
-        // run from a parent bundle worktree would). The guarded clone section
-        // pins assignments to the clone root: its project must answer, not
-        // the override — the outer project has no `c-r` repository at all.
-        set_project_override(Some("outerproj".into()));
-        let guard = activate_clone_root(clone_root.clone());
-        let resolved = resolve(&outer, Some("https://github.com/org/c.git"))
+        // The outer context selects the outer project (as a command run from
+        // a parent bundle worktree would). A clone root pins assignments to
+        // the clone's project: it must answer, not the selected project —
+        // the outer project has no `c-r` repository at all.
+        let cloning = CredentialContext {
+            project: Some("outerproj".into()),
+            clone_root: Some(clone_root.clone()),
+        };
+        let resolved = resolve_in(&cloning, &outer, Some("https://github.com/org/c.git"))
             .expect("clone root assignment resolution failed");
         assert_eq!(
             resolved.as_ref().map(|credential| credential.name.as_str()),
             Some("work"),
             "clone root's own project must resolve the clone repositories"
         );
-        drop(guard);
-        set_project_override(None);
 
         // Normal (non-clone) context is unchanged: the outer project's own
         // repository resolves through the regular path.
-        let resolved = resolve(&outer, Some("https://github.com/org/o.git"))
-            .expect("outer assignment resolution failed")
-            .expect("outer repository should resolve");
+        let resolved = resolve_in(
+            &CredentialContext::default(),
+            &outer,
+            Some("https://github.com/org/o.git"),
+        )
+        .expect("outer assignment resolution failed")
+        .expect("outer repository should resolve");
         assert_eq!(resolved.name, "work");
     }
 
@@ -3874,14 +3927,17 @@ mod tests {
         let shared = "https://bitbucket.org/team/shared.git";
         bind("shared", Some("bb-def"));
         assert_eq!(bitbucket_host_default(&outer, shared).unwrap(), None);
-        {
-            let _guard = activate_clone_root(clone_root);
-            assert_eq!(
-                bitbucket_host_default(&outer, shared).unwrap().as_deref(),
-                Some("bb-def"),
-                "the clone root context must win over the outer binding"
-            );
-        }
+        let cloning = CredentialContext {
+            project: None,
+            clone_root: Some(clone_root),
+        };
+        assert_eq!(
+            bitbucket_host_default_in(&cloning, &outer, shared)
+                .unwrap()
+                .as_deref(),
+            Some("bb-def"),
+            "the clone root context must win over the outer binding"
+        );
         assert_eq!(bitbucket_host_default(&outer, shared).unwrap(), None);
 
         // Clearing removes exactly the canonical entry.

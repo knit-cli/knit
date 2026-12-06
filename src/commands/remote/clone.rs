@@ -1951,7 +1951,9 @@ fn selected_credential_failure_hint(
 ) -> Option<String> {
     let target = crate::auth::remote_target(remote_url).ok()?;
     let registry = crate::auth::load().ok()?;
-    let name = crate::auth::select_credential(&registry, root, &target).ok()??;
+    let name =
+        crate::auth::select_credential(&registry, &crate::auth::command_context(), root, &target)
+            .ok()??;
     let denied = is_auth_shaped_failure(failure);
     let update = credential_update_advice(&name, registry.credentials.get(&name)?);
     if failure.contains("requires environment variable") || failure.contains("has no saved token") {

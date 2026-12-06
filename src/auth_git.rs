@@ -35,9 +35,10 @@ pub fn configure(
         command.env("GIT_ASKPASS", "");
         command.arg("-c").arg("core.askPass=");
     }
+    let context = auth::command_context();
     if changes_repository(args) {
         let registry = auth::load()?;
-        if let Ok((root, project)) = auth::project_context(cwd, None) {
+        if let Ok(Some((root, project))) = auth::optional_project_context_in(&context, cwd, None) {
             if registry
                 .projects
                 .get(&auth::project_key(&root, &project.id)?)
@@ -51,7 +52,7 @@ pub fn configure(
     for target in targets {
         let urls = remote_urls(cwd, &target, operation == "push");
         for remote in urls {
-            if let Some(fallback) = auth::git_fallback(cwd, &remote)? {
+            if let Some(fallback) = auth::git_fallback_in(&context, cwd, &remote)? {
                 let ssh = fallback.transport == auth::GitFallbackTransport::Ssh;
                 crate::git_fallback::configure_native(cwd, command, ssh);
                 if ssh {
@@ -63,7 +64,7 @@ pub fn configure(
                 }
                 continue;
             }
-            let Some(credential) = auth::resolve(cwd, Some(&remote))? else {
+            let Some(credential) = auth::resolve_in(&context, cwd, Some(&remote))? else {
                 continue;
             };
             let (scheme, host, path) = exact_target(&remote)?;
@@ -384,7 +385,7 @@ fn resolve_helper_get(context: Option<(PathBuf, String)>) -> Result<Option<Resol
     if !normalized_host.eq_ignore_ascii_case(host) {
         bail!("Git credential request host does not match the reconstructed target");
     }
-    let cwd = match context {
+    let (cwd, context) = match context {
         Some((root, project_id)) => {
             let path = crate::store::project_path(&root, &project_id);
             let project: KnitProject = crate::store::read_json(&path).with_context(|| {
@@ -399,14 +400,18 @@ fn resolve_helper_get(context: Option<(PathBuf, String)>) -> Result<Option<Resol
                     root.display()
                 );
             }
-            // Pin this single helper process to the explicit workspace and
-            // project; the override is process-local state.
-            auth::set_project_override(Some(project.id));
-            root
+            let context = auth::CredentialContext {
+                project: Some(project.id),
+                clone_root: None,
+            };
+            (root, context)
         }
-        None => std::env::current_dir().context("locating checkout for Git credential request")?,
+        None => (
+            std::env::current_dir().context("locating checkout for Git credential request")?,
+            auth::CredentialContext::default(),
+        ),
     };
-    auth::resolve(&cwd, Some(&url))
+    auth::resolve_in(&context, &cwd, Some(&url))
 }
 
 fn shell_quote(value: &str) -> String {
