@@ -217,6 +217,7 @@ impl Forge for Bitbucket {
                 .merge_commit
                 .and_then(|c| c.hash)
                 .filter(|sha| !sha.trim().is_empty())
+                .map(|sha| full_commit_id(target, &repo, &sha).unwrap_or(sha))
         } else {
             None
         })
