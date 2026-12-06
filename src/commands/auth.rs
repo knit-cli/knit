@@ -434,18 +434,26 @@ pub fn run(command: AuthCommand) -> Result<()> {
             {
                 bail!("Credential `{name}` is assigned to repositories. Reassign them with `knit auth use`, or clear their assignments first.");
             }
-            if store.credentials.remove(&name).is_none() {
+            let Some(removed) = store.credentials.remove(&name) else {
                 bail!("Unknown credential `{name}`.");
-            }
-            // A removed default leaves the host without one until the next
-            // first-add or explicit choice; its scoping marker goes with it.
+            };
             store.defaults.retain(|_, default| default != &name);
             store.scoped_credentials.remove(&name);
+            // The one token left on the host takes over, as a first token does.
+            let heir = store
+                .credentials
+                .iter()
+                .find(|(_, spec)| spec.host == removed.host)
+                .map(|(left, _)| left.clone())
+                .filter(|left| auth::stage_default_if_absent(&mut store, &removed.host, left));
             auth::save(&store)?;
             auth::remove_token(&name)?;
             drop(lock);
             refresh_plain_git_helper_for_cwd();
             println!("Removed credential `{name}` from this machine.");
+            if let Some(heir) = heir {
+                println!("`{heir}` is now the default token for {}.", removed.host);
+            }
             Ok(())
         }
         AuthCommand::AllowHttp { host, revoke } => allow_http(&host, revoke),

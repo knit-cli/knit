@@ -579,3 +579,28 @@ fn migrate_upgrades_an_old_credential_store_once() {
         .ok(&["migrate", "--check"], None)
         .contains("No migrations needed"));
 }
+
+#[test]
+fn removing_the_default_token_hands_the_host_to_the_one_left() {
+    let f = Fixture::new();
+    f.add("first");
+    f.add("second");
+    f.add("third");
+    let default_of = |f: &Fixture| {
+        let store: Value =
+            serde_json::from_slice(&fs::read(f.home.join("forge-auth.json")).unwrap()).unwrap();
+        store["defaults"]["github.com"].clone()
+    };
+    assert_eq!(default_of(&f), "first");
+
+    let two_left = f.ok(&["auth", "remove", "first"], None);
+    assert!(!two_left.contains("is now the default"), "{two_left}");
+    assert!(default_of(&f).is_null());
+
+    let one_left = f.ok(&["auth", "remove", "second"], None);
+    assert!(
+        one_left.contains("`third` is now the default token for github.com."),
+        "{one_left}"
+    );
+    assert_eq!(default_of(&f), "third");
+}
