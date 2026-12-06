@@ -645,40 +645,26 @@ fn preflight_provider_revert(
 
 fn apply_operation(worktree: &Path, repo_id: &str, operation: &RevertOperation) -> Result<()> {
     let sha = operation_sha(operation)?;
-    match operation.kind {
-        RevertOpKind::Revert => git_output(
-            worktree,
-            [
-                OsString::from("revert"),
-                OsString::from("--no-commit"),
-                OsString::from(sha),
-            ],
-        )
-        .with_context(|| {
-            format!(
-                "{repo_id}: failed to revert {}. Resolve the git state manually before retrying.",
-                short_sha(sha)
-            )
-        })?,
-        RevertOpKind::CherryPick => git_output(
-            worktree,
-            [
-                OsString::from("cherry-pick"),
-                OsString::from("--no-commit"),
-                OsString::from(sha),
-            ],
-        )
-        .with_context(|| {
-            format!(
-                "{repo_id}: failed to cherry-pick {}. Resolve the git state manually before retrying.",
-                short_sha(sha)
-            )
-        })?,
+    let verb = match operation.kind {
+        RevertOpKind::Revert => "revert",
+        RevertOpKind::CherryPick => "cherry-pick",
         RevertOpKind::PrRevert => {
             bail!("{repo_id}: provider PR reverts are not applied as local git operations.")
         }
     };
-
+    let mut args = vec![verb, "--no-commit"];
+    // A merge of the base into the branch is undone or replayed relative to
+    // the branch's own first parent: what the merge brought in.
+    if super::fallback::parents(worktree, sha)?.len() > 1 {
+        args.extend(["-m", "1"]);
+    }
+    args.push(sha);
+    git_output(worktree, args).with_context(|| {
+        format!(
+            "{repo_id}: failed to {verb} {}. Resolve the git state manually before retrying.",
+            short_sha(sha)
+        )
+    })?;
     Ok(())
 }
 
