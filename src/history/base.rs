@@ -126,6 +126,11 @@ fn repo_checkout(root: &Path, repo: &crate::model::ProjectRepoEntry) -> PathBuf 
 
 /// One repository's base commits: the first-parent line below `head`, bounded
 /// by the configured depth or the oldest usable bundle anchor.
+///
+/// Each anchor is checked with the walk that lists the events down to it: the
+/// first-parent line from `head` that stops above the anchor's parents ends on
+/// the anchor exactly when the anchor is on that line. The longest such walk
+/// is the oldest anchor's. With no usable anchor the latest 200 commits are read.
 fn first_parent_events(
     checkout: &Path,
     project_id: &str,
@@ -135,22 +140,61 @@ fn first_parent_events(
     bundles: &[(PathBuf, ChangeGroup)],
     metadata: &serde_json::Value,
 ) -> Result<Vec<HistoryEvent>> {
-    let limit = match depth {
-        Some(crate::model::BaseCommitDepth::Count(count)) => Some(count),
-        Some(crate::model::BaseCommitDepth::All(_)) => None,
-        None => Some(anchor_depth(checkout, head, &anchors(bundles, &repo.id))?),
+    let log = |bound: &[String]| {
+        let mut args = vec![
+            "log".to_string(),
+            "--first-parent".into(),
+            "--no-show-signature".into(),
+            "--format=%H%x00%P%x00%cI%x00%s".into(),
+            head.to_string(),
+        ];
+        args.extend(bound.iter().cloned());
+        args.push("--".into());
+        crate::git::git_output(checkout, args)
     };
-    let mut args = vec![
-        "log".to_string(),
-        "--first-parent".into(),
-        "--no-show-signature".into(),
-        "--format=%H%x00%P%x00%cI%x00%s".into(),
-    ];
-    if let Some(limit) = limit {
-        args.push(format!("--max-count={limit}"));
-    }
-    args.extend([head.to_string(), "--".into()]);
-    let log = crate::git::git_output(checkout, args)?;
+    let log = match depth {
+        Some(crate::model::BaseCommitDepth::Count(count)) => {
+            log(&[format!("--max-count={count}")])?
+        }
+        Some(crate::model::BaseCommitDepth::All(_)) => log(&[])?,
+        None => {
+            let mut oldest: Option<String> = None;
+            for anchor in anchors(bundles, &repo.id) {
+                // Recorded SHA fields must not become Git options or revision syntax.
+                if !matches!(anchor.len(), 40 | 64)
+                    || !anchor.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    continue;
+                }
+                // An anchor on the longest walk so far is newer than its end.
+                if oldest.as_ref().is_some_and(|walk| {
+                    walk.lines()
+                        .any(|line| line.split('\0').next() == Some(anchor.as_str()))
+                }) {
+                    continue;
+                }
+                let Ok(walk) = log(&["--not".into(), format!("{anchor}^@")]) else {
+                    continue;
+                };
+                let ends_on_anchor = walk
+                    .lines()
+                    .last()
+                    .and_then(|line| line.split('\0').next())
+                    .is_some_and(|sha| sha.eq_ignore_ascii_case(&anchor));
+                if ends_on_anchor
+                    && oldest
+                        .as_ref()
+                        .is_none_or(|oldest| walk.lines().count() > oldest.lines().count())
+                {
+                    oldest = Some(walk);
+                }
+            }
+            match oldest {
+                Some(walk) => walk,
+                None => log(&["--max-count=200".into()])?,
+            }
+        }
+    };
     let mut events = Vec::new();
     for line in log.lines() {
         let columns = line.splitn(4, '\0').collect::<Vec<_>>();
@@ -259,45 +303,6 @@ fn anchors(bundles: &[(PathBuf, ChangeGroup)], repo_id: &str) -> BTreeSet<String
         .filter(|repo| repo.id == repo_id)
         .filter_map(|repo| repo.base_sha.clone())
         .collect()
-}
-
-/// Find the oldest anchor on the observed first-parent chain, inclusively.
-/// Count only the range above each recorded anchor, then verify its exact
-/// first-parent position: ordinary ancestry also admits merged side branches.
-/// Git performs the graph walk without returning the entire repository log;
-/// the final metadata walk is bounded at the oldest usable anchor. With no
-/// usable anchor it reads only the latest 200 commits. Dates are irrelevant.
-fn anchor_depth(checkout: &Path, head: &str, anchors: &BTreeSet<String>) -> Result<u64> {
-    let mut oldest = None;
-    for anchor in anchors {
-        // Recorded SHA fields must not become Git options or revision syntax.
-        if !matches!(anchor.len(), 40 | 64) || !anchor.bytes().all(|b| b.is_ascii_hexdigit()) {
-            continue;
-        }
-        let Ok(count) = crate::git::git_output(
-            checkout,
-            [
-                "rev-list",
-                "--first-parent",
-                "--count",
-                &format!("{anchor}..{head}"),
-                "--",
-            ],
-        ) else {
-            continue;
-        };
-        let count: u64 = count.trim().parse().context("invalid first-parent count")?;
-        let Ok(at_depth) = crate::git::git_output(
-            checkout,
-            ["rev-parse", "--verify", &format!("{head}~{count}")],
-        ) else {
-            continue;
-        };
-        if at_depth.trim().eq_ignore_ascii_case(anchor) {
-            oldest = Some(oldest.unwrap_or(0).max(count.saturating_add(1)));
-        }
-    }
-    Ok(oldest.unwrap_or(200))
 }
 
 #[cfg(test)]
@@ -514,23 +519,18 @@ mod tests {
         let side = fixture.commit("side", &[fixture.commits[1].clone()]);
         let merge = fixture.commit("merge", &[fixture.commits[7].clone(), side.clone()]);
         fixture.git(&["update-ref", "refs/heads/main", &merge]);
-        let head = merge.as_str();
-        for anchor in [side, "f".repeat(40), "--all".into(), "HEAD".into()] {
-            assert_eq!(
-                anchor_depth(&fixture.root.join("repo"), head, &BTreeSet::from([anchor])).unwrap(),
-                200
-            );
-        }
         let unrelated = fixture.commit("unrelated", &[]);
-        assert_eq!(
-            anchor_depth(
-                &fixture.root.join("repo"),
-                head,
-                &BTreeSet::from([unrelated])
-            )
-            .unwrap(),
-            200
-        );
+        for anchor in [
+            side,
+            unrelated,
+            "f".repeat(40),
+            "--all".into(),
+            "HEAD".into(),
+        ] {
+            let mut bundle = fixture.bundle("odd", 0, BundleState::Open);
+            bundle.1.repos[0].base_sha = Some(anchor.clone());
+            assert_eq!(fixture.events(&[bundle]).len(), 9, "{anchor}");
+        }
         let bundles = vec![fixture.bundle("old", 2, BundleState::Archived)];
         let observed = fixture.events(&bundles);
         assert_eq!(observed.len(), 7);

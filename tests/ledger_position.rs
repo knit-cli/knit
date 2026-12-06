@@ -228,7 +228,9 @@ fn committing_on_a_checkout_that_is_behind_warns_and_records_no_rewind() {
     git(&m.b_checkout, ["add", "local.txt"]);
     let commit = m.b(&["commit", "-m", "Local change"]);
     assert!(
-        commit.contains("backend: behind recorded head by 2; run `knit pull`"),
+        commit.contains(&format!(
+            "backend: behind recorded head by 2; {ON_THE_OLDER_HEAD}"
+        )),
         "{commit}"
     );
     let local = bundle(&m.b);
@@ -239,6 +241,149 @@ fn committing_on_a_checkout_that_is_behind_warns_and_records_no_rewind() {
         recorded["commitGroups"].as_array().unwrap()[..]
     );
     assert_eq!(groups.last().unwrap()["message"], "Local change");
+}
+
+const ON_THE_OLDER_HEAD: &str = "this commit goes on the older head. Before pushing, run `knit pull --feature --rebase backend` to replay it on the recorded commits";
+
+const MISSING_TWO: &str = "2 recorded commit(s) made on a newer head are not in this checkout; run `knit pull --feature --rebase backend`";
+
+/// After `knit commit` on a checkout that is behind, the recorded head is the
+/// new commit, which lacks machine A's two commits. The checkout still reads
+/// as missing them, and a forced push cannot replace them on origin.
+#[test]
+fn a_commit_on_a_checkout_that_is_behind_keeps_its_missing_commits_from_being_forced_away() {
+    let m = Machines::new();
+    let ahead = m.a_commits_and_pushes(&["Second change", "Third change"]);
+    m.b(&["sync", "pull", "--bundles"]);
+    fs::write(m.b_checkout.join("local.txt"), "local work\n").unwrap();
+    git(&m.b_checkout, ["add", "local.txt"]);
+    m.b(&["commit", "-m", "Local change"]);
+    let local = head(&m.b_checkout);
+    assert_eq!(bundle(&m.b)["repos"][0]["headSha"], local);
+
+    // Not fetched: the commits cannot be counted, only named as missing.
+    let status = m.b(&["status"]);
+    assert!(
+        status.contains("clean (recorded commits made on a newer head are not in this checkout; run `knit pull --feature --rebase backend`)"),
+        "{status}"
+    );
+
+    git(&m.b_checkout, ["fetch", "origin"]);
+    let status = m.b(&["status"]);
+    assert!(
+        status.contains(&format!("clean ({MISSING_TWO})")),
+        "{status}"
+    );
+    let document: Value = serde_json::from_str(&m.b(&["status", "--json"])).unwrap();
+    assert_eq!(document["repos"][0]["behind"], MISSING_TWO);
+
+    let remote = m.remote_ledger();
+    for args in [vec!["push"], vec!["push", "--force-with-lease"]] {
+        let push = knit_fails_with_env(&m.b_checkout, &args, &ENV);
+        assert!(push.contains(&format!("backend: {MISSING_TWO}")), "{push}");
+    }
+    assert_eq!(m.origin_branch(), ahead[1]);
+    assert_eq!(m.remote_ledger(), remote);
+
+    // The command the note names replays the commit on machine A's commits.
+    m.b(&["pull", "--feature", "--rebase", "backend"]);
+    assert_eq!(git(&m.b_checkout, ["rev-parse", "HEAD~1"]).trim(), ahead[1]);
+    assert!(m.b(&["status"]).contains("clean\n"));
+    m.b(&["push"]);
+    assert_eq!(m.origin_branch(), head(&m.b_checkout));
+}
+
+/// The lease does not depend on the ledger showing where a commit was made:
+/// a recorded commit on origin that this checkout never held is refused even
+/// when the ledger reads as if the local commit followed it.
+#[test]
+fn a_forced_push_refuses_recorded_commits_this_checkout_never_had() {
+    let m = Machines::new();
+    let ahead = m.a_commits_and_pushes(&["Second change", "Third change"]);
+    m.b(&["sync", "pull", "--bundles"]);
+    git(&m.b_checkout, ["fetch", "origin"]);
+    fs::write(m.b_checkout.join("local.txt"), "local work\n").unwrap();
+    git(&m.b_checkout, ["add", "local.txt"]);
+    m.b(&["commit", "-m", "Local change"]);
+
+    // A ledger that hides the fork: the local commit claims to follow A's.
+    let path = m.b.join(".knit/bundles/shared.bundle.json");
+    let mut ledger = bundle(&m.b);
+    let node = ledger["nodes"].as_array_mut().unwrap().last_mut().unwrap();
+    node["repoChanges"][0]["beforeSha"] = json!(ahead[1]);
+    fs::write(&path, serde_json::to_vec_pretty(&ledger).unwrap()).unwrap();
+    assert!(m.b(&["status"]).contains("clean\n"));
+
+    let push = knit_fails_with_env(&m.b_checkout, ["push", "--force-with-lease"], &ENV);
+    assert!(
+        push.contains(&format!(
+            "has 2 recorded commit(s) this checkout never had (up to {}); a forced push would drop them. Bring them in with `knit pull --feature --rebase backend`, then push again.",
+            &ahead[1][..7]
+        )),
+        "{push}"
+    );
+    assert_eq!(m.origin_branch(), ahead[1]);
+
+    m.b(&["pull", "--feature", "--rebase", "backend"]);
+    m.b(&["push", "--force-with-lease"]);
+    assert_eq!(
+        git(&m.origin, ["rev-parse", &format!("{BRANCH}~1")]).trim(),
+        ahead[1]
+    );
+}
+
+/// Rewrites of commits this checkout held still force-push: an amend made
+/// with git, a squash and a rebase made with Knit, also once the branch's
+/// reflog no longer remembers the replaced head.
+#[test]
+fn local_rewrites_of_held_commits_can_be_force_pushed() {
+    let m = Machines::new();
+    m.a_commits_and_pushes(&["Second change"]);
+    let a = |args: &[&str]| knit_with_env(&m.a, args, &ENV);
+    let expire = || {
+        git(
+            &m.a_checkout,
+            [
+                "reflog",
+                "expire",
+                "--expire=all",
+                &format!("refs/heads/{BRANCH}"),
+            ],
+        );
+    };
+
+    git(
+        &m.a_checkout,
+        ["commit", "--amend", "-m", "Second change, amended"],
+    );
+    expire();
+    a(&["push", "--force-with-lease"]);
+    assert_eq!(m.origin_branch(), head(&m.a_checkout));
+
+    a(&["squash", "-m", "Both changes"]);
+    expire();
+    a(&["push", "--force-with-lease"]);
+    assert_eq!(m.origin_branch(), head(&m.a_checkout));
+
+    let writer = m.a.join("base-writer");
+    git(
+        &m.a,
+        [
+            "clone",
+            m.origin.to_str().unwrap(),
+            writer.to_str().unwrap(),
+        ],
+    );
+    configure_git_user(&writer);
+    fs::write(writer.join("base.txt"), "base moved\n").unwrap();
+    git(&writer, ["add", "."]);
+    git(&writer, ["commit", "-m", "Move the base"]);
+    git(&writer, ["push", "origin", "main"]);
+    a(&["rebase"]);
+    expire();
+    a(&["push", "--force-with-lease"]);
+    assert_eq!(m.origin_branch(), head(&m.a_checkout));
+    assert!(m.a_checkout.join("base.txt").exists());
 }
 
 /// Looking at the recorded head is not holding it. A detached checkout of the
@@ -432,7 +577,9 @@ fn committing_on_a_checkout_that_is_behind_with_local_commits_records_no_diverge
     git(&m.b_checkout, ["add", "more.txt"]);
     let commit = m.b(&["commit", "-m", "Recorded local change"]);
     assert!(
-        commit.contains(&format!("backend: {BEHIND_WITH_ONE_LOCAL}")),
+        commit.contains(&format!(
+            "backend: behind recorded head by 2, with 1 commit(s) not on it; {ON_THE_OLDER_HEAD}"
+        )),
         "{commit}"
     );
     let ledger = bundle(&m.b);

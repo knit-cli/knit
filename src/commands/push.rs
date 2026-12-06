@@ -88,18 +88,12 @@ pub fn push_repos(
     }
 
     let indexes = resolve_repo_indexes(&active, selectors, all)?;
-    // Before anything is pushed: a checkout that is behind the ledger would
-    // publish an older head. Git rejects that as a non-fast-forward, but a
-    // forced push replaces commits made elsewhere, on origin and then, with
-    // the ledger that follows, on the sync remote.
     let selected: Vec<String> = indexes
         .iter()
         .map(|&index| active.bundle.repos[index].id.clone())
         .collect();
-    crate::tracking::ensure_checkouts_not_behind(&active, Some(&selected))?;
     let limit = crate::parallel::git_jobs()?;
-    let mut checkouts = Vec::new();
-    for read in crate::parallel::fan_out(
+    let reads = crate::parallel::fan_out(
         &indexes,
         limit,
         |&index| active.bundle.repos[index].id.clone(),
@@ -109,7 +103,24 @@ pub fn push_repos(
                 .transpose()
         },
         |_, _| {},
-    ) {
+    );
+    // Pushing moves no HEAD, so these stay true for the whole command.
+    let heads: BTreeMap<String, String> = indexes
+        .iter()
+        .zip(&reads)
+        .filter_map(|(&index, read)| {
+            let head = read.as_ref().ok()?.as_ref()?.0.head.clone()?;
+            Some((active.bundle.repos[index].id.clone(), head))
+        })
+        .collect();
+    // Before anything is pushed: a checkout that is behind the ledger would
+    // publish an older head. Git rejects that as a non-fast-forward, but a
+    // forced push replaces commits made elsewhere, on origin and then, with
+    // the ledger that follows, on the sync remote.
+    let unrecorded =
+        crate::tracking::ensure_checkouts_not_behind_at(&active, Some(&selected), &heads)?;
+    let mut checkouts = Vec::new();
+    for read in reads {
         checkouts.push(read?);
     }
     let mut discovered = false;
@@ -176,11 +187,18 @@ pub fn push_repos(
         limit,
         |(index, _, _)| active.bundle.repos[*index].id.clone(),
         |(index, remotes, remote_tip)| {
+            let repo = &active.bundle.repos[*index];
+            let dropped = unrecorded
+                .iter()
+                .find(|change| change.repo_id == repo.id)
+                .map(|change| change.dropped_commits.as_slice())
+                .unwrap_or_default();
             push_repo(
                 &active,
-                &active.bundle.repos[*index],
+                repo,
                 remotes,
                 remote_tip.as_deref(),
+                dropped,
                 set_upstream,
                 force,
             )
@@ -223,12 +241,7 @@ pub fn push_repos(
     // A successful push may publish commits authored or rewritten outside
     // Knit. Record those heads before uploading the bundle artifact, so its
     // ledger and contribution identity describe the branches just published.
-    let repo_ids: Vec<String> = indexes
-        .iter()
-        .map(|&index| active.bundle.repos[index].id.clone())
-        .collect();
-    let changes =
-        crate::tracking::sync_observed_changes_for_repo_ids(&mut active, Some(&repo_ids))?;
+    let changes = crate::tracking::sync_observed_changes_at(&mut active, Some(&selected), &heads)?;
     if !changes.is_empty() {
         save_active_bundle(&active)?;
     }
@@ -246,16 +259,19 @@ pub fn push_repos(
         no_remote,
         force,
         !no_history,
+        &selected,
     )?;
 
     Ok(())
 }
 
+/// `dropped` holds the commits an unrecorded rewrite in this checkout replaced.
 fn push_repo(
     active: &ActiveBundle,
     repo: &RepoEntry,
     remotes: &CheckoutRemotes,
     remote_tip: Option<&str>,
+    dropped: &[String],
     set_upstream: bool,
     force: PushForce,
 ) -> Result<PushSuccess> {
@@ -289,7 +305,7 @@ fn push_repo(
         branch,
         set_upstream,
         force,
-        Some((&active.bundle, repo)),
+        Some((&active.bundle, repo, dropped)),
         remote_tip,
     )
     .with_context(|| format!("{}: failed to push {branch}", repo.id))?;
@@ -370,11 +386,11 @@ fn run_push_to_source(
     branch: &str,
     set_upstream: bool,
     force: PushForce,
-    context: Option<(&ChangeGroup, &RepoEntry)>,
+    context: Option<(&ChangeGroup, &RepoEntry, &[String])>,
     remote_tip: Option<&str>,
 ) -> Result<()> {
     let recorded_source = match context {
-        Some((_, repo)) if crate::contribution::cross_repository(repo)? => {
+        Some((_, repo, _)) if crate::contribution::cross_repository(repo)? => {
             crate::contribution::source(repo)
         }
         _ => None,
@@ -468,7 +484,7 @@ fn resolve_push_lease(
     remote: &str,
     branch: &str,
     tracking: Option<&crate::contribution::PushTracking>,
-    context: Option<(&ChangeGroup, &RepoEntry)>,
+    context: Option<(&ChangeGroup, &RepoEntry, &[String])>,
 ) -> Result<PushLease> {
     let raw_push_url = remotes.git_remote_url(remote, true)?;
     let push_url = sanitized_push_url(&raw_push_url);
@@ -477,20 +493,29 @@ fn resolve_push_lease(
         .map_err(|error| anyhow!("{}", format!("{error:#}").replace(&raw_push_url, &push_url)))?;
     if let Some(tip) = tip.as_deref() {
         let receipt = tracking.and_then(|tracking| tracking.expected.as_deref());
-        if receipt != Some(tip) {
-            let recorded =
-                context.is_some_and(|(bundle, repo)| bundle_recorded_tip(bundle, repo, tip));
-            let had_tip = if recorded {
-                false
-            } else {
-                git_output(cwd, ["log", "-g", "--format=%H", &reference])?
-                    .lines()
-                    .any(|sha| sha == tip)
-            };
-            if !recorded && !had_tip {
-                let repo_id = context.map(|(_, repo)| repo.id.as_str()).unwrap_or(remote);
-                bail!("{repo_id}: {branch} on {push_url} is at {tip}, which this bundle never recorded and this checkout never had — someone else may have pushed. Inspect it with `git fetch {push_url} {branch}` and integrate it before forcing.");
+        let recorded = context.filter(|(bundle, repo, _)| bundle_recorded_tip(bundle, repo, tip));
+        // A fetch also writes the receipt, so a recorded tip needs proof that
+        // this checkout held it: otherwise it is another machine's work.
+        if let Some((bundle, repo, dropped)) = recorded {
+            if !held_here(cwd, &reference, bundle, repo, dropped, tip)? {
+                let commits = match never_had(cwd, bundle, repo, tip) {
+                    Some(count) => format!("{count} recorded commit(s)"),
+                    None => "recorded commits".to_string(),
+                };
+                bail!(
+                    "{}: {branch} on {push_url} has {commits} this checkout never had (up to {}); a forced push would drop them. Bring them in with `knit pull --feature --rebase {}`, then push again.",
+                    repo.id,
+                    short_sha(tip),
+                    repo.id
+                );
             }
+        } else if receipt != Some(tip) && !reflog_names(cwd, &reference, tip)? {
+            let repo_id = context
+                .map(|(_, repo, _)| repo.id.as_str())
+                .unwrap_or(remote);
+            bail!("{repo_id}: {branch} on {push_url} is at {tip}, which this bundle never recorded and this checkout never had — someone else may have pushed. Inspect it with `git fetch {push_url} {branch}` and integrate it before forcing.");
+        }
+        if receipt != Some(tip) {
             crate::retry::note(format!(
                 "no Knit push receipt for {branch}; leasing against the remote tip {} this bundle recorded",
                 short_sha(tip)
@@ -505,6 +530,57 @@ fn resolve_push_lease(
         raw_push_url,
         push_url,
     })
+}
+
+fn reflog_names(cwd: &Path, reference: &str, tip: &str) -> Result<bool> {
+    Ok(git_output(cwd, ["log", "-g", "--format=%H", reference])?
+        .lines()
+        .any(|sha| sha == tip))
+}
+
+/// Whether this checkout held the recorded commit `tip`: an unrecorded
+/// rewrite here replaced it (`dropped`), a rewrite the ledger records from
+/// this machine did, the branch was on it, or HEAD still contains it.
+fn held_here(
+    cwd: &Path,
+    reference: &str,
+    bundle: &ChangeGroup,
+    repo: &RepoEntry,
+    dropped: &[String],
+    tip: &str,
+) -> Result<bool> {
+    if dropped.iter().any(|sha| sha == tip) {
+        return Ok(true);
+    }
+    let mut rewrites = bundle
+        .nodes
+        .iter()
+        .filter(|node| {
+            node.repo_changes.iter().any(|change| {
+                change.repo_id == repo.id && change.dropped_commits.iter().any(|sha| sha == tip)
+            })
+        })
+        .filter_map(|node| node.origin.as_ref())
+        .peekable();
+    if rewrites.peek().is_some() {
+        let here = crate::model::ambient_origin();
+        if rewrites.any(|origin| crate::commands::handoff::same_origin(origin, &here)) {
+            return Ok(true);
+        }
+    }
+    Ok(reflog_names(cwd, reference, tip)? || crate::git::is_ancestor(cwd, tip, "HEAD"))
+}
+
+/// How many commits up to `tip` that this checkout's HEAD lacks the bundle
+/// records. `None` when `tip` is not in this repository.
+fn never_had(cwd: &Path, bundle: &ChangeGroup, repo: &RepoEntry, tip: &str) -> Option<usize> {
+    let listed = git_output(cwd, ["rev-list", tip, "--not", "HEAD"]).ok()?;
+    Some(
+        listed
+            .lines()
+            .filter(|sha| bundle_recorded_tip(bundle, repo, sha))
+            .count(),
+    )
 }
 
 fn bundle_recorded_tip(bundle: &ChangeGroup, repo: &RepoEntry, tip: &str) -> bool {
@@ -612,11 +688,14 @@ impl OriginHeads {
 ///
 /// Returns one human-readable line per branch that was actually pushed, in
 /// the same shape as `knit push` output, so callers can print them. Branch
-/// tips found in `origin` are not asked for again.
+/// tips found in `origin` are not asked for again, and neither are the
+/// branches of the repositories in `pushed`, which the calling command just
+/// pushed from their checkouts.
 pub(crate) fn ensure_open_bundle_branches_on_origin(
     root: &Path,
     bundle: &ChangeGroup,
     origin: Option<&OriginHeads>,
+    pushed: &[String],
 ) -> Result<Vec<String>> {
     if !matches!(bundle.state, None | Some(BundleState::Open)) {
         return Ok(Vec::new());
@@ -624,8 +703,13 @@ pub(crate) fn ensure_open_bundle_branches_on_origin(
 
     ensure_no_pending_rewrite(root, bundle)?;
     crate::contribution::validate_bundle(bundle)?;
+    let repos: Vec<&RepoEntry> = bundle
+        .repos
+        .iter()
+        .filter(|repo| !pushed.contains(&repo.id))
+        .collect();
     let mut checkouts = Vec::new();
-    for repo in &bundle.repos {
+    for &repo in &repos {
         let checkout = match branch_push_dir(root, repo) {
             Some(cwd) => {
                 let remotes = CheckoutRemotes::read(&cwd)?;
@@ -643,7 +727,7 @@ pub(crate) fn ensure_open_bundle_branches_on_origin(
         checkouts.push(checkout);
     }
     let mut pending = Vec::new();
-    for (repo, checkout) in bundle.repos.iter().zip(checkouts) {
+    for (repo, checkout) in repos.into_iter().zip(checkouts) {
         // No git remote recorded: the branch/artifact coupling cannot apply.
         let Some(remote_url) = crate::contribution::source(repo) else {
             continue;

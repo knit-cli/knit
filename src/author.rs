@@ -1,7 +1,7 @@
 //! Configured author identity and outgoing feature commit policy.
 use crate::{
     contribution::CheckoutRemotes,
-    git::{git_output, git_output_optional, ref_commit_sha, remote_ref_sha},
+    git::{git_output, git_output_optional, ref_commit_sha, remote_ref_sha, remote_ref_shas},
     model::RepoEntry,
 };
 use anyhow::{bail, Context, Result};
@@ -105,18 +105,21 @@ pub(crate) fn configure(args: &[OsString], command: &mut Command) -> Result<()> 
     Ok(())
 }
 
-fn remote_tip(cwd: &Path, remote: &str, reference: &str) -> Result<Option<String>> {
-    let tip = remote_ref_sha(cwd, remote, reference)?;
-    if let Some(sha) = &tip {
-        if ref_commit_sha(cwd, sha)?.is_none() {
-            // Fetch objects only: never replace source tracking refs or lease receipts.
-            git_output(
-                cwd,
-                ["fetch", "--no-tags", "--no-write-fetch-head", remote, sha],
-            )?;
-        }
+/// Fetch a remote tip's objects when this checkout lacks them. `local` holds
+/// commits already known to be here.
+fn fetch_missing(cwd: &Path, remote: &str, tip: Option<&str>, local: &[&str]) -> Result<()> {
+    let Some(sha) = tip else {
+        return Ok(());
+    };
+    if local.contains(&sha) || ref_commit_sha(cwd, sha)?.is_some() {
+        return Ok(());
     }
-    Ok(tip)
+    // Fetch objects only: never replace source tracking refs or lease receipts.
+    git_output(
+        cwd,
+        ["fetch", "--no-tags", "--no-write-fetch-head", remote, sha],
+    )?;
+    Ok(())
 }
 
 /// Check commits introduced by this push, using the actual push URL (not its
@@ -191,6 +194,11 @@ fn preflight(
     if let Some(base) = &repo.base_sha {
         exclusions.push(ref_commit_sha(cwd, base)?.context("recorded bundle base is unavailable")?);
     }
+    let known = [head.clone()]
+        .into_iter()
+        .chain(exclusions.clone())
+        .collect::<Vec<_>>();
+    let local: Vec<&str> = known.iter().map(String::as_str).collect();
     let base_remote = if crate::contribution::configured(repo) {
         crate::contribution::destination(repo)
             .context("missing contribution destination")?
@@ -202,7 +210,27 @@ fn preflight(
     if base_branch == branch {
         bail!("feature branch must differ from the bundle base for author preflight");
     }
-    if let Some(base) = remote_tip(cwd, &base_remote, &format!("refs/heads/{base_branch}"))? {
+    let base_ref = format!("refs/heads/{base_branch}");
+    let push_url = if outgoing_only {
+        Some(remotes.git_remote_url(push_remote, true)?)
+    } else {
+        None
+    };
+    // One round trip when the base and the feature branch live at one URL.
+    let (base_tip, feature_tip) = match &push_url {
+        Some(push_url) if *push_url == base_remote => {
+            let mut tips =
+                remote_ref_shas(cwd, &base_remote, &[&base_ref, &feature_ref])?.into_iter();
+            (tips.next().flatten(), tips.next().flatten())
+        }
+        Some(push_url) => (
+            remote_ref_sha(cwd, &base_remote, &base_ref)?,
+            remote_ref_sha(cwd, push_url, &feature_ref)?,
+        ),
+        None => (remote_ref_sha(cwd, &base_remote, &base_ref)?, None),
+    };
+    fetch_missing(cwd, &base_remote, base_tip.as_deref(), &local)?;
+    if let Some(base) = base_tip {
         exclusions.push(base);
     } else if target_override.is_some() {
         bail!("review target {base_branch} is unavailable for author preflight");
@@ -210,10 +238,8 @@ fn preflight(
     if exclusions.is_empty() {
         bail!("cannot determine bundle base for author preflight");
     }
-    let mut feature_tip = None;
-    if outgoing_only {
-        let push_url = remotes.git_remote_url(push_remote, true)?;
-        feature_tip = remote_tip(cwd, &push_url, &feature_ref)?;
+    if let Some(push_url) = &push_url {
+        fetch_missing(cwd, push_url, feature_tip.as_deref(), &local)?;
         exclusions.extend(feature_tip.clone());
     }
     let mut args = vec![

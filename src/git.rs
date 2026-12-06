@@ -427,22 +427,59 @@ pub fn ref_commit_sha(cwd: &Path, reference: &str) -> Result<Option<String>> {
 /// `^{}` line so annotated tags resolve to their commit. `None` when the ref is
 /// absent on the remote; `Err` when the remote is unreachable.
 pub fn remote_ref_sha(cwd: &Path, remote: &str, reference: &str) -> Result<Option<String>> {
+    Ok(remote_ref_shas(cwd, remote, &[reference])?
+        .into_iter()
+        .next()
+        .flatten())
+}
+
+/// [`remote_ref_sha`] for several refs of one remote with a single
+/// `git ls-remote`, in the order given.
+pub fn remote_ref_shas(
+    cwd: &Path,
+    remote: &str,
+    references: &[&str],
+) -> Result<Vec<Option<String>>> {
     // The peeled line is only emitted for patterns that explicitly request it,
     // so ask for both the ref and its `^{}` form.
-    let peeled = format!("{reference}^{{}}");
-    let output = git_output(cwd, ["ls-remote", remote, reference, &peeled])?;
-    let mut plain = None;
+    let mut args = vec!["ls-remote".to_string(), remote.to_string()];
+    for reference in references {
+        args.push(reference.to_string());
+        args.push(format!("{reference}^{{}}"));
+    }
+    let output = git_output(cwd, args)?;
+    let mut plain = vec![None; references.len()];
+    let mut peeled = vec![None; references.len()];
     for line in output.lines() {
         let mut parts = line.split_whitespace();
         let (Some(sha), Some(name)) = (parts.next(), parts.next()) else {
             continue;
         };
-        if name.ends_with("^{}") {
-            return Ok(Some(sha.to_string()));
+        let (name, is_peeled) = match name.strip_suffix("^{}") {
+            Some(name) => (name, true),
+            None => (name, false),
+        };
+        for (index, reference) in references.iter().enumerate() {
+            // Git's own pattern rule: the whole name, or its tail after a `/`.
+            let matches = name == *reference
+                || name
+                    .strip_suffix(reference)
+                    .is_some_and(|head| head.ends_with('/'));
+            if !matches {
+                continue;
+            }
+            if is_peeled {
+                peeled[index].get_or_insert_with(|| sha.to_string());
+            } else {
+                plain[index] = Some(sha.to_string());
+            }
         }
-        plain = Some(sha.to_string());
     }
-    Ok(plain)
+    Ok(peeled
+        .into_iter()
+        .zip(plain)
+        .map(|(peeled, plain)| peeled.or(plain))
+        .collect())
 }
 
 /// Probe whether a remote repository URL answers `git ls-remote` at all, using
