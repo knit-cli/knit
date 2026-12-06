@@ -436,14 +436,17 @@ pub fn recover(
         let stored = immutable_plan_path(&active.root, &run)?;
         return local_apply(
             &mut active,
-            plan_path.unwrap_or(&stored),
-            Some(run_path),
-            true,
-            None,
-            false,
-            json_output,
-            None,
-            false,
+            LocalApply {
+                plan_path: plan_path.unwrap_or(&stored),
+                run_path: Some(run_path),
+                recovering: true,
+                options: None,
+                expected_plan_hash: None,
+                flags: RunFlags {
+                    json_output,
+                    ..RunFlags::default()
+                },
+            },
         );
     }
     let out_run = run_out.unwrap_or(run_path);
@@ -457,19 +460,19 @@ pub fn recover(
         .unwrap_or_else(|| run["sourceBundle"].clone());
     let default_out = run_path.with_extension("bundle.json");
     let roots = roots_from_file(roots_file)?;
-    execute(
-        plan_path.unwrap_or(Path::new("embedded-plan")),
-        &plan,
+    execute(RunRequest {
+        plan_path: plan_path.unwrap_or(Path::new("embedded-plan")),
+        plan: &plan,
         bundle,
-        None,
+        project: None,
         roots,
-        out_run,
-        out.unwrap_or(&default_out),
-        true,
-        true,
-        json_output,
-        None,
-        false,
-        false,
-    )
+        run_out: out_run,
+        out: out.unwrap_or(&default_out),
+        mode: RunMode::Recover,
+        flags: RunFlags {
+            json_output,
+            ..RunFlags::default()
+        },
+        local: None,
+    })
 }

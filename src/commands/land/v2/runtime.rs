@@ -1,5 +1,6 @@
 use super::super::ownership::*;
-use super::graph::{canonical_hash, compile, effect, recovery, strings, validation};
+use super::graph::{canonical_hash, compile, effect, recovery, strings};
+use super::prepare::Prepared;
 use super::{checkouts::*, command::*, gates::*, journal::*, merge::*, recover::*};
 use crate::store::read_json;
 use crate::time::now_iso;
@@ -812,107 +813,108 @@ pub(super) fn finalize(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn apply(
-    plan_path: &Path,
-    artifact: &Path,
-    project_file: Option<&Path>,
-    roots_file: Option<&Path>,
-    run_out: &Path,
-    out: &Path,
-    resume: bool,
-    json_output: bool,
-) -> Result<()> {
-    apply_with_checks(
-        plan_path,
-        artifact,
-        project_file,
-        roots_file,
-        run_out,
-        out,
-        resume,
-        json_output,
-        false,
-        None,
-        false,
-    )
+#[derive(Clone, Copy, Default)]
+pub struct RunFlags {
+    pub json_output: bool,
+    pub skip_checks: bool,
+    pub no_cache: bool,
 }
-#[allow(clippy::too_many_arguments)]
-pub fn apply_with_checks(
-    plan_path: &Path,
-    artifact: &Path,
-    project_file: Option<&Path>,
-    roots_file: Option<&Path>,
-    run_out: &Path,
-    out: &Path,
-    resume: bool,
-    json_output: bool,
-    skip_checks: bool,
-    expected_plan_hash: Option<&str>,
-    no_cache: bool,
-) -> Result<()> {
-    let plan: Value = read_json(plan_path)?;
-    super::verify_expected_hash(&plan, expected_plan_hash)?;
-    let bundle: Value = read_json(artifact)?;
-    let project = project_file.map(read_json::<Value>).transpose()?;
+
+/// A saved plan applied to a bundle artifact, without local checkouts.
+pub struct ArtifactApply<'a> {
+    pub plan: &'a Path,
+    pub artifact: &'a Path,
+    pub project_file: Option<&'a Path>,
+    pub roots_file: Option<&'a Path>,
+    pub run_out: &'a Path,
+    pub out: &'a Path,
+    pub resume: bool,
+    pub expected_plan_hash: Option<&'a str>,
+    pub flags: RunFlags,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RunMode {
+    Start,
+    Resume,
+    Recover,
+}
+
+impl RunMode {
+    pub(super) fn resume(self) -> bool {
+        self != RunMode::Start
+    }
+    pub(super) fn recovering(self) -> bool {
+        self == RunMode::Recover
+    }
+}
+
+pub(super) struct LocalRun<'a> {
+    pub(super) active: &'a mut crate::store::ActiveBundle,
+    pub(super) options: Option<&'a super::super::FinishLandOptions<'a>>,
+}
+
+pub(super) struct RunRequest<'a> {
+    pub(super) plan_path: &'a Path,
+    pub(super) plan: &'a Value,
+    pub(super) bundle: Value,
+    pub(super) project: Option<&'a Value>,
+    pub(super) roots: Roots,
+    pub(super) run_out: &'a Path,
+    pub(super) out: &'a Path,
+    pub(super) mode: RunMode,
+    pub(super) flags: RunFlags,
+    pub(super) local: Option<LocalRun<'a>>,
+}
+
+impl<'a> RunRequest<'a> {
+    fn options(&self) -> Option<&'a super::super::FinishLandOptions<'a>> {
+        self.local.as_ref().and_then(|local| local.options)
+    }
+    pub(super) fn acknowledge(&self) -> &'a [String] {
+        self.options().map_or(&[], |options| options.acknowledge)
+    }
+    pub(super) fn note(&self) -> Option<&'a str> {
+        self.options().and_then(|options| options.note)
+    }
+    pub(super) fn marks(&self) -> &'a [String] {
+        self.options().map_or(&[], |options| options.mark)
+    }
+}
+
+pub fn apply(request: ArtifactApply<'_>) -> Result<()> {
+    let plan: Value = read_json(request.plan)?;
+    super::verify_expected_hash(&plan, request.expected_plan_hash)?;
+    let bundle: Value = read_json(request.artifact)?;
+    let project = request.project_file.map(read_json::<Value>).transpose()?;
     if project.is_none()
         && plan["projectFingerprint"] != super::graph::project_fingerprint(&Value::Null)
     {
         bail!("--project-file is required to verify the saved recipe fingerprint before execution");
     }
-    let roots = roots_from_file(roots_file)?;
-    execute(
-        plan_path,
-        &plan,
+    let roots = roots_from_file(request.roots_file)?;
+    execute(RunRequest {
+        plan_path: request.plan,
+        plan: &plan,
         bundle,
-        project.as_ref(),
+        project: project.as_ref(),
         roots,
-        run_out,
-        out,
-        resume,
-        false,
-        json_output,
-        None,
-        skip_checks,
-        no_cache,
-    )
+        run_out: request.run_out,
+        out: request.out,
+        mode: if request.resume {
+            RunMode::Resume
+        } else {
+            RunMode::Start
+        },
+        flags: request.flags,
+        local: None,
+    })
 }
-#[allow(clippy::too_many_arguments)]
-pub(super) fn execute(
-    plan_path: &Path,
-    plan: &Value,
-    bundle: Value,
-    project: Option<&Value>,
-    roots: Roots,
-    run_out: &Path,
-    out: &Path,
-    resume: bool,
-    recovering: bool,
-    json_output: bool,
-    local: Option<(
-        &mut crate::store::ActiveBundle,
-        Option<&super::super::FinishLandOptions<'_>>,
-    )>,
-    skip_checks: bool,
-    no_cache: bool,
-) -> Result<()> {
-    let artifact = local.is_none();
-    execute_run(
-        plan_path,
-        plan,
-        bundle,
-        project,
-        roots,
-        run_out,
-        out,
-        resume,
-        recovering,
-        json_output,
-        local,
-        skip_checks,
-        no_cache,
-    )
-    .map_err(|error| {
+
+pub(super) fn execute(request: RunRequest<'_>) -> Result<()> {
+    let artifact = request.local.is_none();
+    let run_out = request.run_out;
+    execute_run(request).map_err(|error| {
         let message = format!("{error:#}");
         if message.contains("\nNext: ") {
             return error;
@@ -930,278 +932,51 @@ pub(super) fn execute(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn execute_run(
-    plan_path: &Path,
-    plan: &Value,
-    mut bundle: Value,
-    project: Option<&Value>,
-    roots: Roots,
-    run_out: &Path,
-    out: &Path,
-    resume: bool,
-    recovering: bool,
-    json_output: bool,
-    local: Option<(
-        &mut crate::store::ActiveBundle,
-        Option<&super::super::FinishLandOptions<'_>>,
-    )>,
-    skip_checks: bool,
-    no_cache: bool,
-) -> Result<()> {
-    terminal_preflight(plan, local.is_some())?;
-    let (acknowledge, note, marks) = local
-        .as_ref()
-        .and_then(|(_, options)| *options)
-        .map(|options| (options.acknowledge, options.note, options.mark))
-        .unwrap_or((&[], None, &[]));
-    if note.is_some_and(|note| note.len() > 4096) {
-        bail!("acknowledgement note exceeds 4096 bytes");
+fn execute_run(mut request: RunRequest<'_>) -> Result<()> {
+    let prepared = super::prepare::prepare(&request)?;
+    // Holds the locks and the owner's `.alive` marker until this returns,
+    // whichever way it returns.
+    let mut acquired = acquire(&request, prepared)?;
+    let ran = run_steps(&request, &acquired)?;
+    finish(&mut request, &mut acquired, ran)
+}
+
+type LocalSync = (PathBuf, Vec<String>, bool);
+
+struct Acquired {
+    journal: Journal,
+    bundle: Value,
+    execution_plan: Value,
+    workspace: PathBuf,
+    scope: String,
+    generation: PathBuf,
+    legacy_generations: Vec<PathBuf>,
+    claim: Option<crate::commands::remote::landing::LandingOwnership>,
+    local_sync: Option<LocalSync>,
+    _ownership: Ownership,
+}
+
+impl Acquired {
+    fn record_generation(&self, plan: &Value, run: &Value, quiescent: bool) -> Result<()> {
+        durable(
+            &self.generation,
+            &json!({"runId":run["id"],"planHash":canonical_hash(plan),"quiescent":quiescent,
+                "runPath":self.journal.path,"workspace":self.workspace,"bundleId":plan["bundleId"],"scope":self.scope}),
+        )
     }
-    if note.is_some() && acknowledge.is_empty() {
-        bail!("--note requires --acknowledge");
-    }
-    for id in acknowledge {
-        if !plan["steps"].as_array().is_some_and(|steps| {
-            steps
-                .iter()
-                .any(|step| step["id"] == *id && super::gates::is_gate(step))
-        }) {
-            bail!("{id}: --acknowledge must name a landing gate in this immutable plan");
-        }
-    }
-    if json_output {
-        crate::output::route_human_lines_to_stderr();
-    }
-    if !resume && run_out.exists() {
-        bail!("run output already exists; use --resume or a new path");
-    }
-    let mut existing = if resume {
-        Some(read_json::<Value>(run_out)?)
-    } else {
-        None
-    };
-    if !marks.is_empty() && existing.is_none() {
-        bail!("--mark answers for a step of an existing run; name it with --run");
-    }
-    if let Some(run) = &existing {
-        verify_run(run, plan)?;
-        if !recovering && run["recoveryStartedAt"].is_string() {
-            bail!("recovery has started; forward resume is permanently blocked");
-        }
-    }
-    if let Some(result) = existing.as_ref().and_then(|r| r.get("resultBundle")) {
-        let incoming: crate::model::ChangeGroup = serde_json::from_value(bundle.clone())?;
-        let prior: crate::model::ChangeGroup = serde_json::from_value(result.clone())?;
-        let merged =
-            serde_json::to_value(crate::model::merge_ledgers(&incoming, &prior, now_iso()))?;
-        // Current extensions are authoritative. Restore them first, then fill
-        // only missing extensions from the saved result (including prior-only nodes).
-        let merged = crate::model::preserve_bundle_extensions(&bundle, merged)?;
-        bundle = crate::model::preserve_bundle_extensions(result, merged)?;
-    }
-    let source = existing
-        .as_ref()
-        .map(|r| &r["sourceBundle"])
-        .unwrap_or(&bundle);
-    let finalization_only = !recovering
-        && existing.as_ref().is_some_and(|r| {
-            r["steps"]
-                .as_array()
-                .is_some_and(|steps| steps.iter().all(|s| s["status"] == "succeeded"))
-        });
-    let validation = validation(
-        plan,
-        Some(source),
-        if finalization_only { None } else { project },
-    );
-    let mut comparable = bundle.clone();
-    if let Some(run) = &existing {
-        // get_mut, not index: indexing a bundle without a publications key
-        // would insert `null`, and the typed round-trip inside the
-        // fingerprint would then fail and silently change the scope.
-        if let Some(publications) = comparable
-            .get_mut("publications")
-            .and_then(Value::as_array_mut)
-        {
-            for publication in publications {
-                if let Some(receipt) = run["steps"].as_array().and_then(|a| {
-                    a.iter().find(|s| {
-                        s["repoId"] == publication["repoId"]
-                            && s["type"] == "merge_pr"
-                            && (s["reviewBefore"]["targetBranch"].is_string()
-                                || matches!(
-                                    s["attribution"].as_str(),
-                                    Some("performed" | "already_satisfied")
-                                ))
-                    })
-                }) {
-                    if publication["baseBranch"] == receipt["output"]["targetBranch"]
-                        || publication["baseBranch"] == receipt["reviewBefore"]["targetBranch"]
-                    {
-                        if let Some(original) = source["publications"]
-                            .as_array()
-                            .and_then(|a| a.iter().find(|p| p["repoId"] == publication["repoId"]))
-                        {
-                            publication["baseBranch"] = original["baseBranch"].clone();
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if resume {
-        for receipt in existing
-            .as_ref()
-            .into_iter()
-            .flat_map(|run| run["steps"].as_array().into_iter().flatten())
-            .filter(|s| s["type"] == "await_update" && s["status"] == "succeeded")
-        {
-            let id = receipt["repoId"].as_str().context("gate repo required")?;
-            if let Some(repo) = bundle["repos"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|r| r["id"] == id)
-            {
-                if repo["headSha"] != receipt["output"]["revision"]
-                    && repo["headSha"] != plan["bundleHeads"][id]
-                {
-                    bail!("{id}: bundle head changed after the update gate accepted its immutable head; review a new plan");
-                }
-            }
-        }
-        // Only the reviewed head is mutable at an update gate. All other
-        // repository, publication and changed-scope identity remains pinned.
-        for repo in comparable["repos"].as_array_mut().into_iter().flatten() {
-            if let Some(id) = repo["id"]
-                .as_str()
-                .filter(|id| super::gates::gated_repos(plan).contains(*id))
-            {
-                if let Some(original) = source["repos"]
-                    .as_array()
-                    .and_then(|repos| repos.iter().find(|r| r["id"] == id))
-                {
-                    repo["headSha"] = original["headSha"].clone();
-                }
-            }
-        }
-    }
-    if super::graph::bundle_fingerprint(&super::branch_checkout::reviewed_identity(
-        plan,
-        &comparable,
-    )) != super::graph::bundle_fingerprint(&super::branch_checkout::reviewed_identity(
-        plan, source,
-    )) {
-        bail!("bundle changed since this run started");
-    }
-    if validation["valid"] != true {
-        bail!("{}", validation["errors"]);
-    }
-    if plan["schemaVersion"] != "0.2" {
-        bail!("exact-plan artifact execution requires v0.2");
-    }
-    let (execution_plan, resolved_sources) =
-        super::branch_checkout::execution_sources(plan, source, &roots, existing.as_ref())?;
-    let (steps, _) = compile(plan)?;
-    for step in &steps {
-        for repo in strings(&step["sourceRepos"]) {
-            if !roots.contains_key(&repo) {
-                bail!("sourceRepos requires repo-root binding for {repo}");
-            }
-        }
-    }
-    let forward_complete = existing.as_ref().is_some_and(|r| {
-        r["steps"]
-            .as_array()
-            .is_some_and(|a| a.iter().all(|s| s["status"] == "succeeded"))
-    });
-    let mut pending_expectations: Vec<super::mergeability::MergeCheck> = Vec::new();
-    if recovering {
-        for step in &steps {
-            let r = recovery(step);
-            let record = existing
-                .as_ref()
-                .and_then(|r| r["steps"].as_array())
-                .and_then(|a| a.iter().find(|s| s["id"] == step["id"]));
-            if record.is_some_and(|s| {
-                s["attribution"] != "already_satisfied" && s["recovery"]["status"] != "succeeded"
-            }) && r["mode"] == "command"
-            {
-                for spec in [&r, &r["verify"]] {
-                    executable(step, spec, &cwd(step, spec, &roots)?)?;
-                }
-            }
-        }
-    } else if !forward_complete {
-        // Mergeability preflight runs first, before any remote ref is read for
-        // mutation, any lock is claimed, or any effectful command executes:
-        // every pending branch merge is simulated against a freshly resolved
-        // target tip in an isolated temp checkout. On resume the still-pending
-        // merges are revalidated; successful steps keep their receipts, and a
-        // durably performed merge (receipt persisted, status not yet marked
-        // succeeded) is reconciled by the executor from its recorded revision
-        // rather than replayed against the tip its own merge moved.
-        let done = |id: &str| {
-            let step = steps.iter().find(|s| s["id"] == id);
-            existing
-                .as_ref()
-                .and_then(|r| r["steps"].as_array())
-                .and_then(|a| a.iter().find(|s| s["id"] == id))
-                .zip(step)
-                .is_some_and(|(record, step)| reconcile(step, record) == Decision::Done)
-        };
-        let (checks, errors) = super::mergeability::mergeability_checks(
-            &execution_plan,
-            &roots,
-            &bundle,
-            &done,
-            super::mergeability::CheckMode::Apply,
-        );
-        if !errors.is_empty() {
-            bail!(
-                "landing mergeability preflight failed:\n{}\n{}",
-                errors.join("\n"),
-                serde_json::to_string(&super::mergeability::checks_to_json(&checks))?
-            );
-        }
-        pending_expectations = checks;
-        let mut checked_plan = execution_plan.clone();
-        if let Some(run) = &existing {
-            // Pending gates validate these incoming heads themselves. Named
-            // checks refreshed after a recorded bump must not be compared to
-            // the old plan head before the gate can accept that bump.
-            for repo in bundle["repos"].as_array().into_iter().flatten() {
-                if let Some(id) = repo["id"]
-                    .as_str()
-                    .filter(|id| super::gates::gated_repos(plan).contains(*id))
-                {
-                    checked_plan["bundleHeads"][id] = repo["headSha"].clone();
-                }
-            }
-            for receipt in run["steps"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|s| s["type"] == "await_update" && s["status"] == "succeeded")
-            {
-                let id = receipt["repoId"]
-                    .as_str()
-                    .context("gate receipt repo required")?;
-                checked_plan["bundleHeads"][id] = receipt["output"]["revision"].clone();
-            }
-        }
-        preflight(
-            &checked_plan,
-            &steps,
-            &roots,
-            &bundle,
-            skip_checks,
-            existing.as_ref(),
-        )?;
-    }
+}
+
+fn acquire(request: &RunRequest<'_>, prepared: Prepared) -> Result<Acquired> {
+    let plan = request.plan;
+    let Prepared {
+        mut existing,
+        bundle,
+        execution_plan,
+        resolved_sources,
+        expectations,
+    } = prepared;
     let current = std::env::current_dir()?;
-    let plan_directory = absolute(plan_path)?
+    let plan_directory = absolute(request.plan_path)?
         .parent()
         .context("plan directory required")?
         .to_path_buf();
@@ -1209,82 +984,130 @@ pub(super) fn execute_run(
         .or_else(|| crate::store::find_knit_root(&current))
         .unwrap_or(current);
     let scope = landing_scope(plan, &workspace);
-    let _locks = lock_resources(plan, &roots, &scope)?;
-    if let Some(run) = existing.as_mut().filter(|_| !recovering) {
+    let ownership = lock_resources(plan, &request.roots, &scope)?;
+    if let Some(run) = existing.as_mut().filter(|_| !request.mode.recovering()) {
         if interrupt_dead_attempts(run) {
-            durable(run_out, run)?;
+            durable(request.run_out, run)?;
         }
     }
-    if let Some(run) = existing.as_mut().filter(|_| !marks.is_empty()) {
-        apply_marks(run, plan, marks)?;
-        durable(run_out, run)?;
+    if let Some(run) = existing.as_mut().filter(|_| !request.marks().is_empty()) {
+        apply_marks(run, plan, request.marks())?;
+        durable(request.run_out, run)?;
     }
     let generation = ownership_dir()?.join(generation_name(&scope));
     let legacy_generations = legacy_generations(plan)?;
-    let recorded_generation = std::iter::once(&generation)
-        .chain(&legacy_generations)
-        .find(|path| path.exists())
-        .cloned();
-    let local_sync = local.as_ref().and_then(|(active, options)| {
-        options.map(|options| {
+    let local_sync = request.local.as_ref().and_then(|local| {
+        local.options.map(|options| {
             (
-                active.root.clone(),
+                local.active.root.clone(),
                 options.remote.to_vec(),
                 options.no_remote,
             )
         })
     });
+    let claim = claim_hosted(
+        request,
+        existing.as_ref(),
+        &workspace,
+        &generation,
+        &legacy_generations,
+        local_sync.as_ref(),
+    )?;
+    let journal = open_journal(
+        request,
+        existing,
+        &bundle,
+        &resolved_sources,
+        &workspace,
+        &expectations,
+    )?;
+    let acquired = Acquired {
+        journal,
+        bundle,
+        execution_plan,
+        workspace,
+        scope,
+        generation,
+        legacy_generations,
+        claim,
+        local_sync,
+        _ownership: ownership,
+    };
+    acquired.record_generation(plan, &acquired.journal.snapshot(), false)?;
+    super::super::process::begin_execution()?;
+    Ok(acquired)
+}
+
+fn claim_hosted(
+    request: &RunRequest<'_>,
+    existing: Option<&Value>,
+    workspace: &Path,
+    generation: &Path,
+    legacy_generations: &[PathBuf],
+    local_sync: Option<&LocalSync>,
+) -> Result<Option<crate::commands::remote::landing::LandingOwnership>> {
+    let (plan, recovering) = (request.plan, request.mode.recovering());
+    let generations =
+        || std::iter::once(generation).chain(legacy_generations.iter().map(PathBuf::as_path));
+    let recorded_generation = generations().find(|path| path.exists());
     if existing.is_none() && !recovering {
-        if let Some((root, remotes, no_remote)) = &local_sync {
+        if let Some((root, remotes, no_remote)) = local_sync {
             crate::commands::remote::landing::sync_bundle_landing(root, plan, remotes, *no_remote)
                 .context("push the landing plan to the sync remotes before running it (pass --no-remote to land without hosted ownership)")?;
         }
     }
     let claim = crate::commands::remote::landing::claim_for_run(
-        &workspace,
+        workspace,
         plan,
-        existing.as_ref(),
-        run_out,
+        existing,
+        request.run_out,
         recovering,
     )?;
     if claim.is_none() && existing.is_none() {
-        for recorded in std::iter::once(&generation)
-            .chain(&legacy_generations)
-            .filter(|path| path.exists())
-        {
+        for recorded in generations().filter(|path| path.exists()) {
             let latest: Value = read_json(recorded)?;
             if latest["quiescent"] == false {
-                bail!(unresolved_generation(recorded, &latest, &workspace));
+                bail!(unresolved_generation(recorded, &latest, workspace));
             }
         }
     }
     if claim.is_none() {
-        if let Some(prior) = &existing {
-            if let Some(recorded) = &recorded_generation {
-                let latest: Value = read_json(recorded)?;
-                if latest["runId"] != prior["id"] {
-                    bail!("landing run has been superseded; old resume/recovery cannot overwrite a newer environment generation");
-                }
+        if let (Some(prior), Some(recorded)) = (existing, recorded_generation) {
+            let latest: Value = read_json(recorded)?;
+            if latest["runId"] != prior["id"] {
+                bail!("landing run has been superseded; old resume/recovery cannot overwrite a newer environment generation");
             }
         }
     }
+    Ok(claim)
+}
+
+fn open_journal(
+    request: &RunRequest<'_>,
+    existing: Option<Value>,
+    bundle: &Value,
+    resolved_sources: &Value,
+    workspace: &Path,
+    expectations: &[super::mergeability::MergeCheck],
+) -> Result<Journal> {
     let journal = Journal {
         value: Mutex::new(existing.unwrap_or_else(|| {
-            let snapshot = super::branch_checkout::source_snapshot(&bundle, &resolved_sources);
-            let mut run = new_run(plan, plan_path, &snapshot);
-            if let Some(project) = project {
+            let snapshot = super::branch_checkout::source_snapshot(bundle, resolved_sources);
+            let mut run = new_run(request.plan, request.plan_path, &snapshot);
+            if let Some(project) = request.project {
                 run["sourceProject"] = project.clone();
             }
             run
         })),
-        path: absolute(run_out)?,
+        path: absolute(request.run_out)?,
         bundle: Mutex::new(bundle.clone()),
-        bundle_out: absolute(out)?,
-        workspace: workspace.clone(),
+        bundle_out: absolute(request.out)?,
+        workspace: workspace.to_path_buf(),
         pins: Mutex::new(()),
-        no_cache,
+        no_cache: request.flags.no_cache,
         sources: Mutex::new(Value::Null),
     };
+    let (acknowledge, note) = (request.acknowledge(), request.note());
     journal.edit(|r| {
         r["finalization"]["synchronization"] = json!("pending");
         for id in acknowledge {
@@ -1292,12 +1115,12 @@ pub(super) fn execute_run(
                 r["acknowledgements"][id] = json!({"at":now_iso(),"notes":note});
             }
         }
-        r["checksSkipped"] = json!(skip_checks);
+        r["checksSkipped"] = json!(request.flags.skip_checks);
     })?;
     // Pin the tips the mergeability preflight planned against onto the run's
     // step receipts, durably, before the first merge executes. The drift
     // guard re-checks them immediately before each actual merge/push.
-    for check in &pending_expectations {
+    for check in expectations {
         if let Some(sha) = &check.target_sha {
             let step_id = check.step_id.clone();
             let branch = check.target_branch.clone();
@@ -1308,54 +1131,70 @@ pub(super) fn execute_run(
             })?;
         }
     }
-    let generation_record = |run: &Value, quiescent: bool| {
-        json!({"runId":run["id"],"planHash":canonical_hash(plan),"quiescent":quiescent,
-            "runPath":journal.path,"workspace":workspace,"bundleId":plan["bundleId"],"scope":scope})
+    Ok(journal)
+}
+
+/// What the run stage leaves to finish: a completed forward run still needs its ledger entry.
+enum Ran {
+    Completed,
+    Ended(Result<()>),
+}
+
+/// An error here means the run file could not be written, so nothing is finished.
+fn run_steps(request: &RunRequest<'_>, acquired: &Acquired) -> Result<Ran> {
+    let (execution_plan, journal) = (&acquired.execution_plan, &acquired.journal);
+    let (bundle, roots) = (&acquired.bundle, &request.roots);
+    if request.mode.recovering() {
+        return Ok(Ran::Ended(compensation(
+            execution_plan,
+            bundle,
+            roots,
+            journal,
+        )));
+    }
+    journal.edit(|r| {
+        r["status"] = json!("running");
+        r.as_object_mut().unwrap().remove("pause");
+        r.as_object_mut().unwrap().remove("error");
+    })?;
+    let error = match forward(execution_plan, bundle, roots, journal) {
+        Ok(()) => return Ok(Ran::Completed),
+        Err(error) => error,
     };
-    durable(&generation, &generation_record(&journal.snapshot(), false))?;
-    super::super::process::begin_execution()?;
-    let result = if recovering {
-        compensation(&execution_plan, &bundle, &roots, &journal)
-    } else {
+    if let Some(pause) = error.downcast_ref::<super::gates::LandingPaused>() {
         journal.edit(|r| {
-            r["status"] = json!("running");
-            r.as_object_mut().unwrap().remove("pause");
-            r.as_object_mut().unwrap().remove("error");
+            r["status"] = json!("paused");
+            r["pause"] = json!({"step":pause.step,"instructions":pause.instructions,
+                "since":now_iso(),"waitingFor":pause.waiting_for,"next":pause.next});
         })?;
-        let forward_result = forward(&execution_plan, &bundle, &roots, &journal);
-        match forward_result {
-            Ok(()) => finalize(plan, &mut bundle, &journal, out),
-            Err(e) if e.downcast_ref::<super::gates::LandingPaused>().is_some() => {
-                let pause = e.downcast_ref::<super::gates::LandingPaused>().unwrap();
-                journal.edit(|r| {
-                    r["status"] = json!("paused");
-                    r["pause"] = json!({"step":pause.step,"instructions":pause.instructions,
-                        "since":now_iso(),"waitingFor":pause.waiting_for,"next":pause.next});
-                })?;
-                Ok(())
-            }
-            Err(e) => {
-                journal.edit(|r| {
-                    r["status"] = json!("failed");
-                    r["error"] = json!(format!("{e:#}"));
-                    r["serviceStatus"] = json!("unknown");
-                })?;
-                if plan["onFailure"] == "recover"
-                    && !super::super::process::cancellation_requested()
-                {
-                    let _ = compensation(&execution_plan, &bundle, &roots, &journal);
-                }
-                Err(e)
-            }
-        }
+        return Ok(Ran::Ended(Ok(())));
+    }
+    journal.edit(|r| {
+        r["status"] = json!("failed");
+        r["error"] = json!(format!("{error:#}"));
+        r["serviceStatus"] = json!("unknown");
+    })?;
+    if request.plan["onFailure"] == "recover" && !super::super::process::cancellation_requested() {
+        let _ = compensation(execution_plan, bundle, roots, journal);
+    }
+    Ok(Ran::Ended(Err(error)))
+}
+
+fn finish(request: &mut RunRequest<'_>, acquired: &mut Acquired, ran: Ran) -> Result<()> {
+    let plan = request.plan;
+    let recovering = request.mode.recovering();
+    let journal = &acquired.journal;
+    let result = match ran {
+        Ran::Completed => finalize(plan, &mut acquired.bundle, journal, request.out),
+        Ran::Ended(result) => result,
     };
-    if let Some((active, _)) = local.as_ref() {
-        super::base_commits::record(active, &journal.snapshot());
+    if let Some(local) = request.local.as_ref() {
+        super::base_commits::record(local.active, &journal.snapshot());
     }
     let result = result.and_then(|()| {
         if !recovering && journal.snapshot()["status"] != "paused" {
-            if let Some((active, options)) = local {
-                finish_local(active, plan, &journal, options)?;
+            if let Some(local) = request.local.as_mut() {
+                finish_local(local.active, plan, journal, local.options)?;
             }
         }
         Ok(())
@@ -1368,25 +1207,27 @@ pub(super) fn execute_run(
         r["resultBundle"] = result_bundle;
         r["finalization"]["synchronization"] = json!("succeeded");
     })?;
-    durable(out, &journal.bundle.lock().unwrap().clone())?;
+    durable(request.out, &journal.bundle.lock().unwrap().clone())?;
     let snapshot = journal.snapshot();
     let quiescent = run_is_quiescent(&snapshot);
-    durable(&generation, &generation_record(&snapshot, quiescent))?;
+    acquired.record_generation(plan, &snapshot, quiescent)?;
     if quiescent {
         // This run, started by an earlier release, is resolved now.
-        for legacy in &legacy_generations {
+        for legacy in &acquired.legacy_generations {
             if read_json::<Value>(legacy).is_ok_and(|latest| latest["runId"] == snapshot["id"]) {
                 fs::remove_file(legacy)
                     .with_context(|| format!("failed to remove {}", legacy.display()))?;
             }
         }
-    }
-    if quiescent {
         // Still inside this project's landing ownership, so no other run of
         // the project is executing in the checkouts being removed.
-        super::checkouts::after_run(&journal.path, &snapshot, Some(&workspace));
+        super::checkouts::after_run(&journal.path, &snapshot, Some(&acquired.workspace));
     }
-    let completion = crate::commands::remote::landing::finish_for_plan(claim, &snapshot, quiescent);
+    let completion = crate::commands::remote::landing::finish_for_plan(
+        acquired.claim.take(),
+        &snapshot,
+        quiescent,
+    );
     if let Err(e) = &completion {
         journal.edit(|r| {
             r["finalization"]["synchronization"] = json!("failed");
@@ -1396,13 +1237,16 @@ pub(super) fn execute_run(
     // Once the authority accepts the final receipt, keep it immutable even if
     // a secondary sync destination fails. Ordinary sync can retry those bytes.
     let completion = completion.and_then(|()| {
-        if let Some((root, remotes, no_remote)) = local_sync {
-            crate::commands::remote::landing::sync_bundle_landing(
-                &root, plan, &remotes, no_remote,
-            )?;
+        if let Some((root, remotes, no_remote)) = &acquired.local_sync {
+            crate::commands::remote::landing::sync_bundle_landing(root, plan, remotes, *no_remote)?;
         }
         Ok(())
     });
+    report(journal, request.run_out, request.flags.json_output)?;
+    result.and(completion)
+}
+
+fn report(journal: &Journal, run_out: &Path, json_output: bool) -> Result<()> {
     if json_output {
         println!("{}", serde_json::to_string(&journal.snapshot())?);
     } else {
@@ -1429,24 +1273,26 @@ pub(super) fn execute_run(
             pause["next"].as_str().unwrap_or("")
         );
     }
-    result.and(completion)
+    Ok(())
 }
-#[allow(clippy::too_many_arguments)]
+
+pub(crate) struct LocalApply<'a> {
+    pub(crate) plan_path: &'a Path,
+    pub(crate) run_path: Option<&'a Path>,
+    pub(crate) recovering: bool,
+    pub(crate) options: Option<&'a super::super::FinishLandOptions<'a>>,
+    pub(crate) expected_plan_hash: Option<&'a str>,
+    pub(crate) flags: RunFlags,
+}
+
 pub(crate) fn local_apply(
     active: &mut crate::store::ActiveBundle,
-    plan_path: &Path,
-    run_path: Option<&Path>,
-    recovering: bool,
-    options: Option<&super::super::FinishLandOptions<'_>>,
-    skip_checks: bool,
-    json_output: bool,
-    expected_plan_hash: Option<&str>,
-    no_cache: bool,
+    request: LocalApply<'_>,
 ) -> Result<()> {
-    let plan: Value = read_json(plan_path)?;
-    super::verify_expected_hash(&plan, expected_plan_hash)?;
-    let held = match run_path {
-        None if !recovering => {
+    let plan: Value = read_json(request.plan_path)?;
+    super::verify_expected_hash(&plan, request.expected_plan_hash)?;
+    let held = match request.run_path {
+        None if !request.recovering => {
             crate::commands::remote::landing::held_run_for_plan(&active.root, &plan)?
         }
         _ => None,
@@ -1461,44 +1307,20 @@ pub(crate) fn local_apply(
             let stored = immutable_plan_path(&active.root, &run)?;
             return local_apply(
                 active,
-                &stored,
-                Some(path),
-                false,
-                options,
-                skip_checks,
-                json_output,
-                None,
-                no_cache,
+                LocalApply {
+                    plan_path: &stored,
+                    run_path: Some(path),
+                    recovering: false,
+                    expected_plan_hash: None,
+                    ..request
+                },
             );
         }
     }
     let project = super::generate::local_project(active)?;
-    let mut roots: Roots = active
-        .bundle
-        .repos
-        .iter()
-        .filter_map(|r| crate::checkout::checkout_dir(active, r).map(|p| (r, p)))
-        .map(|(r, p)| Ok((r.id.clone(), dunce::canonicalize(p)?)))
-        .collect::<Result<_>>()?;
-    if let Some(repos) = project["repos"].as_array() {
-        for r in repos {
-            if let (Some(id), Some(path)) = (r["id"].as_str(), r["path"].as_str()) {
-                if !roots.contains_key(id) {
-                    let path = PathBuf::from(path);
-                    let path = if path.is_absolute() {
-                        path
-                    } else {
-                        active.root.join(path)
-                    };
-                    if path.is_dir() {
-                        roots.insert(id.into(), dunce::canonicalize(path)?);
-                    }
-                }
-            }
-        }
-    }
-    super::branch_checkout::local_roots(&plan, &project, active, &mut roots)?;
-    let finalization_only = run_path
+    let roots = bound_roots(active, &plan, &project)?;
+    let finalization_only = request
+        .run_path
         .filter(|p| p.exists())
         .map(read_json::<Value>)
         .transpose()?
@@ -1507,9 +1329,10 @@ pub(crate) fn local_apply(
                 .as_array()
                 .is_some_and(|steps| steps.iter().all(|s| s["status"] == "succeeded"))
         });
-    if !recovering && !finalization_only {
+    let skip_checks = request.flags.skip_checks;
+    if !request.recovering && !finalization_only {
         let mut live = super::branch_checkout::live_sources(&plan);
-        if run_path.is_some() {
+        if request.run_path.is_some() {
             live.extend(super::gates::gated_repos(&plan));
         }
         let unrecorded: Vec<_> = crate::tracking::detect_unrecorded_changes(active)?
@@ -1553,7 +1376,7 @@ pub(crate) fn local_apply(
             )?;
         }
     }
-    if options.is_some_and(|o| o.tag.is_some()) && plan["terminal"] == false {
+    if request.options.is_some_and(|o| o.tag.is_some()) && plan["terminal"] == false {
         bail!("tag requires a terminal destination");
     }
     if let Some(path) = &held {
@@ -1562,35 +1385,82 @@ pub(crate) fn local_apply(
             crate::output::path(path.display())
         );
     }
-    let run_path = run_path.map(PathBuf::from).or(held).unwrap_or_else(|| {
-        active.root.join(".knit/land-runs").join(format!(
-            "land-{}-{}.run.json",
-            active.bundle.id,
-            unique_id("run")
-        ))
-    });
-    let resume = run_path.exists();
+    let run_path = request
+        .run_path
+        .map(PathBuf::from)
+        .or(held)
+        .unwrap_or_else(|| {
+            active.root.join(".knit/land-runs").join(format!(
+                "land-{}-{}.run.json",
+                active.bundle.id,
+                unique_id("run")
+            ))
+        });
+    let mode = if request.recovering {
+        RunMode::Recover
+    } else if run_path.exists() {
+        RunMode::Resume
+    } else {
+        RunMode::Start
+    };
     let raw_bundle: Value = read_json(&active.bundle_path)?;
     let bundle = crate::model::preserve_bundle_extensions(
         &raw_bundle,
         serde_json::to_value(&active.bundle)?,
     )?;
     let output = active.bundle_path.clone();
-    execute(
-        plan_path,
-        &plan,
+    execute(RunRequest {
+        plan_path: request.plan_path,
+        plan: &plan,
         bundle,
-        if recovering { None } else { Some(&project) },
+        project: if request.recovering {
+            None
+        } else {
+            Some(&project)
+        },
         roots,
-        &run_path,
-        &output,
-        resume,
-        recovering,
-        json_output,
-        Some((active, options)),
-        skip_checks,
-        no_cache,
-    )
+        run_out: &run_path,
+        out: &output,
+        mode,
+        flags: request.flags,
+        local: Some(LocalRun {
+            active,
+            options: request.options,
+        }),
+    })
+}
+
+fn bound_roots(
+    active: &crate::store::ActiveBundle,
+    plan: &Value,
+    project: &Value,
+) -> Result<Roots> {
+    let mut roots: Roots = active
+        .bundle
+        .repos
+        .iter()
+        .filter_map(|r| crate::checkout::checkout_dir(active, r).map(|p| (r, p)))
+        .map(|(r, p)| Ok((r.id.clone(), dunce::canonicalize(p)?)))
+        .collect::<Result<_>>()?;
+    if let Some(repos) = project["repos"].as_array() {
+        for r in repos {
+            if let (Some(id), Some(path)) = (r["id"].as_str(), r["path"].as_str()) {
+                if !roots.contains_key(id) {
+                    let path = PathBuf::from(path);
+                    let path = if path.is_absolute() {
+                        path
+                    } else {
+                        active.root.join(path)
+                    };
+                    if path.is_dir() {
+                        roots.insert(id.into(), dunce::canonicalize(path)?);
+                    }
+                }
+            }
+        }
+    }
+    super::branch_checkout::local_roots(plan, project, active, &mut roots)?;
+    Ok(roots)
 }
 
 pub(super) fn finish_local(

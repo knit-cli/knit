@@ -30,14 +30,13 @@ struct Record {
 
 impl Record {
     fn persist(&self) -> Result<()> {
-        write_atomically(
-            &self.path,
-            &json!({
-                "pid": std::process::id(),
-                "groups": self.groups,
-                "spawning": self.spawning,
-            }),
-        )
+        let mut bytes = serde_json::to_vec(&json!({
+            "pid": std::process::id(),
+            "groups": self.groups,
+            "spawning": self.spawning,
+        }))?;
+        bytes.push(b'\n');
+        crate::store::atomic_write(&self.path, &bytes, crate::store::WriteMode::Private)
     }
 }
 
@@ -299,17 +298,6 @@ fn unique_suffix() -> String {
     )
 }
 
-fn write_atomically(path: &Path, value: &Value) -> Result<()> {
-    let temp = path.with_extension("json.tmp");
-    let mut file =
-        fs::File::create(&temp).with_context(|| format!("failed to write {}", temp.display()))?;
-    serde_json::to_writer(&mut file, value)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&temp, path).with_context(|| format!("failed to replace {}", path.display()))
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -357,6 +345,20 @@ mod tests {
                 reason: "its owner record is missing".into()
             }
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_owner_record_is_private_and_leaves_no_temp_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = dir();
+        let owner = Owner::begin(&dir).unwrap();
+        let record = dir.join(owner.file_name());
+        let mode = fs::metadata(&record).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(read_json::<Value>(&record).unwrap()["groups"], json!([]));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        drop(owner);
         fs::remove_dir_all(dir).unwrap();
     }
 
