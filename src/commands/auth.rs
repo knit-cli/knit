@@ -49,10 +49,7 @@ const WIZARD_FORGES: [(&str, &str, &str); 4] = [
 
 fn describe_default(store: &auth::AuthStore, host: &str) -> String {
     match store.default_for_host(host) {
-        Some((name, auth::DefaultSource::Chosen)) => format!("default token `{name}`"),
-        Some((name, auth::DefaultSource::Inherited)) => {
-            format!("default token `{name}` (the only token saved for this forge)")
-        }
+        Some(name) => format!("default token `{name}`"),
         None => "no default token".to_string(),
     }
 }
@@ -120,7 +117,7 @@ fn global_defaults_wizard() -> Result<()> {
         };
         let store = auth::load()?;
         match store.default_for_host(host) {
-            Some((name, _)) => {
+            Some(name) => {
                 println!("{host}: {}", describe_default(&store, host));
                 let answer = prompt("Enter to keep it, or `t` to paste a replacement token: ")?;
                 if !matches!(answer.trim(), "t" | "T") {
@@ -408,14 +405,7 @@ pub fn run(command: AuthCommand) -> Result<()> {
                     .filter(|v| *v == name)
                     .count();
                 let default_note = match store.default_for_host(&spec.host) {
-                    Some((default, source)) if &default == name => match source {
-                        auth::DefaultSource::Chosen => {
-                            format!("\tdefault for {}", spec.host)
-                        }
-                        auth::DefaultSource::Inherited => {
-                            format!("\tdefault for {} (only credential on host)", spec.host)
-                        }
-                    },
+                    Some(default) if &default == name => format!("\tdefault for {}", spec.host),
                     _ => String::new(),
                 };
                 println!(
@@ -627,16 +617,6 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Pin the host's current *implicit* default — its single credential — as
-/// the explicit default before another token joins the host: a legacy
-/// one-token-per-forge default is never lost or displaced by a second add.
-/// Called before the new credential is inserted, with the lock held.
-fn pin_legacy_default(store: &mut auth::AuthStore, host: &str) {
-    if let Some((current, auth::DefaultSource::Inherited)) = store.default_for_host(host) {
-        store.defaults.insert(host.to_ascii_lowercase(), current);
-    }
-}
-
 fn add(name: &str, spec: CredentialSpec, token_stdin: bool, replace: bool) -> Result<()> {
     validate_name(name)?;
     auth::validate_spec(&spec)?;
@@ -687,7 +667,6 @@ fn add(name: &str, spec: CredentialSpec, token_stdin: bool, replace: bool) -> Re
     }
     let is_env = spec.token_env.is_some();
     let host = spec.host.to_ascii_lowercase();
-    pin_legacy_default(&mut store, &host);
     store.credentials.insert(name.into(), spec);
     // The first token on a host becomes that host's default automatically;
     // adding further tokens never displaces the chosen default.
@@ -829,7 +808,7 @@ fn show_setup_mapping(root: &Path, project: &KnitProject, ids: &[String]) -> Res
             }
             let shown = if linked {
                 name.map(String::as_str).unwrap_or("unassigned").to_string()
-            } else if let Some((default, _)) = &host_default {
+            } else if let Some(default) = &host_default {
                 format!("default `{default}`")
             } else {
                 "unassigned".to_string()
@@ -1120,26 +1099,19 @@ pub(crate) fn guided_group_setup(
             // Fully linked and working: never re-prompt.
             continue;
         }
-        // The host's default credential — explicit or the host's only token —
-        // covers this group with no prompts and no per-repository links: a
+        // The host's default credential covers this group with no prompts and no per-repository links: a
         // working default is never re-classified or mutated because a group
         // recommends a different token kind. Groups guide missing access.
         // Deliberate repository assignments stay untouched and keep winning.
         if failing.is_empty() {
-            if let Some((default, source)) = store.default_for_host(&group.host) {
+            if let Some(default) = store.default_for_host(&group.host) {
                 let provider_matches = store
                     .credentials
                     .get(&default)
                     .is_some_and(|spec| canonical_provider(&spec.provider) == group.provider);
                 if provider_matches {
                     println!(
-                        "Host default `{default}`{} covers {} — using it for group `{}` without repository links.",
-                        match source {
-                            auth::DefaultSource::Chosen => "".to_string(),
-                            auth::DefaultSource::Inherited => {
-                                " (the only credential on this host)".to_string()
-                            }
-                        },
+                        "Host default `{default}` covers {} — using it for group `{}` without repository links.",
                         group.host,
                         group.id
                     );
@@ -1182,7 +1154,7 @@ pub(crate) fn guided_group_setup(
             } else {
                 // Unlinked failing repositories were served by the host's
                 // default; name it when there is one.
-                store.default_for_host(&group.host).map(|(name, _)| name)
+                store.default_for_host(&group.host)
             };
             if let Some(name) = shared {
                 if let Some(spec) = store.credentials.get(&name).cloned() {
@@ -1331,8 +1303,8 @@ pub(crate) fn guided_group_setup(
                 reconcile_bitbucket_username(&name, &kind, spec.username.as_deref(), ask)?;
             }
         }
-        // When the resolved credential is the host's default — inherited, or
-        // the one this setup just created and promoted — no per-repository
+        // When the resolved credential is the host's default — an existing
+        // one, or the one this setup just created and promoted — no per-repository
         // links are written: the default serves every project on the host,
         // and switching the default later applies everywhere. Only a genuine
         // alternative (picked from several) or a repaired repository gets a
@@ -1340,7 +1312,7 @@ pub(crate) fn guided_group_setup(
         // previous link just failed.
         let is_host_default = auth::load()?
             .default_for_host(&group.host)
-            .is_some_and(|(default, _)| default == name);
+            .is_some_and(|default| default == name);
         // First-token flow (no default existed at entry): the new default
         // serves with no per-repository links. A repair of a rejected
         // default or link still binds exactly the affected repositories.
@@ -1482,9 +1454,9 @@ fn save_new_credential(name: &str, spec: &CredentialSpec, token: &str) -> Result
 }
 
 /// `scoped` marks the credential as project-only personal state: it never
-/// becomes the host's implicit global default — not even when it is the
-/// first token saved for the host — and only the repositories it was bound
-/// to use it. An explicit `knit auth default NAME` unmarks it.
+/// becomes the host's default — not even when it is the first token saved
+/// for the host — and only the repositories it was bound to use it. An
+/// explicit `knit auth default NAME` unmarks it.
 fn save_new_credential_scoped(
     name: &str,
     spec: &CredentialSpec,
@@ -1500,10 +1472,6 @@ fn save_new_credential_scoped(
     let mut store = auth::load()?;
     if store.credentials.contains_key(name) {
         bail!("Credential `{name}` exists. Use `knit auth add {name} --replace` to rotate it.");
-    }
-    // Only a global (unscoped) creation can pin a legacy implicit default.
-    if !scoped {
-        pin_legacy_default(&mut store, &spec.host);
     }
     store.credentials.insert(name.to_owned(), spec.clone());
     if scoped {
@@ -1639,11 +1607,8 @@ struct RepoStatusRow {
     auth_group: Option<String>,
     covered: bool,
     ambient: bool,
-    /// The host default serving this repository when no assignment does, and
-    /// whether it was chosen explicitly or inherited as the host's only
-    /// credential.
+    /// The host default serving this repository when no assignment does.
     default_credential: Option<String>,
-    default_source: Option<&'static str>,
 }
 
 type Probe<'a> = dyn Fn(&Path, &str) -> Result<()> + Sync + 'a;
@@ -1754,18 +1719,7 @@ fn status_project_with(
                         } else {
                             covered = true;
                             if !assigned {
-                                let inherited = source
-                                    == auth::CredentialSource::HostDefault(
-                                        auth::DefaultSource::Inherited,
-                                    );
-                                format!(
-                                    "host default `{selected}` ({}unchecked)",
-                                    if inherited {
-                                        "only credential on host, "
-                                    } else {
-                                        ""
-                                    }
-                                )
+                                format!("host default `{selected}` (unchecked)")
                             } else if let Some((group, kind)) = group
                                 .zip(spec.token_type.as_deref())
                                 .filter(|(group, kind)| {
@@ -1845,15 +1799,7 @@ fn status_project_with(
             covered,
             ambient: ambient_ok && name.is_none(),
             default_credential: if name.is_none() {
-                host_default.as_ref().map(|(name, _)| name.clone())
-            } else {
-                None
-            },
-            default_source: if name.is_none() {
-                host_default.as_ref().map(|(_, source)| match source {
-                    auth::DefaultSource::Chosen => "chosen",
-                    auth::DefaultSource::Inherited => "inherited",
-                })
+                host_default.clone()
             } else {
                 None
             },
@@ -1918,7 +1864,7 @@ fn status_project_with(
                     "host": row.host,
                     "credential": row.credential,
                     "defaultCredential": row.default_credential,
-                    "defaultSource": row.default_source,
+                    "defaultSource": row.default_credential.as_ref().map(|_| "chosen"),
                     "status": row.state,
                     "authGroup": row.auth_group,
                     "ambient": row.ambient,
@@ -2283,7 +2229,7 @@ mod tests {
                 );
                 let store = auth::load().unwrap();
                 assert_ne!(
-                    store.default_for_host("github.com").unwrap().0,
+                    store.default_for_host("github.com").unwrap(),
                     "another-project"
                 );
                 assert_eq!(

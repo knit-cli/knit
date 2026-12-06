@@ -537,3 +537,45 @@ fn grouped_setup_pty_two_forges_hidden_tokens_and_absent_group_skip() {
     assert!(result.status.success(), "{stdout}\n{stderr}");
     assert!(stdout.contains("PASS"), "{stdout}");
 }
+
+#[test]
+fn migrate_upgrades_an_old_credential_store_once() {
+    let f = Fixture::new();
+    fs::create_dir_all(&f.home).unwrap();
+    let store = f.home.join("forge-auth.json");
+    fs::write(
+        &store,
+        json!({"credentials": {"solo": {"provider": "github", "host": "github.com", "tokenEnv": "KNIT_TEST_FORGE_TOKEN"}}})
+            .to_string(),
+    )
+    .unwrap();
+    let before = fs::read(&store).unwrap();
+    let check = f.run(&["migrate", "--check"], None);
+    assert!(!check.status.success());
+    assert!(String::from_utf8_lossy(&check.stdout).contains("forge-auth.json"));
+    assert_eq!(fs::read(&store).unwrap(), before);
+
+    f.ok(&["migrate"], None);
+    let upgraded: Value = serde_json::from_slice(&fs::read(&store).unwrap()).unwrap();
+    assert_eq!(upgraded["version"], 1);
+    assert_eq!(upgraded["defaults"], json!({"github.com": "solo"}));
+    assert!(f
+        .ok(&["migrate", "--check"], None)
+        .contains("No migrations needed"));
+
+    // A default removed after the upgrade stays removed.
+    let mut edited = upgraded.clone();
+    edited.as_object_mut().unwrap().remove("defaults");
+    fs::write(&store, edited.to_string()).unwrap();
+    let rows = f.status("tools");
+    let personal = rows["repositories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["repo"] == "personal")
+        .unwrap();
+    assert!(personal["defaultCredential"].is_null(), "{personal}");
+    assert!(f
+        .ok(&["migrate", "--check"], None)
+        .contains("No migrations needed"));
+}

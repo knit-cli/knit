@@ -483,7 +483,7 @@ pub(super) fn clone_fetched_export(
                     let covers = |host: &str| {
                         store
                             .default_for_host(host)
-                            .and_then(|(name, _)| {
+                            .and_then(|name| {
                                 store
                                     .credentials
                                     .get(&name)

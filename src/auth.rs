@@ -208,11 +208,9 @@ pub struct AuthStore {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub defaults: BTreeMap<String, String>,
     /// Credentials created for one project only (for example `knit auth
-    /// --project` token collection). They never auto-inherit as their host's
-    /// global default — that would leak a project-only token into every
-    /// other project — but an explicit `knit auth default` choice may
-    /// deliberately promote one. The commands that create scoped credentials
-    /// and remove credentials maintain these markers; a marker naming a
+    /// --project` token collection). Guided setup never offers them to other
+    /// groups and they never become a host default on their own; an explicit
+    /// `knit auth default` choice clears the marker. A marker naming a
     /// missing credential is pruned at validation so the set cannot rot.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub scoped_credentials: BTreeSet<String>,
@@ -232,7 +230,13 @@ pub struct AuthStore {
     /// environment tokens over plain HTTP. Loopback hosts never need an entry.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub plain_http_hosts: BTreeSet<String>,
+    /// Store format; older stores (0) still carry implicit host defaults.
+    #[serde(default)]
+    pub version: u32,
 }
+
+/// The first store format in which every host default is an explicit entry.
+pub(crate) const STORE_VERSION: u32 = 1;
 
 /// The transport an ordinary-Git fallback should retry over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,15 +254,6 @@ pub(crate) struct GitFallback {
     pub(crate) transport: GitFallbackTransport,
 }
 
-/// Where a host default came from: an explicit `knit auth default` choice,
-/// or the single credential that exists on the host (implicit — the
-/// one-token-per-forge case needs no extra step).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum DefaultSource {
-    Chosen,
-    Inherited,
-}
-
 impl AuthStore {
     /// Whether anything here can make Knit take over a Git remote: without
     /// credentials, defaults, assignments or Git fallbacks every selection is
@@ -270,37 +265,48 @@ impl AuthStore {
             || !self.git_fallbacks.is_empty()
     }
 
-    /// The default credential for one exact host: the explicit choice when
-    /// there is one, else the single credential on that host (implicit
-    /// compatibility). Two or more credentials on a host without an explicit
-    /// choice stay ambiguous — nothing is guessed. An explicit entry is
+    /// The explicit default credential for one exact host. An entry is
     /// validated at load and save; if one ever slips through, resolution
     /// fails closed on it rather than silently selecting a different token.
-    pub fn default_for_host(&self, host: &str) -> Option<(String, DefaultSource)> {
-        let host = host.to_ascii_lowercase();
-        // An explicit choice may deliberately promote a scoped credential.
-        if let Some(name) = self.defaults.get(&host) {
-            return Some((name.clone(), DefaultSource::Chosen));
-        }
-        let mut candidates = self
-            .credentials
-            .iter()
-            // Scoped (project-only) credentials never auto-inherit: a sole
-            // marked token must not silently become every project's default.
-            .filter(|(name, spec)| spec.host == host && !self.scoped_credentials.contains(*name));
-        let (name, _) = candidates.next()?;
-        candidates
-            .next()
-            .is_none()
-            .then(|| (name.clone(), DefaultSource::Inherited))
+    pub fn default_for_host(&self, host: &str) -> Option<String> {
+        self.defaults.get(&host.to_ascii_lowercase()).cloned()
     }
 }
 
-/// Promote `name` to the host's explicit default only when the host would
-/// otherwise have none: no explicit choice, and no other credential that is
-/// already (implicitly) the host's single token. Adding a second token never
-/// displaces an existing default. Call after `name` is in `credentials`;
-/// caller holds the auth lock and saves.
+/// Bring a store written before [`STORE_VERSION`] to the explicit-defaults
+/// model: a host with no default and exactly one credential that is not
+/// project-only gets that credential as its default, which older Knit
+/// selected implicitly. Runs once per store; afterwards a host left without
+/// a default stays without one.
+pub(crate) fn upgrade(store: &mut AuthStore) {
+    if store.version >= STORE_VERSION {
+        return;
+    }
+    let hosts: BTreeSet<String> = store
+        .credentials
+        .values()
+        .map(|spec| spec.host.clone())
+        .collect();
+    for host in hosts {
+        if store.defaults.contains_key(&host) {
+            continue;
+        }
+        let mut candidates = store
+            .credentials
+            .iter()
+            .filter(|(name, spec)| spec.host == host && !store.scoped_credentials.contains(*name));
+        if let (Some((name, _)), None) = (candidates.next(), candidates.next()) {
+            let name = name.clone();
+            store.defaults.insert(host, name);
+        }
+    }
+    store.version = STORE_VERSION;
+}
+
+/// Promote `name` to the host's default only when the host has no default
+/// and no other credential that is not project-only. Adding a second token
+/// never displaces an existing default. Call after `name` is in
+/// `credentials`; caller holds the auth lock and saves.
 pub fn stage_default_if_absent(store: &mut AuthStore, host: &str, name: &str) -> bool {
     let host = host.to_ascii_lowercase();
     // An implicit staging never promotes a scoped (project-only) credential;
@@ -396,12 +402,32 @@ fn personal_path(name: &str) -> Result<PathBuf> {
 }
 
 pub fn load() -> Result<AuthStore> {
-    let mut store: AuthStore = load_file(&personal_path("forge-auth.json")?)?;
+    load_store(&personal_path("forge-auth.json")?)
+}
+
+fn load_store(path: &Path) -> Result<AuthStore> {
+    let mut store: AuthStore = load_file(path)?;
     // Persisted host defaults are validated at load like any other binding:
     // a broken entry fails every operation actionably rather than silently
     // sending the host to ambient credentials or a different token.
     validate_store(&mut store).context("Invalid personal forge credential configuration")?;
+    upgrade(&mut store);
     Ok(store)
+}
+
+/// `knit migrate` for the personal credential store: the store's path when
+/// it predates [`STORE_VERSION`], upgraded and saved unless `check`.
+pub fn migrate_store(check: bool) -> Result<Option<PathBuf>> {
+    let path = personal_path("forge-auth.json")?;
+    let _lock = (!check).then(lock).transpose()?;
+    let stored: AuthStore = load_file(&path)?;
+    if !path.exists() || stored.version >= STORE_VERSION {
+        return Ok(None);
+    }
+    if !check {
+        save_store(&path, &load_store(&path)?)?;
+    }
+    Ok(Some(path))
 }
 
 /// Record that one repository already works with ambient Git access, bound
@@ -784,9 +810,13 @@ fn validate_store(value: &mut AuthStore) -> Result<()> {
 }
 
 pub fn save(value: &AuthStore) -> Result<()> {
+    save_store(&personal_path("forge-auth.json")?, value)
+}
+
+fn save_store(path: &Path, value: &AuthStore) -> Result<()> {
     let mut normalized = value.clone();
     validate_store(&mut normalized)?;
-    write_private(&personal_path("forge-auth.json")?, &normalized)
+    write_private(path, &normalized)
 }
 
 /// Save one credential and its token-source transition while the caller holds
@@ -1707,7 +1737,7 @@ pub(crate) fn select_credential_with_context(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CredentialSource {
     Assigned,
-    HostDefault(DefaultSource),
+    HostDefault,
 }
 
 /// Why a repository is served by ambient Git/forge access.
@@ -1827,12 +1857,12 @@ pub(crate) fn decide(
 }
 
 fn host_default_decision(registry: &AuthStore, host: &str) -> Decision {
-    let Some((name, source)) = registry.default_for_host(host) else {
+    let Some(name) = registry.default_for_host(host) else {
         return Decision::Ambient {
             reason: AmbientReason::NoPolicy,
         };
     };
-    let source = CredentialSource::HostDefault(source);
+    let source = CredentialSource::HostDefault;
     match validated_binding(registry, &name, host) {
         Ok(_) => Decision::Credential { name, source },
         Err(error) => Decision::Refused {
@@ -2291,7 +2321,7 @@ mod tests {
     }
 
     #[test]
-    fn scoped_project_credentials_never_inherit_as_host_defaults() {
+    fn scoped_project_credentials_never_become_host_defaults() {
         let spec = || CredentialSpec {
             provider: "github".into(),
             host: "github.com".into(),
@@ -2299,32 +2329,36 @@ mod tests {
             token_type: None,
             token_env: None,
         };
-        // Sole credential on the host, but project-scoped: no implicit
-        // default, so the token cannot leak into every other project.
+        // Sole credential on the host, but project-scoped: the upgrade gives
+        // the host no default, so the token cannot leak into other projects.
         let mut store = AuthStore::default();
         store.credentials.insert("project-token".into(), spec());
         store.scoped_credentials.insert("project-token".into());
+        upgrade(&mut store);
         assert!(store.default_for_host("github.com").is_none());
         // An explicit deliberate choice promotes it and is served.
         store
             .defaults
             .insert("github.com".into(), "project-token".into());
-        let (name, source) = store.default_for_host("github.com").unwrap();
-        assert_eq!(name, "project-token");
-        assert_eq!(source, DefaultSource::Chosen);
+        assert_eq!(
+            store.default_for_host("github.com").as_deref(),
+            Some("project-token")
+        );
 
         // A marked token beside an ordinary one: the ordinary credential is
-        // the sole default-eligible candidate and inherits.
+        // the only candidate the upgrade makes the default.
         let mut store = AuthStore::default();
         store.credentials.insert("project-token".into(), spec());
         store.credentials.insert("global-token".into(), spec());
         store.scoped_credentials.insert("project-token".into());
-        let (name, source) = store.default_for_host("github.com").unwrap();
-        assert_eq!(name, "global-token");
-        assert_eq!(source, DefaultSource::Inherited);
+        upgrade(&mut store);
+        assert_eq!(
+            store.default_for_host("github.com").as_deref(),
+            Some("global-token")
+        );
 
-        // Implicit staging never picks a scoped name, and a global addition
-        // still becomes the default despite a scoped sibling on the host.
+        // Staging never picks a scoped name, and a global addition still
+        // becomes the default despite a scoped sibling on the host.
         let mut store = AuthStore::default();
         store.credentials.insert("project-token".into(), spec());
         store.scoped_credentials.insert("project-token".into());
@@ -2340,17 +2374,10 @@ mod tests {
             "github.com",
             "global-token"
         ));
-        let (name, _) = store.default_for_host("github.com").unwrap();
-        assert_eq!(name, "global-token");
-
-        // Ordinary setup stays default-eligible with no marker involved
-        // (staging records an explicit entry by design).
-        let mut store = AuthStore::default();
-        store.credentials.insert("plain".into(), spec());
-        assert!(stage_default_if_absent(&mut store, "github.com", "plain"));
-        let (name, source) = store.default_for_host("github.com").unwrap();
-        assert_eq!(name, "plain");
-        assert_eq!(source, DefaultSource::Chosen);
+        assert_eq!(
+            store.default_for_host("github.com").as_deref(),
+            Some("global-token")
+        );
     }
 
     #[test]
@@ -2557,6 +2584,7 @@ mod tests {
         registry
             .credentials
             .insert("legacy".into(), spec("gitlab.company.test"));
+        upgrade(&mut registry);
         let cwd = std::env::temp_dir();
         let selected = |remote: &str| {
             select_credential(&registry, &cwd, &remote_target(remote).unwrap()).unwrap()
@@ -3075,6 +3103,159 @@ mod tests {
     }
 
     #[test]
+    fn upgrading_an_old_store_keeps_every_decision() {
+        let temporary =
+            std::env::temp_dir().join(format!("knit-auth-upgrade-{}", std::process::id()));
+        let root = temporary.join("workspace");
+        fs::create_dir_all(root.join(".knit/projects")).unwrap();
+        fs::write(store::project_path(&root, "one"), "{}").unwrap();
+        let key = project_key(&root, "one").unwrap();
+        let project = project();
+        let github = serde_json::json!({"provider": "github", "host": "github.com"});
+        let gitlab = serde_json::json!({"provider": "gitlab", "host": "gitlab.com"});
+        // Targets: app and lib (both project members on github.com) without
+        // and with the project context, then a gitlab.com repository.
+        let targets = [
+            ("git@github.com:org/app.git", false),
+            ("https://github.com/org/lib", false),
+            ("git@github.com:org/app.git", true),
+            ("https://github.com/org/lib", true),
+            ("https://gitlab.com/org/tool.git", false),
+        ];
+        // Each expected row is what the implicit-default rules of older Knit
+        // decided for the targets above.
+        let cases = [
+            (
+                "one credential",
+                serde_json::json!({"credentials": {"solo": github}}),
+                ["solo", "solo", "solo", "solo", "ambient"],
+            ),
+            (
+                "several credentials",
+                serde_json::json!({"credentials": {"a": github, "b": github}}),
+                ["ambient", "ambient", "ambient", "ambient", "ambient"],
+            ),
+            (
+                "several credentials, explicit default",
+                serde_json::json!({
+                    "credentials": {"a": github, "b": github},
+                    "defaults": {"github.com": "b"}
+                }),
+                ["b", "b", "b", "b", "ambient"],
+            ),
+            (
+                "scoped credential only",
+                serde_json::json!({
+                    "credentials": {"p": github},
+                    "scopedCredentials": ["p"]
+                }),
+                ["ambient", "ambient", "ambient", "ambient", "ambient"],
+            ),
+            (
+                "scoped plus one normal",
+                serde_json::json!({
+                    "credentials": {"p": github, "g": github},
+                    "scopedCredentials": ["p"]
+                }),
+                ["g", "g", "g", "g", "ambient"],
+            ),
+            (
+                "explicit default naming a scoped credential",
+                serde_json::json!({
+                    "credentials": {"p": github, "g": github},
+                    "scopedCredentials": ["p"],
+                    "defaults": {"github.com": "p"}
+                }),
+                ["p", "p", "p", "p", "ambient"],
+            ),
+            (
+                "project binding beside a sole normal credential",
+                serde_json::json!({
+                    "credentials": {"solo": github, "proj": github},
+                    "scopedCredentials": ["proj"],
+                    "projects": {key.clone(): {"app": "proj"}}
+                }),
+                ["solo", "solo", "proj", "solo", "ambient"],
+            ),
+            (
+                "project binding without a host default",
+                serde_json::json!({
+                    "credentials": {"a": github, "b": github},
+                    "projects": {key.clone(): {"app": "a"}}
+                }),
+                ["ambient", "ambient", "a", "refused", "ambient"],
+            ),
+            (
+                "one credential on each of two hosts",
+                serde_json::json!({"credentials": {"solo": github, "lab": gitlab}}),
+                ["solo", "solo", "solo", "solo", "lab"],
+            ),
+        ];
+        let decisions = |store: &AuthStore| -> Vec<String> {
+            targets
+                .iter()
+                .map(|(remote, in_project)| {
+                    let context = in_project.then_some((root.as_path(), &project));
+                    match decide(store, context, &remote_target(remote).unwrap()).credential() {
+                        Ok(Some(name)) => name,
+                        Ok(None) => "ambient".into(),
+                        Err(_) => "refused".into(),
+                    }
+                })
+                .collect()
+        };
+        let path = temporary.join("forge-auth.json");
+        for (case, old, expected) in cases {
+            fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+            let loaded = load_store(&path).unwrap();
+            assert_eq!(decisions(&loaded), expected, "{case}: after loading");
+            save_store(&path, &loaded).unwrap();
+            let saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved["version"], STORE_VERSION, "{case}");
+            assert_eq!(
+                decisions(&load_store(&path).unwrap()),
+                expected,
+                "{case}: after saving"
+            );
+        }
+        fs::remove_dir_all(temporary).unwrap();
+    }
+
+    #[test]
+    fn the_upgrade_runs_once_per_store() {
+        let temporary =
+            std::env::temp_dir().join(format!("knit-auth-upgrade-once-{}", std::process::id()));
+        fs::create_dir_all(&temporary).unwrap();
+        let path = temporary.join("forge-auth.json");
+        fs::write(
+            &path,
+            r#"{"credentials": {"solo": {"provider": "github", "host": "github.com"}}}"#,
+        )
+        .unwrap();
+        let mut store = load_store(&path).unwrap();
+        assert_eq!(
+            store.default_for_host("github.com").as_deref(),
+            Some("solo")
+        );
+        store.defaults.clear();
+        save_store(&path, &store).unwrap();
+        let reloaded = load_store(&path).unwrap();
+        assert_eq!(reloaded.default_for_host("github.com"), None);
+        assert_eq!(
+            decide(
+                &reloaded,
+                None,
+                &remote_target("https://github.com/org/app.git").unwrap()
+            )
+            .credential()
+            .unwrap(),
+            None
+        );
+        fs::remove_dir_all(temporary).unwrap();
+    }
+
+    #[test]
     fn private_store_keeps_secrets_out_of_registry_and_restricts_modes() {
         let temporary =
             std::env::temp_dir().join(format!("knit-auth-private-{}", std::process::id()));
@@ -3429,6 +3610,7 @@ mod tests {
             entry("bb-self", GitFallbackTransport::Ssh),
         );
         validate_store(&mut store).unwrap();
+        upgrade(&mut store);
         assert_eq!(
             store.git_fallbacks.keys().collect::<Vec<_>>(),
             vec!["bitbucket.example.test/team/amb", "bitbucket.org/team/app"]
@@ -3447,7 +3629,10 @@ mod tests {
             .get("gitFallbacks")
             .is_none());
         // Entries are metadata only: default resolution is untouched.
-        assert_eq!(store.default_for_host("bitbucket.org").unwrap().0, "bb");
+        assert_eq!(
+            store.default_for_host("bitbucket.org").as_deref(),
+            Some("bb")
+        );
         assert_eq!(
             default_binding(&store, "bitbucket.org").unwrap(),
             Some("bb")

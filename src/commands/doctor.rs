@@ -68,6 +68,7 @@ pub fn migrate_workspace(check: bool) -> Result<()> {
         check,
         &mut changed,
     )?;
+    changed.extend(crate::auth::migrate_store(check)?);
     let mut removed = Vec::new();
     migrate_remove_legacy(&root.join(".knit/contexts.json"), check, &mut removed)?;
 
