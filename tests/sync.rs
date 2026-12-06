@@ -126,6 +126,41 @@ fn a_recorded_base_the_branch_lacks_falls_back_to_the_fork_point_and_is_repaired
 }
 
 #[test]
+fn sync_repairs_a_recorded_base_the_branch_lacks() {
+    let f = bundle_behind_its_base();
+    let upstream = git(&f.collaborator, ["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+    append_line(&f.collaborator.join("app.txt"), "second upstream change");
+    git(&f.collaborator, ["commit", "-am", "Second upstream change"]);
+    git(&f.collaborator, ["push", "origin", "main"]);
+    git(&f.backend, ["pull", "--ff-only"]);
+    let pulled = git(&f.backend, ["rev-parse", "HEAD"]).trim().to_owned();
+
+    // An outside commit on top of a base an older Knit recorded after `knit pull`.
+    set_recorded_base(&f.workspace, &pulled);
+    append_line(&f.feature.join("app.txt"), "third feature step");
+    git(&f.feature, ["commit", "-am", "Third feature step"]);
+    knit(&f.workspace, ["sync"]);
+    assert_eq!(
+        read_bundle(&f.workspace)["repos"][0]["baseSha"].as_str(),
+        Some(&*f.first_base)
+    );
+
+    // A hand merge of an older base commit than the one recorded.
+    set_recorded_base(&f.workspace, &pulled);
+    git(&f.feature, ["merge", "--no-ff", "--no-edit", &upstream]);
+    knit(&f.workspace, ["sync"]);
+    let bundle = read_bundle(&f.workspace);
+    assert_eq!(bundle["repos"][0]["baseSha"].as_str(), Some(&*upstream));
+    let change = &bundle["nodes"].as_array().unwrap().last().unwrap()["repoChanges"][0];
+    assert_eq!(change["baseAfterSha"].as_str(), Some(&*upstream));
+    assert_diff_shows_only_bundle_work(&f.workspace);
+
+    fs::remove_dir_all(f.root).unwrap();
+}
+
+#[test]
 fn pull_current_fast_forwards_project_repos_and_reports() {
     let root = unique_temp_dir();
     let (_backend_remote, backend, backend_collab) = init_remote_repo(&root, "backend");
