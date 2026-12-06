@@ -6,7 +6,7 @@ use crate::commands::remote::{
     prepare_remote_pull, pull_bundle_remote_state, pull_remote_state, RemoteBundleOutcome,
     RemotePullContext,
 };
-use crate::git::{current_branch, git_output, rev_parse};
+use crate::git::{contained_base, current_branch, git_output, rev_parse};
 use crate::ids::short_sha;
 use crate::model::{ChangeGroup, ProjectRepoEntry, RepoEntry};
 use crate::output as out;
@@ -75,7 +75,7 @@ pub fn pull_repos(
     preflight_clean(&targets, force)?;
 
     let mut failures = Vec::new();
-    let results = crate::parallel::fan_out(
+    crate::parallel::fan_out(
         &targets,
         crate::parallel::git_jobs()?,
         |target| target.repo_id.clone(),
@@ -93,19 +93,16 @@ pub fn pull_repos(
         },
     );
 
-    let mut bundle_changed = false;
-    for outcome in results.into_iter().flatten() {
-        if !feature {
-            let repo = &mut active.bundle.repos[outcome.repo_index];
-            if repo.base_sha.as_deref() != Some(outcome.after.as_str()) {
-                repo.base_sha = Some(outcome.after);
-                bundle_changed = true;
-            }
-        }
-    }
-
     if !failures.is_empty() {
         bail!("pull failed:\n{}", failures.join("\n"));
+    }
+
+    let mut bundle_changed = false;
+    for target in &targets {
+        if let Some(base) = repaired_base(&active, &active.bundle.repos[target.repo_index])? {
+            active.bundle.repos[target.repo_index].base_sha = Some(base);
+            bundle_changed = true;
+        }
     }
 
     if feature {
@@ -117,7 +114,7 @@ pub fn pull_repos(
         for change in &changes {
             println!("{}: {}", out::repo(&change.repo_id), sync_note(change));
         }
-        bundle_changed = !changes.is_empty();
+        bundle_changed |= !changes.is_empty();
     }
 
     if bundle_changed {
@@ -126,6 +123,19 @@ pub fn pull_repos(
     }
 
     Ok(())
+}
+
+/// The base to store when the recorded one is a commit the feature branch lacks.
+fn repaired_base(active: &ActiveBundle, repo: &RepoEntry) -> Result<Option<String>> {
+    let (Some(recorded), Some(checkout)) = (repo.base_sha.as_deref(), checkout_dir(active, repo))
+    else {
+        return Ok(None);
+    };
+    if current_branch(&checkout).ok().flatten().as_deref() != repo.feature_branch.as_deref() {
+        return Ok(None);
+    }
+    let base = contained_base(&checkout, recorded, "HEAD")?;
+    Ok((base != recorded).then_some(base))
 }
 
 struct PullTarget {
@@ -137,7 +147,6 @@ struct PullTarget {
 }
 
 struct PullOutcome {
-    repo_index: usize,
     before: String,
     after: String,
 }
@@ -165,11 +174,7 @@ fn run_pull_target(target: &PullTarget, rebase: bool) -> Result<PullOutcome> {
     }
     let after = rev_parse(&target.cwd, "HEAD")
         .with_context(|| format!("{}: failed to read HEAD after pull", target.repo_id))?;
-    Ok(PullOutcome {
-        repo_index: target.repo_index,
-        before,
-        after,
-    })
+    Ok(PullOutcome { before, after })
 }
 
 fn pull_cwd(active: &ActiveBundle, repo: &RepoEntry, feature: bool) -> Result<PathBuf> {

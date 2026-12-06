@@ -256,13 +256,17 @@ fn inspect(active: &ActiveBundle, index: usize) -> Result<Option<Target>> {
             bail!("{}: finish the existing Git operation first", repo.id);
         }
     }
-    let base = rev_parse(
-        &path,
-        repo.base_sha
-            .as_deref()
-            .with_context(|| format!("{}: no base commit is recorded", repo.id))?,
-    )?;
     let head = rev_parse(&path, "HEAD")?;
+    let base = crate::git::contained_base(
+        &path,
+        &rev_parse(
+            &path,
+            repo.base_sha
+                .as_deref()
+                .with_context(|| format!("{}: no base commit is recorded", repo.id))?,
+        )?,
+        &head,
+    )?;
     if !is_ancestor(&path, &base, &head) {
         bail!(
             "{}: the recorded base {} is not an ancestor of HEAD; run knit sync (and knit rebase) before signing",

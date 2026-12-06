@@ -459,6 +459,15 @@ pub fn merge_base(cwd: &Path, left: &str, right: &str) -> Result<Option<String>>
     git_output_optional(cwd, ["merge-base", left, right])
 }
 
+/// The bundle's recorded base when `head` contains it, otherwise where `head`
+/// forked from it: older Knit versions recorded pulled base tips the branch lacks.
+pub fn contained_base(cwd: &Path, recorded: &str, head: &str) -> Result<String> {
+    if is_ancestor(cwd, recorded, head) {
+        return Ok(recorded.to_owned());
+    }
+    Ok(merge_base(cwd, recorded, head)?.unwrap_or_else(|| recorded.to_owned()))
+}
+
 /// `--color` flag for git display output (diff, show) that knit captures and
 /// reprints. The capture pipe hides the terminal from git, so git's auto mode
 /// would strip color even when knit itself is coloring; forcing here keeps
