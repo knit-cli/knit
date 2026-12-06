@@ -1042,17 +1042,8 @@ fn write_include_file(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).context("creating Git directory for credential include")?;
     }
-    // A process-unique sibling temp plus rename keeps concurrent Knit
-    // processes from colliding on the include write; rename replaces the
-    // destination atomically (including on Windows).
-    let temporary =
-        path.with_file_name(format!(".{CREDENTIAL_INCLUDE}.{}.tmp", std::process::id()));
-    fs::write(&temporary, content).context("writing generated Git credential include")?;
-    if let Err(error) = fs::rename(&temporary, path) {
-        let _ = fs::remove_file(&temporary);
-        return Err(error).context("installing generated Git credential include");
-    }
-    Ok(())
+    crate::store::atomic_write(path, content.as_bytes(), crate::store::WriteMode::Shared)
+        .context("installing generated Git credential include")
 }
 
 /// The exact `includeIf "gitdir:"` condition selecting this checkout's Git
