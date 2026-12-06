@@ -351,7 +351,7 @@ fn a_legacy_plan_refuses_a_review_whose_head_moved_after_planning() {
     );
     let checkout = workspace.join(".knit/worktrees/venue-capacity/backend");
     assert!(
-        failed.contains("/.knit/worktrees/venue-capacity/backend pull --ff-only origin knit/venue-capacity` and `knit --bundle venue-capacity sync`, regenerate the plan with `knit --bundle venue-capacity land plan --schema-version 0.1 --force`"),
+        failed.contains(".knit/worktrees/venue-capacity/backend pull --ff-only origin knit/venue-capacity` and `knit --bundle venue-capacity sync`, regenerate the plan with `knit --bundle venue-capacity land plan --schema-version 0.1 --force`"),
         "{failed}"
     );
     assert!(!fake_gh_dir.join("merge-order.txt").exists());
