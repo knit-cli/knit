@@ -478,14 +478,13 @@ pub(super) fn latest_environment_step(
 pub(super) fn manual_checkpoint(step: &Value) -> Result<Value> {
     #[cfg(not(unix))]
     use std::io::Read;
-    use std::io::Write;
     eprintln!(
         "\nManual checkpoint {}: {}",
         step["id"].as_str().unwrap(),
         step["instructions"].as_str().unwrap()
     );
     eprint!("Type acknowledge to confirm completion, optionally followed by a space and notes (max 4096 bytes): ");
-    std::io::stderr().flush()?;
+    crate::output::flush(crate::output::Stream::Err);
     let mut answer = Vec::new();
     // Read a bounded line; never retain a terminal transcript or synthesize an answer.
     #[cfg(not(unix))]
