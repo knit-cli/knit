@@ -5062,7 +5062,12 @@ fn bundle_pull_by_name_records_equal_and_local_ahead_leases_for_next_push() {
         let nodes_before = read_local()["nodes"].clone();
         let env = [("KNIT_REMOTE_TOKEN", "test-token")];
         let report = knit_with_env(&workspace, ["bundle", "pull", "lease-work"], &env);
-        assert!(report.contains("artifact already current"), "{report}");
+        let status = if local_ahead {
+            "local ahead of remote"
+        } else {
+            "up to date"
+        };
+        assert!(report.contains(status), "{report}");
         let pulled = read_local();
         assert_eq!(pulled["syncTargets"][0]["artifactHash"], "downloaded-hash");
         assert_eq!(pulled["nodes"], nodes_before);

@@ -35,9 +35,10 @@ pub fn configure(
         command.env("GIT_ASKPASS", "");
         command.arg("-c").arg("core.askPass=");
     }
+    let context = auth::command_context();
     if changes_repository(args) {
         let registry = auth::load()?;
-        if let Ok((root, project)) = auth::project_context(cwd, None) {
+        if let Ok(Some((root, project))) = auth::optional_project_context_in(&context, cwd, None) {
             if registry
                 .projects
                 .get(&auth::project_key(&root, &project.id)?)
@@ -51,7 +52,7 @@ pub fn configure(
     for target in targets {
         let urls = remote_urls(cwd, &target, operation == "push");
         for remote in urls {
-            if let Some(fallback) = auth::git_fallback(cwd, &remote)? {
+            if let Some(fallback) = auth::git_fallback_in(&context, cwd, &remote)? {
                 let ssh = fallback.transport == auth::GitFallbackTransport::Ssh;
                 crate::git_fallback::configure_native(cwd, command, ssh);
                 if ssh {
@@ -63,7 +64,7 @@ pub fn configure(
                 }
                 continue;
             }
-            let Some(credential) = auth::resolve(cwd, Some(&remote))? else {
+            let Some(credential) = auth::resolve_in(&context, cwd, Some(&remote))? else {
                 continue;
             };
             let (scheme, host, path) = exact_target(&remote)?;
@@ -384,7 +385,7 @@ fn resolve_helper_get(context: Option<(PathBuf, String)>) -> Result<Option<Resol
     if !normalized_host.eq_ignore_ascii_case(host) {
         bail!("Git credential request host does not match the reconstructed target");
     }
-    let cwd = match context {
+    let (cwd, context) = match context {
         Some((root, project_id)) => {
             let path = crate::store::project_path(&root, &project_id);
             let project: KnitProject = crate::store::read_json(&path).with_context(|| {
@@ -399,14 +400,18 @@ fn resolve_helper_get(context: Option<(PathBuf, String)>) -> Result<Option<Resol
                     root.display()
                 );
             }
-            // Pin this single helper process to the explicit workspace and
-            // project; the override is process-local state.
-            auth::set_project_override(Some(project.id));
-            root
+            let context = auth::CredentialContext {
+                project: Some(project.id),
+                clone_root: None,
+            };
+            (root, context)
         }
-        None => std::env::current_dir().context("locating checkout for Git credential request")?,
+        None => (
+            std::env::current_dir().context("locating checkout for Git credential request")?,
+            auth::CredentialContext::default(),
+        ),
     };
-    auth::resolve(&cwd, Some(&url))
+    auth::resolve_in(&context, &cwd, Some(&url))
 }
 
 fn shell_quote(value: &str) -> String {
@@ -898,7 +903,7 @@ fn read_local_config(checkout: &Path) -> Result<Vec<(String, String)>> {
     Ok(parse_config_list(&String::from_utf8_lossy(&output.stdout)))
 }
 
-fn parse_config_list(text: &str) -> Vec<(String, String)> {
+pub(crate) fn parse_config_list(text: &str) -> Vec<(String, String)> {
     text.split('\0')
         .filter(|entry| !entry.is_empty())
         .map(|entry| match entry.split_once('\n') {
@@ -1042,17 +1047,8 @@ fn write_include_file(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).context("creating Git directory for credential include")?;
     }
-    // A process-unique sibling temp plus rename keeps concurrent Knit
-    // processes from colliding on the include write; rename replaces the
-    // destination atomically (including on Windows).
-    let temporary =
-        path.with_file_name(format!(".{CREDENTIAL_INCLUDE}.{}.tmp", std::process::id()));
-    fs::write(&temporary, content).context("writing generated Git credential include")?;
-    if let Err(error) = fs::rename(&temporary, path) {
-        let _ = fs::remove_file(&temporary);
-        return Err(error).context("installing generated Git credential include");
-    }
-    Ok(())
+    crate::store::atomic_write(path, content.as_bytes(), crate::store::WriteMode::Shared)
+        .context("installing generated Git credential include")
 }
 
 /// The exact `includeIf "gitdir:"` condition selecting this checkout's Git
@@ -1144,6 +1140,11 @@ fn raw_git(cwd: &Path, args: &[&str]) -> Option<String> {
 }
 
 pub(crate) fn remote_urls(cwd: &Path, target: &str, push: bool) -> Vec<String> {
+    // Git refuses remote names with a colon or a leading slash or dot, so such
+    // a target is a URL or a path and asking Git for its URLs would only fail.
+    if target.contains(':') || target.starts_with(['/', '.', '\\']) {
+        return vec![target.to_owned()];
+    }
     let args = if push {
         vec!["remote", "get-url", "--push", "--all", target]
     } else {
@@ -1155,29 +1156,9 @@ pub(crate) fn remote_urls(cwd: &Path, target: &str, push: bool) -> Vec<String> {
 }
 
 pub(crate) fn default_remote(cwd: &Path, push: bool) -> String {
-    let branch = raw_git(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
-    if push {
-        if let Some(remote) = branch
-            .as_ref()
-            .and_then(|branch| {
-                raw_git(
-                    cwd,
-                    &["config", "--get", &format!("branch.{branch}.pushRemote")],
-                )
-            })
-            .or_else(|| raw_git(cwd, &["config", "--get", "remote.pushDefault"]))
-        {
-            return remote;
-        }
-    }
-    branch
-        .and_then(|branch| {
-            raw_git(
-                cwd,
-                &["config", "--get", &format!("branch.{branch}.remote")],
-            )
-        })
-        .unwrap_or_else(|| "origin".to_owned())
+    crate::contribution::CheckoutRemotes::read(cwd)
+        .map(|remotes| remotes.default_remote(push))
+        .unwrap_or_else(|_| "origin".to_owned())
 }
 
 fn all_remotes(cwd: &Path) -> Vec<String> {

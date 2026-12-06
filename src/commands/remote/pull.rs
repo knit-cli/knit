@@ -1,12 +1,16 @@
 //! Pull recorded bundle state from a sync remote (one bundle or workspace
 //! wide), list/fetch remote bundles, and delete remote bundle records.
 
+use super::apply::{
+    apply_remote_artifact, artifact_state, describe, describe_styled, Applied, ApplyPolicy,
+    Relation, SyncReceipt,
+};
 use super::client::{
     configured_sync_remote_names, decode_bundle_payload, effective_workspace_config,
-    ensure_remote_bundle_fast_forward, fast_forward_feature_checkouts, fetch_bundle_artifact,
-    fetch_project_export, first_available_client, load_project_if_present, localize_bundle,
-    prepare_feature_branches, resolve_export_bundle_payload, resolve_project_id,
-    resolve_sync_remote_name, with_first_available_remote, FetchedBranches, SyncClient,
+    fast_forward_feature_checkouts, fetch_bundle_artifact, fetch_project_export,
+    first_available_client, load_project_if_present, prepare_feature_branches,
+    resolve_export_bundle_payload, resolve_project_id, resolve_sync_remote_name,
+    with_first_available_remote, FetchedBranches, SyncClient,
 };
 use super::clone::{
     apply_membership_base_branches, clone_export_repositories, export_repo_forge_missing,
@@ -20,14 +24,11 @@ use super::{
 };
 use crate::commands::worktree::materialize_repos;
 use crate::ids::slugify;
-use crate::model::{
-    ledger_relation, merge_ledgers, ChangeGroup, KnitConfig, KnitProject, KnitProjectViews,
-    LedgerRelation,
-};
+use crate::model::{ChangeGroup, KnitConfig, KnitProject, KnitProjectViews};
 use crate::output as out;
 use crate::store::{
-    acquire_named_lock, bundle_path, load_active_bundle, project_path, read_json,
-    save_active_bundle, write_json, ActiveBundle,
+    bundle_path, load_active_bundle, project_path, read_json, save_active_bundle, write_json,
+    ActiveBundle,
 };
 use crate::time::now_iso;
 use anyhow::{anyhow, bail, Context, Result};
@@ -119,6 +120,14 @@ impl RemotePullContext {
         resolve_export_bundle_payload(&self.client, entry)
     }
 
+    fn receipt<'a>(
+        &'a self,
+        entry: &'a RemoteExportBundle,
+        artifact_hash: &'a str,
+    ) -> SyncReceipt<'a> {
+        sync_receipt(&self.client, entry, artifact_hash)
+    }
+
     /// Fetch the feature branches of `bundle_ids` once per source
     /// repository and pull their landing plans with one request, ahead of
     /// the per-bundle pulls.
@@ -145,6 +154,21 @@ impl RemotePullContext {
             &on_remote,
             self.export.landing_recipe_hash.as_deref(),
         )
+    }
+}
+
+fn sync_receipt<'a>(
+    client: &'a SyncClient,
+    entry: &'a RemoteExportBundle,
+    artifact_hash: &'a str,
+) -> SyncReceipt<'a> {
+    SyncReceipt {
+        remote_name: &client.name,
+        remote_bundle_id: &entry.id,
+        api_url: &client.url,
+        web_url: entry.web_url.as_deref(),
+        artifact_hash: Some(artifact_hash),
+        content_hash: None,
     }
 }
 
@@ -1175,16 +1199,6 @@ pub fn pull_bundle_remote_state(
     merge: bool,
     materialize: bool,
 ) -> Result<RemoteBundleOutcome> {
-    let path = bundle_path(root, bundle_id);
-    if !path.exists() {
-        return Ok(RemoteBundleOutcome::Skipped(
-            "no local bundle artifact".to_string(),
-        ));
-    }
-    // Hold the same per-bundle lock mutating commands take, so a pull cannot
-    // interleave with a concurrent commit/sync in another knit process.
-    let _lock = acquire_named_lock(root, bundle_id)?;
-    let local: ChangeGroup = read_json(&path)?;
     let Some(remote_bundle) = context
         .export
         .bundles
@@ -1200,119 +1214,82 @@ pub fn pull_bundle_remote_state(
             "no remote artifact".to_string(),
         ));
     };
-    // The export only carries artifact metadata. When its hash is the one this
-    // artifact was last reconciled with, the remote holds nothing new and the
-    // payload is never downloaded — only the checkouts are refreshed.
-    if artifact.payload.is_none()
-        && local.synced_artifact_hash(&context.client.name) == Some(artifact.artifact_hash.as_str())
-    {
-        return refresh_bundle_checkouts(root, path, local, context, materialize, "up to date");
+    let policy = ApplyPolicy {
+        wait_for_lock: true,
+        merge_diverged: merge,
+        fetched: Some(&context.fetched),
+        ..ApplyPolicy::default()
+    };
+    let (mut payload, mut artifact_hash) = (None, artifact.artifact_hash.clone());
+    if artifact.payload.is_some() {
+        let (inline, hash) = context.bundle_payload(remote_bundle)?;
+        (payload, artifact_hash) = (Some(inline), hash);
     }
-    let (remote_payload, artifact_hash) = context.bundle_payload(remote_bundle)?;
-    match ledger_relation(
-        &local.node_id_sequence(),
-        &remote_payload.node_id_sequence(),
-    ) {
-        LedgerRelation::Equal => {
-            let local =
-                record_synced_artifact(&path, local, context, remote_bundle, &artifact_hash)?;
-            return refresh_bundle_checkouts(root, path, local, context, materialize, "up to date");
-        }
-        LedgerRelation::LocalAhead => {
-            let local =
-                record_synced_artifact(&path, local, context, remote_bundle, &artifact_hash)?;
-            return refresh_bundle_checkouts(
-                root,
-                path,
-                local,
-                context,
-                materialize,
-                "local is ahead of remote",
-            );
-        }
-        LedgerRelation::Diverged if !merge => {
-            return Ok(RemoteBundleOutcome::Skipped(format!(
-                "bundle {bundle_id}: {}",
-                super::divergence_message(&local)
-            )));
-        }
-        LedgerRelation::Diverged => {
-            let localized = localize_bundle(remote_payload, &context.project)?;
-            prepare_feature_branches(&localized, Some(&context.fetched))?;
-            crate::contribution::compatible(&local, &localized)?;
-            let mut merged = merge_ledgers(&local, &localized, now_iso());
-            merged.record_sync_target_with_web_url(
-                &context.client.name,
-                &remote_bundle.id,
-                &context.client.url,
-                remote_bundle.web_url.as_deref(),
-                Some(&artifact_hash),
-            );
-            let mut active = ActiveBundle::unlocked(root.to_path_buf(), path, merged);
-            materialize_repos(&mut active, None)?;
-            // The artifact merge stands on its own: checkouts that cannot
-            // fast-forward have genuinely diverged git branches and need a
-            // manual merge in the worktree, after which `knit sync` and the
-            // next push reconcile the recorded heads.
-            if let Err(error) = fast_forward_feature_checkouts(&mut active) {
-                println!(
-                    "{} {error:#}",
-                    out::warn("feature checkouts did not fast-forward:")
-                );
-                println!(
-                    "{}",
-                    out::muted(
-                        "Merged ledger saved. Merge origin/<branch> in the affected worktrees, then commit and `knit push`."
-                    )
-                );
-            }
-            save_active_bundle(&active)?;
-            return Ok(RemoteBundleOutcome::Merged(artifact_hash));
-        }
-        LedgerRelation::RemoteAhead => {}
+    let mut applied = apply_remote_artifact(
+        root,
+        bundle_id,
+        &context.project,
+        &context.receipt(remote_bundle, &artifact_hash),
+        payload,
+        &policy,
+    )?;
+    if applied.relation == Relation::NeedsPayload {
+        drop(applied);
+        let (payload, hash) = context.bundle_payload(remote_bundle)?;
+        artifact_hash = hash;
+        applied = apply_remote_artifact(
+            root,
+            bundle_id,
+            &context.project,
+            &context.receipt(remote_bundle, &artifact_hash),
+            Some(payload),
+            &policy,
+        )?;
     }
-    let mut localized = localize_bundle(remote_payload, &context.project)?;
-    localized.record_sync_target_with_web_url(
-        &context.client.name,
-        &remote_bundle.id,
-        &context.client.url,
-        remote_bundle.web_url.as_deref(),
-        Some(&artifact_hash),
-    );
-    // The replaced artifact knew this remote already; keep its hosted URL
-    // when the incoming copy predates it.
-    localized.inherit_local_sync_targets(&local);
-    prepare_feature_branches(&localized, Some(&context.fetched))?;
-    ensure_remote_bundle_fast_forward(&local, &localized)?;
-    let mut active = ActiveBundle::unlocked(root.to_path_buf(), path, localized);
+    let reason = describe(&applied);
+    // Checkouts are refreshed under the same bundle lock, so a pull cannot
+    // interleave with a concurrent commit in another knit process.
+    let Applied {
+        relation,
+        took_remote,
+        bundle,
+        lock: _lock,
+    } = applied;
+    let Some(bundle) = bundle else {
+        return Ok(RemoteBundleOutcome::Skipped(reason));
+    };
+    let path = bundle_path(root, bundle_id);
+    if !took_remote {
+        if relation == Relation::Diverged {
+            return Ok(RemoteBundleOutcome::Skipped(reason));
+        }
+        return refresh_bundle_checkouts(root, path, bundle, context, materialize, &reason);
+    }
+    let mut active = ActiveBundle::unlocked(root.to_path_buf(), path, bundle);
     materialize_repos(&mut active, None)?;
-    fast_forward_feature_checkouts(&mut active)?;
-    save_active_bundle(&active)?;
-    Ok(RemoteBundleOutcome::Pulled(artifact_hash))
-}
-
-/// Record on the local artifact which remote artifact it is in sync with, so
-/// the next pull can decide from the slim export alone that there is nothing
-/// to download. Persists only when the recording changed something; the
-/// bundle's own `updatedAt` is deliberately left alone, since nothing about
-/// the recorded work changed.
-fn record_synced_artifact(
-    path: &Path,
-    mut bundle: ChangeGroup,
-    context: &RemotePullContext,
-    remote_bundle: &RemoteExportBundle,
-    artifact_hash: &str,
-) -> Result<ChangeGroup> {
-    if bundle.record_sync_target_with_web_url(
-        &context.client.name,
-        &remote_bundle.id,
-        &context.client.url,
-        remote_bundle.web_url.as_deref(),
-        Some(artifact_hash),
-    ) {
-        write_json(path, &bundle)?;
+    if relation != Relation::Diverged {
+        fast_forward_feature_checkouts(&mut active)?;
+        save_active_bundle(&active)?;
+        return Ok(RemoteBundleOutcome::Pulled(artifact_hash));
     }
-    Ok(bundle)
+    // The merged ledger stands on its own: checkouts that cannot
+    // fast-forward have genuinely diverged git branches and need a manual
+    // merge in the worktree, after which `knit sync` and the next push
+    // reconcile the recorded heads.
+    if let Err(error) = fast_forward_feature_checkouts(&mut active) {
+        println!(
+            "{} {error:#}",
+            out::warn("feature checkouts did not fast-forward:")
+        );
+        println!(
+            "{}",
+            out::muted(
+                "Merged ledger saved. Merge origin/<branch> in the affected worktrees, then commit and `knit push`."
+            )
+        );
+    }
+    save_active_bundle(&active)?;
+    Ok(RemoteBundleOutcome::Merged(artifact_hash))
 }
 
 /// Refresh a bundle whose artifact needs no update. Fetches feature branches,
@@ -1801,15 +1778,6 @@ fn fetch_bundles_with_options(
         };
         let bundle_path = bundles_dir.join(format!("{}.bundle.json", remote_bundle.slug));
         let result = (|| -> Result<SweepStep> {
-            // Everything that can be decided from the slim export alone is
-            // decided before taking the bundle lock or downloading a payload.
-            let snapshot: Option<ChangeGroup> = if bundle_path.exists() {
-                Some(read_json(&bundle_path).with_context(|| {
-                    format!("failed to read local bundle `{}`", remote_bundle.slug)
-                })?)
-            } else {
-                None
-            };
             // Discovery is for bundles you might act on: a remote bundle with
             // no local artifact is only localized while it is open.
             // Resurrecting the project's full landed/archived history would
@@ -1817,33 +1785,33 @@ fn fetch_bundles_with_options(
             // Existing local artifacts still fast-forward whatever their
             // state, so work landed or archived on another machine is
             // reflected here.
-            match snapshot.as_ref() {
-                None => {
-                    if remote_bundle.lifecycle_state != "open" {
-                        return Ok(SweepStep::Ignored);
-                    }
-                    // The remote lifecycle can still read "open" for a bundle
-                    // that was deleted here (the delete-time remote archive is
-                    // best-effort and can be skipped offline), so the local
-                    // delete quarantine is the authority.
-                    if root
-                        .join(".knit/deleted/bundles")
-                        .join(format!("{}.bundle.json", remote_bundle.slug))
-                        .exists()
-                    {
-                        return Ok(SweepStep::Quarantined);
-                    }
-                }
-                Some(local) => {
-                    if artifact.payload.is_none()
-                        && local.synced_artifact_hash(&remote_name)
-                            == Some(artifact.artifact_hash.as_str())
-                    {
-                        return Ok(SweepStep::Line(
-                            bundle_branch_mapping(local),
-                            out::muted("up to date").to_string(),
-                        ));
-                    }
+            //
+            // Background artifact convergence must serialize with commits and
+            // other pulls; a bundle another command holds is left for the next
+            // sync instead of waiting on it.
+            let policy = ApplyPolicy {
+                create_missing: remote_bundle.lifecycle_state == "open",
+                ..ApplyPolicy::default()
+            };
+            // Decide what needs no payload first: a missing artifact may not
+            // be wanted at all, and without an inlined payload the recorded
+            // hash may spare the download.
+            if artifact.payload.is_none() || !bundle_path.exists() {
+                let applied = apply_remote_artifact(
+                    root,
+                    &remote_bundle.slug,
+                    &local_project,
+                    &sync_receipt(&client, remote_bundle, &artifact.artifact_hash),
+                    None,
+                    &policy,
+                )?;
+                if applied.relation != Relation::NeedsPayload {
+                    let mapping = applied
+                        .bundle
+                        .as_ref()
+                        .map(bundle_branch_mapping)
+                        .unwrap_or_default();
+                    return Ok(SweepStep::of(&applied, mapping));
                 }
             }
 
@@ -1878,20 +1846,6 @@ fn fetch_bundles_with_options(
                 ));
             }
 
-            // Background artifact convergence must serialize with commits and
-            // other pulls; a bundle another command holds is left for the next
-            // sync instead of waiting on it.
-            let Some(_lock) = crate::store::try_named_lock(root, &remote_bundle.slug)? else {
-                return Ok(SweepStep::Busy);
-            };
-            let local: Option<ChangeGroup> = if bundle_path.exists() {
-                Some(read_json(&bundle_path).with_context(|| {
-                    format!("failed to read local bundle `{}`", remote_bundle.slug)
-                })?)
-            } else {
-                None
-            };
-
             let (mut bundle, artifact_hash) = resolve_export_bundle_payload(&client, remote_bundle)
                 .with_context(|| format!("failed to fetch bundle `{}`", remote_bundle.slug))?;
             super::client::adopt_remote_lifecycle(&mut bundle, &remote_bundle.lifecycle_state);
@@ -1919,101 +1873,24 @@ fn fetch_bundles_with_options(
             }
             skipped_artifacts.remove(&remote_bundle.slug);
 
-            let status;
-            if let Some(mut local) = local {
-                // An existing local artifact is only refreshed when the remote
-                // ledger is strictly ahead (a fast-forward). Equal/local-ahead
-                // artifacts are left untouched; diverged ledgers keep local.
-                //
-                // Record which remote artifact the local one is in sync with,
-                // so the next sweep can skip this download entirely. A diverged
-                // ledger is deliberately not recorded: it must keep reporting
-                // divergence until the user combines the two.
-                let record_synced = |local: &mut ChangeGroup| -> Result<()> {
-                    if local.record_sync_target_with_web_url(
-                        &remote_name,
-                        &remote_bundle.id,
-                        &client.url,
-                        remote_bundle.web_url.as_deref(),
-                        Some(&artifact_hash),
-                    ) {
-                        crate::store::write_json(&bundle_path, local).with_context(|| {
-                            format!("failed to write bundle `{}`", remote_bundle.slug)
-                        })?;
-                    }
-                    Ok(())
-                };
-                match ledger_relation(&local.node_id_sequence(), &bundle.node_id_sequence()) {
-                    LedgerRelation::Equal => {
-                        record_synced(&mut local)?;
-                        status = out::muted("up to date").to_string();
-                    }
-                    LedgerRelation::LocalAhead => {
-                        record_synced(&mut local)?;
-                        status = out::muted("local ahead").to_string();
-                    }
-                    LedgerRelation::Diverged => {
-                        status = out::warn(super::divergence_message(&local)).to_string()
-                    }
-                    LedgerRelation::RemoteAhead => {
-                        bundle = localize_bundle(bundle, &local_project).with_context(|| {
-                            format!("failed to localize bundle `{}`", remote_bundle.slug)
-                        })?;
-                        // Localizing wipes checkout recordings (they are per
-                        // machine); carry over this workspace's so an artifact
-                        // fast-forward does not orphan existing worktrees.
-                        for repo in &mut bundle.repos {
-                            if repo.worktree_path.is_none() {
-                                repo.worktree_path = local
-                                    .repos
-                                    .iter()
-                                    .find(|local_repo| local_repo.id == repo.id)
-                                    .and_then(|local_repo| local_repo.worktree_path.clone());
-                            }
-                        }
-                        bundle.record_sync_target_with_web_url(
-                            &remote_name,
-                            &remote_bundle.id,
-                            &client.url,
-                            remote_bundle.web_url.as_deref(),
-                            Some(&artifact_hash),
-                        );
-                        // The replaced local artifact may know the hosted URL
-                        // from before this copy left the remote.
-                        bundle.inherit_local_sync_targets(&local);
-                        if crate::commands::bundle::bundle_state(&local)
-                            == crate::commands::bundle::BundleStatus::Open
-                            && crate::commands::bundle::bundle_state(&bundle)
-                                == crate::commands::bundle::BundleStatus::Archived
-                        {
-                            bundle = remove_finished_worktrees(root, &bundle_path, bundle);
-                        }
-                        crate::store::write_json(&bundle_path, &bundle).with_context(|| {
-                            format!("failed to write bundle `{}`", remote_bundle.slug)
-                        })?;
-                        status = out::movement("updated").to_string();
-                        return Ok(SweepStep::Fetched(branch_mapping, status));
-                    }
+            let applied = apply_remote_artifact(
+                root,
+                &remote_bundle.slug,
+                &local_project,
+                &sync_receipt(&client, remote_bundle, &artifact_hash),
+                Some(bundle),
+                &policy,
+            )
+            .with_context(|| format!("failed to apply bundle `{}`", remote_bundle.slug))?;
+            if applied.relation == Relation::RemoteClosed {
+                if let Some(bundle) = applied.bundle.clone() {
+                    let bundle = remove_finished_worktrees(root, &bundle_path, bundle);
+                    write_json(&bundle_path, &bundle).with_context(|| {
+                        format!("failed to write bundle `{}`", remote_bundle.slug)
+                    })?;
                 }
-            } else {
-                bundle = localize_bundle(bundle, &local_project).with_context(|| {
-                    format!("failed to localize bundle `{}`", remote_bundle.slug)
-                })?;
-                bundle.record_sync_target_with_web_url(
-                    &remote_name,
-                    &remote_bundle.id,
-                    &client.url,
-                    remote_bundle.web_url.as_deref(),
-                    Some(&artifact_hash),
-                );
-                crate::store::write_json(&bundle_path, &bundle)
-                    .with_context(|| format!("failed to write bundle `{}`", remote_bundle.slug))?;
-                return Ok(SweepStep::Fetched(
-                    branch_mapping,
-                    out::movement("new").to_string(),
-                ));
             }
-            Ok(SweepStep::Line(branch_mapping, status))
+            Ok(SweepStep::of(&applied, branch_mapping))
         })();
         let print = |mapping: &str, status: &str| {
             if mapping.is_empty() {
@@ -2104,6 +1981,18 @@ enum SweepStep {
     Fetched(String, String),
 }
 
+impl SweepStep {
+    fn of(applied: &Applied, mapping: String) -> Self {
+        match applied.relation {
+            Relation::Busy => Self::Busy,
+            Relation::Missing if !applied.took_remote => Self::Ignored,
+            Relation::DeletedHere => Self::Quarantined,
+            _ if applied.took_remote => Self::Fetched(mapping, describe_styled(applied)),
+            _ => Self::Line(mapping, describe_styled(applied)),
+        }
+    }
+}
+
 /// One line of an error chain, for a per-bundle status.
 fn condensed(error: &anyhow::Error) -> String {
     format!("{error:#}")
@@ -2119,6 +2008,7 @@ fn condensed(error: &anyhow::Error) -> String {
 #[serde(rename_all = "camelCase")]
 struct BundlePullDocument {
     bundle: String,
+    artifact: &'static str,
     repos: Vec<BundlePullRepo>,
 }
 
@@ -2205,105 +2095,35 @@ fn pull_bundle_by_slug_classified(
     }
     // One named bundle, one artifact fetch (or the payload an older server
     // already inlined in the export).
-    let (mut bundle, artifact_hash) = resolve_export_bundle_payload(&client, remote_bundle)
+    let (bundle, artifact_hash) = resolve_export_bundle_payload(&client, remote_bundle)
         .map_err(|error| (RemoteErrorKind::Http, error))?;
     super::helpers::ensure_helpers_for_git(&remote_name);
     super::handoff::ensure_bundle_repositories(&root, &mut local_project, &export, &bundle)
         .map_err(other)?;
     let bundle_id = bundle.id.clone();
-    if root
-        .join(".knit/deleted/bundles")
-        .join(format!("{bundle_id}.bundle.json"))
-        .exists()
-    {
+    let policy = ApplyPolicy {
+        wait_for_lock: true,
+        create_missing: true,
+        ..ApplyPolicy::default()
+    };
+    let applied = apply_remote_artifact(
+        &root,
+        &bundle_id,
+        &local_project,
+        &sync_receipt(&client, remote_bundle, &artifact_hash),
+        Some(bundle),
+        &policy,
+    )
+    .map_err(other)?;
+    if applied.relation == Relation::DeletedHere {
         return Err((
             RemoteErrorKind::Other,
-            anyhow!("Bundle `{bundle_id}` was deleted locally; restore it before pulling."),
+            anyhow!(super::apply::deleted_here(&bundle_id)),
         ));
     }
-
-    let path = bundle_path(&root, &bundle_id);
-    {
-        let _lock = acquire_named_lock(&root, &bundle_id).map_err(other)?;
-        if !path.exists() {
-            bundle = localize_bundle(bundle, &local_project).map_err(other)?;
-            bundle.record_sync_target_with_web_url(
-                &remote_name,
-                &remote_bundle.id,
-                &client.url,
-                remote_bundle.web_url.as_deref(),
-                Some(&artifact_hash),
-            );
-            write_json(&path, &bundle).map_err(other)?;
-            crate::human!(
-                "{} {} {}",
-                out::node(&bundle_id),
-                out::movement("fetched"),
-                out::muted("bundle artifact")
-            );
-        } else {
-            let mut local: ChangeGroup = read_json(&path).map_err(other)?;
-            match ledger_relation(&local.node_id_sequence(), &bundle.node_id_sequence()) {
-                LedgerRelation::Equal | LedgerRelation::LocalAhead => {
-                    // The downloaded artifact is an accepted synchronization
-                    // base even when the local ledger already contains it.
-                    // Persist its receipt for the next force-with-lease push.
-                    if local.record_sync_target_with_web_url(
-                        &remote_name,
-                        &remote_bundle.id,
-                        &client.url,
-                        remote_bundle.web_url.as_deref(),
-                        Some(&artifact_hash),
-                    ) {
-                        write_json(&path, &local).map_err(other)?;
-                    }
-
-                    crate::human!(
-                        "{} {}",
-                        out::node(&bundle_id),
-                        out::muted("artifact already current")
-                    );
-                }
-                LedgerRelation::Diverged => {
-                    crate::human!(
-                        "{} {}",
-                        out::node(&bundle_id),
-                        out::warn(super::divergence_message(&local))
-                    );
-                }
-                LedgerRelation::RemoteAhead => {
-                    let mut localized = localize_bundle(bundle, &local_project).map_err(other)?;
-                    // Localizing wipes per-machine checkout recordings; carry
-                    // this workspace's over so the refresh does not orphan
-                    // existing worktrees.
-                    for repo in &mut localized.repos {
-                        if repo.worktree_path.is_none() {
-                            repo.worktree_path = local
-                                .repos
-                                .iter()
-                                .find(|local_repo| local_repo.id == repo.id)
-                                .and_then(|local_repo| local_repo.worktree_path.clone());
-                        }
-                    }
-                    localized.record_sync_target_with_web_url(
-                        &remote_name,
-                        &remote_bundle.id,
-                        &client.url,
-                        remote_bundle.web_url.as_deref(),
-                        Some(&artifact_hash),
-                    );
-                    localized.inherit_local_sync_targets(&local);
-                    write_json(&path, &localized).map_err(other)?;
-                    crate::human!(
-                        "{} {} {}",
-                        out::node(&bundle_id),
-                        out::movement("advanced"),
-                        out::muted("bundle artifact")
-                    );
-                }
-            }
-        }
-    }
+    crate::human!("{} {}", out::node(&bundle_id), describe_styled(&applied));
+    let artifact = artifact_state(&applied);
+    drop(applied);
 
     // Fetch feature branches, create missing worktrees, fast-forward to the
     // recorded heads — the same machinery a clone-time materialize uses. The
@@ -2313,7 +2133,7 @@ fn pull_bundle_by_slug_classified(
     super::landing::pull_plans_scoped(Some(&project_id), &remote_name, false, Some(&bundle_id))
         .map_err(other)?;
 
-    let saved: ChangeGroup = read_json(&path).map_err(other)?;
+    let saved: ChangeGroup = read_json(&bundle_path(&root, &bundle_id)).map_err(other)?;
     let repos = saved
         .repos
         .iter()
@@ -2342,6 +2162,7 @@ fn pull_bundle_by_slug_classified(
 
     Ok(BundlePullDocument {
         bundle: bundle_id,
+        artifact,
         repos,
     })
 }

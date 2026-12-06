@@ -17,6 +17,7 @@ mod command;
 mod journal;
 mod ledger;
 mod merge;
+mod prepare;
 mod recover;
 mod runtime;
 pub(crate) use ledger::repair_landed_nodes;
@@ -40,8 +41,8 @@ pub(crate) use graph::{bundle_fingerprint_is_stale, canonical_hash, strings, val
 pub(crate) use journal::{next_line, run_is_quiescent};
 pub(super) use recover::immutable_plan_path;
 pub use recover::recover;
-pub(super) use runtime::local_apply;
-pub use runtime::{apply, apply_with_checks};
+pub use runtime::{apply, ArtifactApply, RunFlags};
+pub(super) use runtime::{local_apply, LocalApply};
 use serde_json::Value;
 use std::path::Path;
 

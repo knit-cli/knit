@@ -10,23 +10,39 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
-static PROJECT_OVERRIDE: Mutex<Option<String>> = Mutex::new(None);
-
-pub fn set_project_override(project: Option<String>) {
-    *PROJECT_OVERRIDE
-        .lock()
-        .expect("project override lock poisoned") = project;
+/// What credential selection needs beyond a checkout path: an explicitly
+/// selected project, and while a clone runs, the workspace being created
+/// (its project decides, whatever the caller's cwd or `--project`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CredentialContext {
+    pub project: Option<String>,
+    pub clone_root: Option<PathBuf>,
 }
 
-/// The currently selected project override, for callers that temporarily
-/// change it and must restore the previous value afterwards.
-pub fn current_project_override() -> Option<String> {
-    PROJECT_OVERRIDE
+// Git and forge calls reach credential selection from code that carries no
+// context, so the running command's context lives here and is read once by
+// each entry point of this module and `auth_git`.
+static COMMAND_CONTEXT: Mutex<CredentialContext> = Mutex::new(CredentialContext {
+    project: None,
+    clone_root: None,
+});
+
+fn command_slot() -> MutexGuard<'static, CredentialContext> {
+    COMMAND_CONTEXT
         .lock()
-        .expect("project override lock poisoned")
-        .clone()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The running command's credential context.
+pub fn command_context() -> CredentialContext {
+    command_slot().clone()
+}
+
+/// Select the project the running command resolves credentials for.
+pub fn set_project_override(project: Option<String>) {
+    command_slot().project = project;
 }
 
 /// Repo id → remote URL for repositories the project's full membership knows
@@ -72,14 +88,10 @@ pub fn save_known_pending_repos(
     store::write_json(&path, &Known { repos })
 }
 
-// Clone resolution uses the destination project, regardless of the caller's cwd.
-static CLONE_ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
-
+/// Resolve the running command's credentials in the clone destination
+/// `root` until the guard drops.
 pub fn activate_clone_root(root: PathBuf) -> CloneCredentialGuard {
-    let previous = CLONE_ROOT
-        .lock()
-        .expect("clone root lock poisoned")
-        .replace(root);
+    let previous = command_slot().clone_root.replace(root);
     CloneCredentialGuard { previous }
 }
 
@@ -89,12 +101,8 @@ pub struct CloneCredentialGuard {
 
 impl Drop for CloneCredentialGuard {
     fn drop(&mut self) {
-        *CLONE_ROOT.lock().expect("clone root lock poisoned") = self.previous.take();
+        command_slot().clone_root = self.previous.take();
     }
-}
-
-pub fn clone_credential_root() -> Option<PathBuf> {
-    CLONE_ROOT.lock().expect("clone root lock poisoned").clone()
 }
 
 /// Validate `--credential` names before a clone changes anything: each name
@@ -208,11 +216,9 @@ pub struct AuthStore {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub defaults: BTreeMap<String, String>,
     /// Credentials created for one project only (for example `knit auth
-    /// --project` token collection). They never auto-inherit as their host's
-    /// global default — that would leak a project-only token into every
-    /// other project — but an explicit `knit auth default` choice may
-    /// deliberately promote one. The commands that create scoped credentials
-    /// and remove credentials maintain these markers; a marker naming a
+    /// --project` token collection). Guided setup never offers them to other
+    /// groups and they never become a host default on their own; an explicit
+    /// `knit auth default` choice clears the marker. A marker naming a
     /// missing credential is pruned at validation so the set cannot rot.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub scoped_credentials: BTreeSet<String>,
@@ -232,7 +238,13 @@ pub struct AuthStore {
     /// environment tokens over plain HTTP. Loopback hosts never need an entry.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub plain_http_hosts: BTreeSet<String>,
+    /// Store format; older stores (0) still carry implicit host defaults.
+    #[serde(default)]
+    pub version: u32,
 }
+
+/// The first store format in which every host default is an explicit entry.
+pub(crate) const STORE_VERSION: u32 = 1;
 
 /// The transport an ordinary-Git fallback should retry over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,15 +262,6 @@ pub(crate) struct GitFallback {
     pub(crate) transport: GitFallbackTransport,
 }
 
-/// Where a host default came from: an explicit `knit auth default` choice,
-/// or the single credential that exists on the host (implicit — the
-/// one-token-per-forge case needs no extra step).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum DefaultSource {
-    Chosen,
-    Inherited,
-}
-
 impl AuthStore {
     /// Whether anything here can make Knit take over a Git remote: without
     /// credentials, defaults, assignments or Git fallbacks every selection is
@@ -270,37 +273,44 @@ impl AuthStore {
             || !self.git_fallbacks.is_empty()
     }
 
-    /// The default credential for one exact host: the explicit choice when
-    /// there is one, else the single credential on that host (implicit
-    /// compatibility). Two or more credentials on a host without an explicit
-    /// choice stay ambiguous — nothing is guessed. An explicit entry is
+    /// The explicit default credential for one exact host. An entry is
     /// validated at load and save; if one ever slips through, resolution
     /// fails closed on it rather than silently selecting a different token.
-    pub fn default_for_host(&self, host: &str) -> Option<(String, DefaultSource)> {
-        let host = host.to_ascii_lowercase();
-        // An explicit choice may deliberately promote a scoped credential.
-        if let Some(name) = self.defaults.get(&host) {
-            return Some((name.clone(), DefaultSource::Chosen));
-        }
-        let mut candidates = self
-            .credentials
-            .iter()
-            // Scoped (project-only) credentials never auto-inherit: a sole
-            // marked token must not silently become every project's default.
-            .filter(|(name, spec)| spec.host == host && !self.scoped_credentials.contains(*name));
-        let (name, _) = candidates.next()?;
-        candidates
-            .next()
-            .is_none()
-            .then(|| (name.clone(), DefaultSource::Inherited))
+    pub fn default_for_host(&self, host: &str) -> Option<String> {
+        self.defaults.get(&host.to_ascii_lowercase()).cloned()
     }
 }
 
-/// Promote `name` to the host's explicit default only when the host would
-/// otherwise have none: no explicit choice, and no other credential that is
-/// already (implicitly) the host's single token. Adding a second token never
-/// displaces an existing default. Call after `name` is in `credentials`;
-/// caller holds the auth lock and saves.
+/// Give every host that has no default and exactly one credential that is
+/// not project-only that credential as its default. Runs on every load, so a
+/// store written by an older Knit or edited by hand reads the same as one
+/// this Knit saved, and the rest of the code only ever sees written defaults.
+pub(crate) fn upgrade(store: &mut AuthStore) {
+    let hosts: BTreeSet<String> = store
+        .credentials
+        .values()
+        .map(|spec| spec.host.clone())
+        .collect();
+    for host in hosts {
+        if store.defaults.contains_key(&host) {
+            continue;
+        }
+        let mut candidates = store
+            .credentials
+            .iter()
+            .filter(|(name, spec)| spec.host == host && !store.scoped_credentials.contains(*name));
+        if let (Some((name, _)), None) = (candidates.next(), candidates.next()) {
+            let name = name.clone();
+            store.defaults.insert(host, name);
+        }
+    }
+    store.version = STORE_VERSION;
+}
+
+/// Promote `name` to the host's default only when the host has no default
+/// and no other credential that is not project-only. Adding a second token
+/// never displaces an existing default. Call after `name` is in
+/// `credentials`; caller holds the auth lock and saves.
 pub fn stage_default_if_absent(store: &mut AuthStore, host: &str, name: &str) -> bool {
     let host = host.to_ascii_lowercase();
     // An implicit staging never promotes a scoped (project-only) credential;
@@ -396,12 +406,37 @@ fn personal_path(name: &str) -> Result<PathBuf> {
 }
 
 pub fn load() -> Result<AuthStore> {
-    let mut store: AuthStore = load_file(&personal_path("forge-auth.json")?)?;
+    load_store(&personal_path("forge-auth.json")?)
+}
+
+fn load_store(path: &Path) -> Result<AuthStore> {
+    let mut store: AuthStore = load_file(path)?;
     // Persisted host defaults are validated at load like any other binding:
     // a broken entry fails every operation actionably rather than silently
     // sending the host to ambient credentials or a different token.
     validate_store(&mut store).context("Invalid personal forge credential configuration")?;
+    upgrade(&mut store);
     Ok(store)
+}
+
+/// `knit migrate` for the personal credential store: the store's path when
+/// the file lacks a default that loading fills in or predates
+/// [`STORE_VERSION`], saved in the current form unless `check`.
+pub fn migrate_store(check: bool) -> Result<Option<PathBuf>> {
+    let path = personal_path("forge-auth.json")?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let _lock = (!check).then(lock).transpose()?;
+    let stored: AuthStore = load_file(&path)?;
+    let current = load_store(&path)?;
+    if stored.version >= STORE_VERSION && stored.defaults == current.defaults {
+        return Ok(None);
+    }
+    if !check {
+        save_store(&path, &current)?;
+    }
+    Ok(Some(path))
 }
 
 /// Record that one repository already works with ambient Git access, bound
@@ -563,12 +598,20 @@ fn bitbucket_default_eligibility(
 /// `--credential` selection) covers the target, even when the assignment
 /// names the same default.
 pub(crate) fn bitbucket_host_default(cwd: &Path, remote: &str) -> Result<Option<String>> {
+    bitbucket_host_default_in(&command_context(), cwd, remote)
+}
+
+fn bitbucket_host_default_in(
+    ctx: &CredentialContext,
+    cwd: &Path,
+    remote: &str,
+) -> Result<Option<String>> {
     if is_local_remote(remote) {
         return Ok(None);
     }
     let target = remote_target(remote)?;
     let registry = load()?;
-    let context = credential_context(&registry, cwd)?;
+    let context = credential_context(&registry, ctx, cwd)?;
     bitbucket_default_eligibility(
         &registry,
         context
@@ -614,12 +657,20 @@ pub(crate) fn git_fallback_with_context(
 /// [`select_credential`] would use (active clone root included), then
 /// delegates to [`git_fallback_with_context`].
 pub(crate) fn git_fallback(cwd: &Path, remote: &str) -> Result<Option<GitFallback>> {
+    git_fallback_in(&command_context(), cwd, remote)
+}
+
+pub(crate) fn git_fallback_in(
+    ctx: &CredentialContext,
+    cwd: &Path,
+    remote: &str,
+) -> Result<Option<GitFallback>> {
     if is_local_remote(remote) {
         return Ok(None);
     }
     let target = remote_target(remote)?;
     let registry = load()?;
-    let context = credential_context(&registry, cwd)?;
+    let context = credential_context(&registry, ctx, cwd)?;
     git_fallback_with_context(
         &registry,
         context
@@ -656,7 +707,7 @@ pub(crate) fn record_git_fallback(
     }
     let _lock = lock()?;
     let registry = load()?;
-    let context = credential_context(&registry, cwd)?;
+    let context = credential_context(&registry, &command_context(), cwd)?;
     let selected = bitbucket_default_eligibility(
         &registry,
         context
@@ -784,9 +835,13 @@ fn validate_store(value: &mut AuthStore) -> Result<()> {
 }
 
 pub fn save(value: &AuthStore) -> Result<()> {
+    save_store(&personal_path("forge-auth.json")?, value)
+}
+
+fn save_store(path: &Path, value: &AuthStore) -> Result<()> {
     let mut normalized = value.clone();
     validate_store(&mut normalized)?;
-    write_private(&personal_path("forge-auth.json")?, &normalized)
+    write_private(path, &normalized)
 }
 
 /// Save one credential and its token-source transition while the caller holds
@@ -1194,14 +1249,17 @@ pub(crate) fn optional_project_context(
     cwd: &Path,
     explicit: Option<&str>,
 ) -> Result<Option<(PathBuf, KnitProject)>> {
+    optional_project_context_in(&command_context(), cwd, explicit)
+}
+
+pub(crate) fn optional_project_context_in(
+    ctx: &CredentialContext,
+    cwd: &Path,
+    explicit: Option<&str>,
+) -> Result<Option<(PathBuf, KnitProject)>> {
     let root = context_root(cwd).context("No Knit workspace found for forge credential setup")?;
     let config = store::load_config(&root)?;
-    let selected = explicit.map(str::to_owned).or_else(|| {
-        PROJECT_OVERRIDE
-            .lock()
-            .expect("project override lock poisoned")
-            .clone()
-    });
+    let selected = explicit.map(str::to_owned).or_else(|| ctx.project.clone());
     let project = if let Some(project) = selected {
         project
     } else {
@@ -1427,6 +1485,7 @@ pub fn resolve_repository(
     provider: &str,
     repository: &str,
 ) -> Result<Option<ResolvedCredential>> {
+    let ctx = command_context();
     let registry = load()?;
     // With no Knit credentials or assignments, preserve the provider's own
     // authentication path. A process launched from a workspace must not make
@@ -1449,7 +1508,7 @@ pub fn resolve_repository(
         if context_root(cwd).is_none() {
             return Ok(None);
         }
-        let Some((root, project)) = optional_project_context(cwd, None)? else {
+        let Some((root, project)) = optional_project_context_in(&ctx, cwd, None)? else {
             return Ok(None);
         };
         let key = project_key(&root, &project.id)?;
@@ -1505,7 +1564,7 @@ pub fn resolve_repository(
         }
     })()?;
     if let Some(remote) = project_matches {
-        return resolve(cwd, Some(&remote));
+        return resolve_in(&ctx, cwd, Some(&remote));
     }
     // No project context: the checkout's actual origin is the only permitted
     // evidence, and only when it IS the explicit provider/repository target.
@@ -1521,7 +1580,7 @@ pub fn resolve_repository(
         .map(|forge| forge.id().to_owned())
         .map(|value| canonical_provider(&value));
     if origin_provider.as_deref() == Some(wanted.as_str()) && path == repository {
-        return resolve(cwd, Some(&origin));
+        return resolve_in(&ctx, cwd, Some(&origin));
     }
     bail!(
         "Checkout origin ({host}/{path}) does not match the explicit {provider} target \
@@ -1567,8 +1626,10 @@ pub(crate) fn provider_for_remote(cwd: &Path, remote: &str) -> Result<Option<Str
     }
     let registry = load()?;
     let target = remote_target(remote)?;
-    Ok(select_credential(&registry, cwd, &target)?
-        .map(|name| registry.credentials[&name].provider.clone()))
+    Ok(
+        select_credential(&registry, &command_context(), cwd, &target)?
+            .map(|name| registry.credentials[&name].provider.clone()),
+    )
 }
 
 /// A token for one GitHub repository from `KNIT_GITHUB_TOKENS`: a JSON object
@@ -1607,6 +1668,14 @@ fn github_account_token(raw: &str, repository: &str) -> Option<String> {
 }
 
 pub fn resolve(cwd: &Path, remote: Option<&str>) -> Result<Option<ResolvedCredential>> {
+    resolve_in(&command_context(), cwd, remote)
+}
+
+pub(crate) fn resolve_in(
+    ctx: &CredentialContext,
+    cwd: &Path,
+    remote: Option<&str>,
+) -> Result<Option<ResolvedCredential>> {
     let origin;
     let remote = match remote {
         Some(remote) => remote,
@@ -1624,7 +1693,7 @@ pub fn resolve(cwd: &Path, remote: Option<&str>) -> Result<Option<ResolvedCreden
     let origin = remote_origin(remote)?;
     let target = (origin.host.clone(), origin.path.clone());
     let registry = load()?;
-    let Some(name) = select_credential(&registry, cwd, &target)? else {
+    let Some(name) = select_credential(&registry, ctx, cwd, &target)? else {
         return Ok(None);
     };
     ensure_token_transport(&registry, &origin)?;
@@ -1641,13 +1710,14 @@ pub fn resolve(cwd: &Path, remote: Option<&str>) -> Result<Option<ResolvedCreden
 /// ambient access. A clone pins context to its destination, never its parent.
 pub(crate) fn select_credential(
     registry: &AuthStore,
+    ctx: &CredentialContext,
     cwd: &Path,
     target: &(String, String),
 ) -> Result<Option<String>> {
     if registry.projects.values().all(BTreeMap::is_empty) {
         return default_binding(registry, &target.0).map(|name| name.map(str::to_owned));
     }
-    let context = credential_context(registry, cwd)?;
+    let context = credential_context(registry, ctx, cwd)?;
     select_credential_with_context(
         registry,
         context
@@ -1657,17 +1727,21 @@ pub(crate) fn select_credential(
     )
 }
 
-/// The project context credential selection resolves in: the active clone
-/// root's project while a clone is in flight (ignoring outer `--project`
-/// and bundle context), else the context of `cwd` itself when it sits in a
+/// The project context credential selection resolves in: the clone root's
+/// project while a clone is in flight (ignoring outer `--project` and
+/// bundle context), else the context of `cwd` itself when it sits in a
 /// workspace. Factored out of [`select_credential`] so derived queries —
 /// like Bitbucket host-default fallback eligibility — resolve the exact
 /// same context instead of diverging.
-fn credential_context(registry: &AuthStore, cwd: &Path) -> Result<Option<(PathBuf, KnitProject)>> {
+fn credential_context(
+    registry: &AuthStore,
+    ctx: &CredentialContext,
+    cwd: &Path,
+) -> Result<Option<(PathBuf, KnitProject)>> {
     if registry.projects.values().all(BTreeMap::is_empty) {
         return Ok(None);
     }
-    match clone_credential_root() {
+    match ctx.clone_root.clone() {
         Some(root) => {
             // The clone's active project ignores outer --project and bundle context.
             let project = store::load_config(&root)?
@@ -1685,7 +1759,7 @@ fn credential_context(registry: &AuthStore, cwd: &Path) -> Result<Option<(PathBu
                 .flatten();
             Ok(project.map(|project| (root, project)))
         }
-        None if context_root(cwd).is_some() => optional_project_context(cwd, None),
+        None if context_root(cwd).is_some() => optional_project_context_in(ctx, cwd, None),
         None => Ok(None),
     }
 }
@@ -1707,7 +1781,7 @@ pub(crate) fn select_credential_with_context(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CredentialSource {
     Assigned,
-    HostDefault(DefaultSource),
+    HostDefault,
 }
 
 /// Why a repository is served by ambient Git/forge access.
@@ -1827,12 +1901,12 @@ pub(crate) fn decide(
 }
 
 fn host_default_decision(registry: &AuthStore, host: &str) -> Decision {
-    let Some((name, source)) = registry.default_for_host(host) else {
+    let Some(name) = registry.default_for_host(host) else {
         return Decision::Ambient {
             reason: AmbientReason::NoPolicy,
         };
     };
-    let source = CredentialSource::HostDefault(source);
+    let source = CredentialSource::HostDefault;
     match validated_binding(registry, &name, host) {
         Ok(_) => Decision::Credential { name, source },
         Err(error) => Decision::Refused {
@@ -2291,7 +2365,7 @@ mod tests {
     }
 
     #[test]
-    fn scoped_project_credentials_never_inherit_as_host_defaults() {
+    fn scoped_project_credentials_never_become_host_defaults() {
         let spec = || CredentialSpec {
             provider: "github".into(),
             host: "github.com".into(),
@@ -2299,32 +2373,36 @@ mod tests {
             token_type: None,
             token_env: None,
         };
-        // Sole credential on the host, but project-scoped: no implicit
-        // default, so the token cannot leak into every other project.
+        // Sole credential on the host, but project-scoped: the upgrade gives
+        // the host no default, so the token cannot leak into other projects.
         let mut store = AuthStore::default();
         store.credentials.insert("project-token".into(), spec());
         store.scoped_credentials.insert("project-token".into());
+        upgrade(&mut store);
         assert!(store.default_for_host("github.com").is_none());
         // An explicit deliberate choice promotes it and is served.
         store
             .defaults
             .insert("github.com".into(), "project-token".into());
-        let (name, source) = store.default_for_host("github.com").unwrap();
-        assert_eq!(name, "project-token");
-        assert_eq!(source, DefaultSource::Chosen);
+        assert_eq!(
+            store.default_for_host("github.com").as_deref(),
+            Some("project-token")
+        );
 
         // A marked token beside an ordinary one: the ordinary credential is
-        // the sole default-eligible candidate and inherits.
+        // the only candidate the upgrade makes the default.
         let mut store = AuthStore::default();
         store.credentials.insert("project-token".into(), spec());
         store.credentials.insert("global-token".into(), spec());
         store.scoped_credentials.insert("project-token".into());
-        let (name, source) = store.default_for_host("github.com").unwrap();
-        assert_eq!(name, "global-token");
-        assert_eq!(source, DefaultSource::Inherited);
+        upgrade(&mut store);
+        assert_eq!(
+            store.default_for_host("github.com").as_deref(),
+            Some("global-token")
+        );
 
-        // Implicit staging never picks a scoped name, and a global addition
-        // still becomes the default despite a scoped sibling on the host.
+        // Staging never picks a scoped name, and a global addition still
+        // becomes the default despite a scoped sibling on the host.
         let mut store = AuthStore::default();
         store.credentials.insert("project-token".into(), spec());
         store.scoped_credentials.insert("project-token".into());
@@ -2340,17 +2418,10 @@ mod tests {
             "github.com",
             "global-token"
         ));
-        let (name, _) = store.default_for_host("github.com").unwrap();
-        assert_eq!(name, "global-token");
-
-        // Ordinary setup stays default-eligible with no marker involved
-        // (staging records an explicit entry by design).
-        let mut store = AuthStore::default();
-        store.credentials.insert("plain".into(), spec());
-        assert!(stage_default_if_absent(&mut store, "github.com", "plain"));
-        let (name, source) = store.default_for_host("github.com").unwrap();
-        assert_eq!(name, "plain");
-        assert_eq!(source, DefaultSource::Chosen);
+        assert_eq!(
+            store.default_for_host("github.com").as_deref(),
+            Some("global-token")
+        );
     }
 
     #[test]
@@ -2557,9 +2628,16 @@ mod tests {
         registry
             .credentials
             .insert("legacy".into(), spec("gitlab.company.test"));
+        upgrade(&mut registry);
         let cwd = std::env::temp_dir();
         let selected = |remote: &str| {
-            select_credential(&registry, &cwd, &remote_target(remote).unwrap()).unwrap()
+            select_credential(
+                &registry,
+                &CredentialContext::default(),
+                &cwd,
+                &remote_target(remote).unwrap(),
+            )
+            .unwrap()
         };
         assert_eq!(
             selected("https://gitlab.company.test:8443/group/app.git").as_deref(),
@@ -3075,6 +3153,162 @@ mod tests {
     }
 
     #[test]
+    fn upgrading_an_old_store_keeps_every_decision() {
+        let temporary =
+            std::env::temp_dir().join(format!("knit-auth-upgrade-{}", std::process::id()));
+        let root = temporary.join("workspace");
+        fs::create_dir_all(root.join(".knit/projects")).unwrap();
+        fs::write(store::project_path(&root, "one"), "{}").unwrap();
+        let key = project_key(&root, "one").unwrap();
+        let project = project();
+        let github = serde_json::json!({"provider": "github", "host": "github.com"});
+        let gitlab = serde_json::json!({"provider": "gitlab", "host": "gitlab.com"});
+        // Targets: app and lib (both project members on github.com) without
+        // and with the project context, then a gitlab.com repository.
+        let targets = [
+            ("git@github.com:org/app.git", false),
+            ("https://github.com/org/lib", false),
+            ("git@github.com:org/app.git", true),
+            ("https://github.com/org/lib", true),
+            ("https://gitlab.com/org/tool.git", false),
+        ];
+        // Each expected row is what the implicit-default rules of older Knit
+        // decided for the targets above.
+        let cases = [
+            (
+                "one credential",
+                serde_json::json!({"credentials": {"solo": github}}),
+                ["solo", "solo", "solo", "solo", "ambient"],
+            ),
+            (
+                "several credentials",
+                serde_json::json!({"credentials": {"a": github, "b": github}}),
+                ["ambient", "ambient", "ambient", "ambient", "ambient"],
+            ),
+            (
+                "several credentials, explicit default",
+                serde_json::json!({
+                    "credentials": {"a": github, "b": github},
+                    "defaults": {"github.com": "b"}
+                }),
+                ["b", "b", "b", "b", "ambient"],
+            ),
+            (
+                "scoped credential only",
+                serde_json::json!({
+                    "credentials": {"p": github},
+                    "scopedCredentials": ["p"]
+                }),
+                ["ambient", "ambient", "ambient", "ambient", "ambient"],
+            ),
+            (
+                "scoped plus one normal",
+                serde_json::json!({
+                    "credentials": {"p": github, "g": github},
+                    "scopedCredentials": ["p"]
+                }),
+                ["g", "g", "g", "g", "ambient"],
+            ),
+            (
+                "explicit default naming a scoped credential",
+                serde_json::json!({
+                    "credentials": {"p": github, "g": github},
+                    "scopedCredentials": ["p"],
+                    "defaults": {"github.com": "p"}
+                }),
+                ["p", "p", "p", "p", "ambient"],
+            ),
+            (
+                "project binding beside a sole normal credential",
+                serde_json::json!({
+                    "credentials": {"solo": github, "proj": github},
+                    "scopedCredentials": ["proj"],
+                    "projects": {key.clone(): {"app": "proj"}}
+                }),
+                ["solo", "solo", "proj", "solo", "ambient"],
+            ),
+            (
+                "project binding without a host default",
+                serde_json::json!({
+                    "credentials": {"a": github, "b": github},
+                    "projects": {key.clone(): {"app": "a"}}
+                }),
+                ["ambient", "ambient", "a", "refused", "ambient"],
+            ),
+            (
+                "one credential on each of two hosts",
+                serde_json::json!({"credentials": {"solo": github, "lab": gitlab}}),
+                ["solo", "solo", "solo", "solo", "lab"],
+            ),
+        ];
+        let decisions = |store: &AuthStore| -> Vec<String> {
+            targets
+                .iter()
+                .map(|(remote, in_project)| {
+                    let context = in_project.then_some((root.as_path(), &project));
+                    match decide(store, context, &remote_target(remote).unwrap()).credential() {
+                        Ok(Some(name)) => name,
+                        Ok(None) => "ambient".into(),
+                        Err(_) => "refused".into(),
+                    }
+                })
+                .collect()
+        };
+        let path = temporary.join("forge-auth.json");
+        for (case, old, expected) in cases {
+            fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+            let loaded = load_store(&path).unwrap();
+            assert_eq!(decisions(&loaded), expected, "{case}: after loading");
+            save_store(&path, &loaded).unwrap();
+            let saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved["version"], STORE_VERSION, "{case}");
+            assert_eq!(
+                decisions(&load_store(&path).unwrap()),
+                expected,
+                "{case}: after saving"
+            );
+        }
+        fs::remove_dir_all(temporary).unwrap();
+    }
+
+    #[test]
+    fn a_sole_token_is_the_host_default_however_the_store_was_written() {
+        let temporary =
+            std::env::temp_dir().join(format!("knit-auth-sole-token-{}", std::process::id()));
+        fs::create_dir_all(&temporary).unwrap();
+        let path = temporary.join("forge-auth.json");
+        let target = remote_target("https://github.com/org/app.git").unwrap();
+        let credential = |store: &AuthStore| decide(store, None, &target).credential().unwrap();
+
+        // Edited by hand after this Knit saved it: the version is current, the default is gone.
+        fs::write(
+            &path,
+            r#"{"version": 1, "credentials": {"solo": {"provider": "github", "host": "github.com"}}}"#,
+        )
+        .unwrap();
+        let store = load_store(&path).unwrap();
+        assert_eq!(
+            store.default_for_host("github.com").as_deref(),
+            Some("solo")
+        );
+        assert_eq!(credential(&store).as_deref(), Some("solo"));
+
+        // Two tokens and no choice stay undecided.
+        fs::write(
+            &path,
+            r#"{"version": 1, "credentials": {
+                "one": {"provider": "github", "host": "github.com"},
+                "two": {"provider": "github", "host": "github.com"}}}"#,
+        )
+        .unwrap();
+        let store = load_store(&path).unwrap();
+        assert_eq!(store.default_for_host("github.com"), None);
+        assert_eq!(credential(&store), None);
+        fs::remove_dir_all(temporary).unwrap();
+    }
+
+    #[test]
     fn private_store_keeps_secrets_out_of_registry_and_restricts_modes() {
         let temporary =
             std::env::temp_dir().join(format!("knit-auth-private-{}", std::process::id()));
@@ -3131,27 +3365,31 @@ mod tests {
         store.ambient.clear();
         save(&store).unwrap();
 
-        // The outer process context selects the outer project (as a command
-        // run from a parent bundle worktree would). The guarded clone section
-        // pins assignments to the clone root: its project must answer, not
-        // the override — the outer project has no `c-r` repository at all.
-        set_project_override(Some("outerproj".into()));
-        let guard = activate_clone_root(clone_root.clone());
-        let resolved = resolve(&outer, Some("https://github.com/org/c.git"))
+        // The outer context selects the outer project (as a command run from
+        // a parent bundle worktree would). A clone root pins assignments to
+        // the clone's project: it must answer, not the selected project —
+        // the outer project has no `c-r` repository at all.
+        let cloning = CredentialContext {
+            project: Some("outerproj".into()),
+            clone_root: Some(clone_root.clone()),
+        };
+        let resolved = resolve_in(&cloning, &outer, Some("https://github.com/org/c.git"))
             .expect("clone root assignment resolution failed");
         assert_eq!(
             resolved.as_ref().map(|credential| credential.name.as_str()),
             Some("work"),
             "clone root's own project must resolve the clone repositories"
         );
-        drop(guard);
-        set_project_override(None);
 
         // Normal (non-clone) context is unchanged: the outer project's own
         // repository resolves through the regular path.
-        let resolved = resolve(&outer, Some("https://github.com/org/o.git"))
-            .expect("outer assignment resolution failed")
-            .expect("outer repository should resolve");
+        let resolved = resolve_in(
+            &CredentialContext::default(),
+            &outer,
+            Some("https://github.com/org/o.git"),
+        )
+        .expect("outer assignment resolution failed")
+        .expect("outer repository should resolve");
         assert_eq!(resolved.name, "work");
     }
 
@@ -3429,6 +3667,7 @@ mod tests {
             entry("bb-self", GitFallbackTransport::Ssh),
         );
         validate_store(&mut store).unwrap();
+        upgrade(&mut store);
         assert_eq!(
             store.git_fallbacks.keys().collect::<Vec<_>>(),
             vec!["bitbucket.example.test/team/amb", "bitbucket.org/team/app"]
@@ -3447,7 +3686,10 @@ mod tests {
             .get("gitFallbacks")
             .is_none());
         // Entries are metadata only: default resolution is untouched.
-        assert_eq!(store.default_for_host("bitbucket.org").unwrap().0, "bb");
+        assert_eq!(
+            store.default_for_host("bitbucket.org").as_deref(),
+            Some("bb")
+        );
         assert_eq!(
             default_binding(&store, "bitbucket.org").unwrap(),
             Some("bb")
@@ -3689,14 +3931,17 @@ mod tests {
         let shared = "https://bitbucket.org/team/shared.git";
         bind("shared", Some("bb-def"));
         assert_eq!(bitbucket_host_default(&outer, shared).unwrap(), None);
-        {
-            let _guard = activate_clone_root(clone_root);
-            assert_eq!(
-                bitbucket_host_default(&outer, shared).unwrap().as_deref(),
-                Some("bb-def"),
-                "the clone root context must win over the outer binding"
-            );
-        }
+        let cloning = CredentialContext {
+            project: None,
+            clone_root: Some(clone_root),
+        };
+        assert_eq!(
+            bitbucket_host_default_in(&cloning, &outer, shared)
+                .unwrap()
+                .as_deref(),
+            Some("bb-def"),
+            "the clone root context must win over the outer binding"
+        );
         assert_eq!(bitbucket_host_default(&outer, shared).unwrap(), None);
 
         // Clearing removes exactly the canonical entry.

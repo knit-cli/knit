@@ -537,3 +537,71 @@ fn grouped_setup_pty_two_forges_hidden_tokens_and_absent_group_skip() {
     assert!(result.status.success(), "{stdout}\n{stderr}");
     assert!(stdout.contains("PASS"), "{stdout}");
 }
+
+#[test]
+fn migrate_writes_the_default_of_a_host_with_one_token() {
+    let f = Fixture::new();
+    fs::create_dir_all(&f.home).unwrap();
+    let store = f.home.join("forge-auth.json");
+    fs::write(
+        &store,
+        json!({"credentials": {"solo": {"provider": "github", "host": "github.com", "tokenEnv": "KNIT_TEST_FORGE_TOKEN"}}})
+            .to_string(),
+    )
+    .unwrap();
+    let before = fs::read(&store).unwrap();
+    let check = f.run(&["migrate", "--check"], None);
+    assert!(!check.status.success());
+    assert!(String::from_utf8_lossy(&check.stdout).contains("forge-auth.json"));
+    assert_eq!(fs::read(&store).unwrap(), before);
+
+    f.ok(&["migrate"], None);
+    let upgraded: Value = serde_json::from_slice(&fs::read(&store).unwrap()).unwrap();
+    assert_eq!(upgraded["version"], 1);
+    assert_eq!(upgraded["defaults"], json!({"github.com": "solo"}));
+    assert!(f
+        .ok(&["migrate", "--check"], None)
+        .contains("No migrations needed"));
+
+    // A default taken out of the file by hand is filled in again on read and reported.
+    let mut edited = upgraded.clone();
+    edited.as_object_mut().unwrap().remove("defaults");
+    fs::write(&store, edited.to_string()).unwrap();
+    let rows = f.status("tools");
+    let personal = rows["repositories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["repo"] == "personal")
+        .unwrap();
+    assert_eq!(personal["defaultCredential"], "solo", "{personal}");
+    assert!(!f.run(&["migrate", "--check"], None).status.success());
+    f.ok(&["migrate"], None);
+    let written: Value = serde_json::from_slice(&fs::read(&store).unwrap()).unwrap();
+    assert_eq!(written["defaults"], json!({"github.com": "solo"}));
+}
+
+#[test]
+fn removing_the_default_token_hands_the_host_to_the_one_left() {
+    let f = Fixture::new();
+    f.add("first");
+    f.add("second");
+    f.add("third");
+    let default_of = |f: &Fixture| {
+        let store: Value =
+            serde_json::from_slice(&fs::read(f.home.join("forge-auth.json")).unwrap()).unwrap();
+        store["defaults"]["github.com"].clone()
+    };
+    assert_eq!(default_of(&f), "first");
+
+    let two_left = f.ok(&["auth", "remove", "first"], None);
+    assert!(!two_left.contains("is now the default"), "{two_left}");
+    assert!(default_of(&f).is_null());
+
+    let one_left = f.ok(&["auth", "remove", "second"], None);
+    assert!(
+        one_left.contains("`third` is now the default token for github.com."),
+        "{one_left}"
+    );
+    assert_eq!(default_of(&f), "third");
+}

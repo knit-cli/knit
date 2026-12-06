@@ -871,23 +871,25 @@ pub fn run(cli: Cli) -> Result<()> {
                             if !resume && !skip_requirements {
                                 commands::land::v2::refuse_artifact(plan, repo_roots.as_deref())?;
                             }
-                            return commands::land::v2::apply_with_checks(
+                            return commands::land::v2::apply(commands::land::v2::ArtifactApply {
                                 plan,
-                                &path,
-                                project_file.as_deref(),
-                                repo_roots.as_deref(),
-                                run_out.as_deref().ok_or_else(|| {
+                                artifact: &path,
+                                project_file: project_file.as_deref(),
+                                roots_file: repo_roots.as_deref(),
+                                run_out: run_out.as_deref().ok_or_else(|| {
                                     anyhow::anyhow!("--run-out required for exact-plan execution")
                                 })?,
-                                out.as_deref().ok_or_else(|| {
+                                out: out.as_deref().ok_or_else(|| {
                                     anyhow::anyhow!("--out required for exact-plan execution")
                                 })?,
                                 resume,
-                                json,
-                                skip_checks,
-                                expected_plan_hash.as_deref(),
-                                no_cache,
-                            );
+                                expected_plan_hash: expected_plan_hash.as_deref(),
+                                flags: commands::land::v2::RunFlags {
+                                    json_output: json,
+                                    skip_checks,
+                                    no_cache,
+                                },
+                            });
                         }
                         if expected_plan_hash.is_some() {
                             anyhow::bail!("--expected-plan-hash requires an exact --plan for artifact execution");
