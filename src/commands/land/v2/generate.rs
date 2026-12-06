@@ -248,6 +248,7 @@ pub(super) fn build(
     }
     plan["bundleFingerprint"] = json!(bundle_fingerprint(bundle));
     plan["projectFingerprint"] = json!(project_fingerprint(project));
+    plan["projectShape"] = super::graph::project_shape(project);
     plan["maxParallel"] = project["landing"]
         .get("maxParallel")
         .cloned()

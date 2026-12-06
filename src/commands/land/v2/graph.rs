@@ -89,7 +89,7 @@ pub(crate) fn bundle_fingerprint(value: &Value) -> String {
         &json!({"id":value["id"],"projectId":value["projectId"],"repos":repos,"publications":pubs,"changedRepos":changed}),
     )
 }
-pub(crate) fn project_fingerprint(value: &Value) -> String {
+fn project_repos(value: &Value) -> Vec<Value> {
     let mut repos: Vec<_> = value["repos"]
         .as_array()
         .into_iter()
@@ -105,7 +105,196 @@ pub(crate) fn project_fingerprint(value: &Value) -> String {
         })
         .collect();
     repos.sort_by_key(|v| v["id"].as_str().unwrap_or("").to_owned());
-    canonical_hash(&json!({"id":value["id"],"landing":value["landing"],"repos":repos}))
+    repos
+}
+
+pub(crate) fn project_fingerprint(value: &Value) -> String {
+    canonical_hash(&project_shape(value))
+}
+
+/// What the project fingerprint covers, kept in the plan so a stale
+/// fingerprint can name what changed.
+pub(crate) fn project_shape(value: &Value) -> Value {
+    json!({"id":value["id"],"landing":value["landing"],"repos":project_repos(value)})
+}
+
+/// Whether `project` differs from the project the plan was made from in
+/// anything but repositories the plan never saw.
+pub(crate) fn project_fingerprint_is_stale(plan: &Value, project: &Value) -> bool {
+    plan["projectFingerprint"] != project_fingerprint(project)
+        && plan["projectFingerprint"] != project_fingerprint(&project_as_planned(project, plan))
+}
+
+const STALE_PROJECT: &str = "stale project fingerprint";
+const STALE_PROJECT_NEXT: &str = ". Next, either";
+
+/// The validation error for a plan made from another version of `project`,
+/// with the differences and the commands that resolve them. A sync remote
+/// passes it through, so it names the commands for that case.
+fn stale_project(plan: &Value, project: &Value) -> String {
+    let differences = project_differences(plan, project);
+    let take = if plan["projectShape"].is_object() {
+        let mut take = Vec::new();
+        if differences.iter().any(|d| d.membership) {
+            take.push("`knit pull`".to_owned());
+        }
+        for d in &differences {
+            if let Some((repo, base)) = &d.base {
+                take.push(format!("`knit project set-base {repo} {base}`"));
+            }
+        }
+        if differences.iter().any(|d| d.landing) {
+            take.push("`knit sync pull --plans`".to_owned());
+        }
+        take
+    } else {
+        vec![
+            "`knit pull`".to_owned(),
+            "`knit sync pull --plans`".to_owned(),
+        ]
+    };
+    let bundle = plan["bundleId"].as_str().unwrap_or_default();
+    let mut regenerate = format!("knit --bundle {bundle} land plan --force");
+    if let Some(lane) = plan["lane"].as_str() {
+        regenerate.push_str(&format!(" --lane {lane}"));
+    } else if let Some(target) = plan["targetBranch"].as_str() {
+        regenerate.push_str(&format!(" --target {target}"));
+    }
+    let project_id = project["id"]
+        .as_str()
+        .or(plan["sourceProjectId"].as_str())
+        .unwrap_or_default();
+    let mut message = STALE_PROJECT.to_owned();
+    if !differences.is_empty() {
+        message.push_str(": ");
+        message.push_str(
+            &differences
+                .iter()
+                .map(|d| d.text.as_str())
+                .collect::<Vec<_>>()
+                .join("; "),
+        );
+    }
+    let take = if take.is_empty() {
+        String::new()
+    } else {
+        format!(" with {}", take.join(", then "))
+    };
+    message.push_str(&format!(
+        "{STALE_PROJECT_NEXT} take the sync remote's project{take} and regenerate the plan with `{regenerate}`, make the sync remote's project match yours with `knit project push {project_id}`, or land without the sync remote with `knit --bundle {bundle} land apply --no-remote`."
+    ));
+    message
+}
+
+/// The differences named in a stale project fingerprint error, without the
+/// commands for the sync remote case.
+fn stale_project_differences(error: &str) -> Option<&str> {
+    error
+        .strip_prefix(STALE_PROJECT)?
+        .strip_prefix(": ")?
+        .split_once(STALE_PROJECT_NEXT)
+        .map(|(differences, _)| differences)
+}
+
+struct ProjectDifference {
+    text: String,
+    membership: bool,
+    base: Option<(String, String)>,
+    landing: bool,
+}
+
+fn project_differences(plan: &Value, project: &Value) -> Vec<ProjectDifference> {
+    let planned = &plan["projectShape"];
+    if !planned.is_object() {
+        return Vec::new();
+    }
+    let current = project_shape(&project_as_planned(project, plan));
+    let difference = |text: String| ProjectDifference {
+        text,
+        membership: false,
+        base: None,
+        landing: false,
+    };
+    let mut differences = Vec::new();
+    if planned["id"] != current["id"] {
+        differences.push(difference(format!(
+            "the project is {} and the plan's is {}",
+            shown(&current["id"]),
+            shown(&planned["id"])
+        )));
+    }
+    let by_id = |shape: &Value| -> BTreeMap<String, Value> {
+        shape["repos"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| Some((r["id"].as_str()?.to_owned(), r.clone())))
+            .collect()
+    };
+    let (ours, theirs) = (by_id(&current), by_id(planned));
+    for id in ours.keys().chain(theirs.keys()).collect::<BTreeSet<_>>() {
+        match (ours.get(id), theirs.get(id)) {
+            (Some(_), None) => differences.push(ProjectDifference {
+                membership: true,
+                ..difference(format!(
+                    "repository `{id}` is in the project but not in the plan"
+                ))
+            }),
+            (None, Some(_)) => differences.push(ProjectDifference {
+                membership: true,
+                ..difference(format!(
+                    "repository `{id}` is in the plan but not in the project"
+                ))
+            }),
+            (Some(now), Some(then)) => {
+                for (key, label) in [
+                    ("baseBranch", "base branch"),
+                    ("remote", "remote"),
+                    ("sourceRemote", "source remote"),
+                    ("targetRemote", "target remote"),
+                ] {
+                    if now[key] == then[key] {
+                        continue;
+                    }
+                    let text = format!(
+                        "repository `{id}` has {label} {} in the project and {} in the plan",
+                        shown(&now[key]),
+                        shown(&then[key])
+                    );
+                    differences.push(ProjectDifference {
+                        base: (key == "baseBranch")
+                            .then(|| now[key].as_str().map(|b| (id.clone(), b.to_owned())))
+                            .flatten(),
+                        ..difference(text)
+                    });
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    let empty = serde_json::Map::new();
+    let (ours, theirs) = (
+        current["landing"].as_object().unwrap_or(&empty),
+        planned["landing"].as_object().unwrap_or(&empty),
+    );
+    for key in ours.keys().chain(theirs.keys()).collect::<BTreeSet<_>>() {
+        if ours.get(key) != theirs.get(key) {
+            differences.push(ProjectDifference {
+                landing: true,
+                ..difference(format!(
+                    "landing `{key}` differs between the project and the plan"
+                ))
+            });
+        }
+    }
+    differences
+}
+
+fn shown(value: &Value) -> String {
+    match value.as_str() {
+        Some(text) => format!("`{text}`"),
+        None => "none".to_owned(),
+    }
 }
 
 /// A sync remote's project may list repositories the planning workspace never
@@ -758,12 +947,8 @@ pub(crate) fn validation(plan: &Value, bundle: Option<&Value>, project: Option<&
                     bail!("saved repository identities differ from project/bundle");
                 }
             }
-            if v2
-                && plan["projectFingerprint"] != project_fingerprint(project)
-                && plan["projectFingerprint"]
-                    != project_fingerprint(&project_as_planned(project, plan))
-            {
-                bail!("stale project fingerprint");
+            if v2 && project_fingerprint_is_stale(plan, project) {
+                bail!("{}", stale_project(plan, project));
             }
         }
         Ok(())
@@ -787,37 +972,7 @@ pub(crate) fn invalid_plan(
         Some(path) => format!("The landing plan {}", path.display()),
         None => "The generated landing plan".to_owned(),
     };
-    let mut lines = Vec::new();
-    let mut outdated = false;
-    for error in result["errors"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
-        let reason = match error {
-            "stale bundle fingerprint" => "was made before the bundle's latest commits",
-            "bundleHeads differ from the reviewed bundle source revisions" => {
-                "pins other repository heads than the bundle records"
-            }
-            "stale project fingerprint" => {
-                "was made before the project's landing configuration or repositories changed"
-            }
-            "explicit remote identities require a newly generated plan with repositoryIdentities" => {
-                "does not record the source and target remotes the bundle's repositories now use"
-            }
-            "saved repository identities differ from bundle"
-            | "saved repository identities differ from project/bundle" => {
-                "records other repository remotes than the bundle uses"
-            }
-            other => {
-                lines.push(format!("{plan} is invalid: {other}."));
-                continue;
-            }
-        };
-        outdated = true;
-        lines.push(format!("{plan} {reason}."));
-    }
+    let (mut lines, outdated) = plan_error_lines(result, &plan);
     if outdated {
         lines.push(match regenerate {
             Some(command) => format!(
@@ -827,6 +982,50 @@ pub(crate) fn invalid_plan(
         });
     }
     anyhow::anyhow!(lines.join("\n"))
+}
+
+/// The sentences, and whether the plan is outdated rather than wrong.
+fn plan_error_lines(result: &Value, plan: &str) -> (Vec<String>, bool) {
+    let mut lines = Vec::new();
+    let mut outdated = false;
+    for error in result["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        let reason = match error {
+            "stale bundle fingerprint" => "was made before the bundle's latest commits".to_owned(),
+            "bundleHeads differ from the reviewed bundle source revisions" => {
+                "pins other repository heads than the bundle records".to_owned()
+            }
+            "explicit remote identities require a newly generated plan with repositoryIdentities" => {
+                "does not record the source and target remotes the bundle's repositories now use"
+                    .to_owned()
+            }
+            "saved repository identities differ from bundle"
+            | "saved repository identities differ from project/bundle" => {
+                "records other repository remotes than the bundle uses".to_owned()
+            }
+            stale if stale.starts_with(STALE_PROJECT) => {
+                let mut reason =
+                    "was made before the project's landing configuration or repositories changed"
+                        .to_owned();
+                if let Some(differences) = stale_project_differences(stale) {
+                    reason.push_str(": ");
+                    reason.push_str(differences);
+                }
+                reason
+            }
+            other => {
+                lines.push(format!("{plan} is invalid: {other}."));
+                continue;
+            }
+        };
+        outdated = true;
+        lines.push(format!("{plan} {reason}."));
+    }
+    (lines, outdated)
 }
 
 /// Preserve both transport identities for standalone source resolution and recipe checkouts.
