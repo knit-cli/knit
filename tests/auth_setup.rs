@@ -539,7 +539,7 @@ fn grouped_setup_pty_two_forges_hidden_tokens_and_absent_group_skip() {
 }
 
 #[test]
-fn migrate_upgrades_an_old_credential_store_once() {
+fn migrate_writes_the_default_of_a_host_with_one_token() {
     let f = Fixture::new();
     fs::create_dir_all(&f.home).unwrap();
     let store = f.home.join("forge-auth.json");
@@ -563,7 +563,7 @@ fn migrate_upgrades_an_old_credential_store_once() {
         .ok(&["migrate", "--check"], None)
         .contains("No migrations needed"));
 
-    // A default removed after the upgrade stays removed.
+    // A default taken out of the file by hand is filled in again on read and reported.
     let mut edited = upgraded.clone();
     edited.as_object_mut().unwrap().remove("defaults");
     fs::write(&store, edited.to_string()).unwrap();
@@ -574,10 +574,11 @@ fn migrate_upgrades_an_old_credential_store_once() {
         .iter()
         .find(|row| row["repo"] == "personal")
         .unwrap();
-    assert!(personal["defaultCredential"].is_null(), "{personal}");
-    assert!(f
-        .ok(&["migrate", "--check"], None)
-        .contains("No migrations needed"));
+    assert_eq!(personal["defaultCredential"], "solo", "{personal}");
+    assert!(!f.run(&["migrate", "--check"], None).status.success());
+    f.ok(&["migrate"], None);
+    let written: Value = serde_json::from_slice(&fs::read(&store).unwrap()).unwrap();
+    assert_eq!(written["defaults"], json!({"github.com": "solo"}));
 }
 
 #[test]

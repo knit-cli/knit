@@ -33,7 +33,7 @@ knit clone demo --remote hosted
 
 Press Enter at the forge menu to finish. Your default token for each **exact host** serves every project, clone, pull, push, and forge API operation unless you choose an override. No repository selection or credential flags are needed. Bitbucket asks which token kind you have; an Atlassian API token also needs your account email.
 
-The first regular token saved for a host becomes its default. Adding another never displaces it. Every default is an explicit entry: a store written by an older Knit is upgraded once, giving a host with exactly one token that is not project-only that token as its default (`knit migrate` writes the upgrade; otherwise the next change to the store does). With several tokens and no default, choose explicitly using `knit auth default NAME`. The bare wizard can also create a new default or deliberately replace the current default's secret. Replacing an environment-backed default with a pasted token clears its environment reference.
+The first regular token saved for a host becomes its default. Adding another never displaces it. Every default is an entry in the store: when a host has no default and exactly one token that is not project-only, reading the store gives it that token as its default (`knit migrate` writes it to the file; otherwise the next change to the store does). With several tokens and no default, choose explicitly using `knit auth default NAME`. The bare wizard can also create a new default or deliberately replace the current default's secret. Replacing an environment-backed default with a pasted token clears its environment reference.
 
 ## Permissions for the normal workflow
 

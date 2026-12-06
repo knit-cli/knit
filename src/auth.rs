@@ -281,15 +281,11 @@ impl AuthStore {
     }
 }
 
-/// Bring a store written before [`STORE_VERSION`] to the explicit-defaults
-/// model: a host with no default and exactly one credential that is not
-/// project-only gets that credential as its default, which older Knit
-/// selected implicitly. Runs once per store; afterwards a host left without
-/// a default stays without one.
+/// Give every host that has no default and exactly one credential that is
+/// not project-only that credential as its default. Runs on every load, so a
+/// store written by an older Knit or edited by hand reads the same as one
+/// this Knit saved, and the rest of the code only ever sees written defaults.
 pub(crate) fn upgrade(store: &mut AuthStore) {
-    if store.version >= STORE_VERSION {
-        return;
-    }
     let hosts: BTreeSet<String> = store
         .credentials
         .values()
@@ -424,16 +420,21 @@ fn load_store(path: &Path) -> Result<AuthStore> {
 }
 
 /// `knit migrate` for the personal credential store: the store's path when
-/// it predates [`STORE_VERSION`], upgraded and saved unless `check`.
+/// the file lacks a default that loading fills in or predates
+/// [`STORE_VERSION`], saved in the current form unless `check`.
 pub fn migrate_store(check: bool) -> Result<Option<PathBuf>> {
     let path = personal_path("forge-auth.json")?;
+    if !path.exists() {
+        return Ok(None);
+    }
     let _lock = (!check).then(lock).transpose()?;
     let stored: AuthStore = load_file(&path)?;
-    if !path.exists() || stored.version >= STORE_VERSION {
+    let current = load_store(&path)?;
+    if stored.version >= STORE_VERSION && stored.defaults == current.defaults {
         return Ok(None);
     }
     if !check {
-        save_store(&path, &load_store(&path)?)?;
+        save_store(&path, &current)?;
     }
     Ok(Some(path))
 }
@@ -3272,35 +3273,38 @@ mod tests {
     }
 
     #[test]
-    fn the_upgrade_runs_once_per_store() {
+    fn a_sole_token_is_the_host_default_however_the_store_was_written() {
         let temporary =
-            std::env::temp_dir().join(format!("knit-auth-upgrade-once-{}", std::process::id()));
+            std::env::temp_dir().join(format!("knit-auth-sole-token-{}", std::process::id()));
         fs::create_dir_all(&temporary).unwrap();
         let path = temporary.join("forge-auth.json");
+        let target = remote_target("https://github.com/org/app.git").unwrap();
+        let credential = |store: &AuthStore| decide(store, None, &target).credential().unwrap();
+
+        // Edited by hand after this Knit saved it: the version is current, the default is gone.
         fs::write(
             &path,
-            r#"{"credentials": {"solo": {"provider": "github", "host": "github.com"}}}"#,
+            r#"{"version": 1, "credentials": {"solo": {"provider": "github", "host": "github.com"}}}"#,
         )
         .unwrap();
-        let mut store = load_store(&path).unwrap();
+        let store = load_store(&path).unwrap();
         assert_eq!(
             store.default_for_host("github.com").as_deref(),
             Some("solo")
         );
-        store.defaults.clear();
-        save_store(&path, &store).unwrap();
-        let reloaded = load_store(&path).unwrap();
-        assert_eq!(reloaded.default_for_host("github.com"), None);
-        assert_eq!(
-            decide(
-                &reloaded,
-                None,
-                &remote_target("https://github.com/org/app.git").unwrap()
-            )
-            .credential()
-            .unwrap(),
-            None
-        );
+        assert_eq!(credential(&store).as_deref(), Some("solo"));
+
+        // Two tokens and no choice stay undecided.
+        fs::write(
+            &path,
+            r#"{"version": 1, "credentials": {
+                "one": {"provider": "github", "host": "github.com"},
+                "two": {"provider": "github", "host": "github.com"}}}"#,
+        )
+        .unwrap();
+        let store = load_store(&path).unwrap();
+        assert_eq!(store.default_for_host("github.com"), None);
+        assert_eq!(credential(&store), None);
         fs::remove_dir_all(temporary).unwrap();
     }
 
