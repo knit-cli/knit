@@ -183,6 +183,27 @@ pub fn apply_land_from_artifact(
 
     let repos = bundle.repos.clone();
 
+    // Before anything moves: a review that moved past the artifact would land
+    // commits nobody recorded.
+    if !branch_merges {
+        for repo in &repos {
+            let (Some(publication), Some(_)) =
+                (publication_for_repo(&bundle, &repo.id), &repo.head_sha)
+            else {
+                continue;
+            };
+            let forge = providers::for_repo(repo)?;
+            let mut target = artifact_target(&cwd, forge.as_ref(), repo)?;
+            if let Some(identity) = &mut target.contribution {
+                identity.base = publication.base_branch.clone();
+            }
+            let pr = forge.view(&target, &publication.url)?;
+            if !state_is_merged(&pr) {
+                ensure_recorded_head(&bundle.id, repo, pr.head_ref_oid.as_deref())?;
+            }
+        }
+    }
+
     for repo in &repos {
         let publication = publication_for_repo(&bundle, &repo.id).cloned();
         // Review merges need a review. Branch merges need recorded work, which
@@ -338,13 +359,14 @@ pub fn apply_land_from_artifact(
             out::muted(&checks_detail)
         );
 
+        ensure_recorded_head(&bundle.id, repo, pr.head_ref_oid.as_deref())?;
         forge
             .merge(
                 &target,
                 &publication.url,
                 MergeMethod::default().as_str(),
                 false,
-                pr.head_ref_oid.as_deref(),
+                repo.head_sha.as_deref().or(pr.head_ref_oid.as_deref()),
             )
             .with_context(|| format!("{}: merging {}", repo.id, publication.url))?;
 
@@ -419,6 +441,27 @@ pub fn apply_land_from_artifact(
 // Persist each completed merge when an output artifact was requested, so a
 // later failure cannot erase evidence of a partially applied landing.
 #[allow(clippy::too_many_arguments)]
+/// Refuses a review whose head is not the commit the artifact records for its
+/// repository. An artifact without a recorded head is not checked.
+fn ensure_recorded_head(
+    bundle_id: &str,
+    repo: &crate::model::RepoEntry,
+    live: Option<&str>,
+) -> Result<()> {
+    let (Some(recorded), Some(live)) = (repo.head_sha.as_deref(), live) else {
+        return Ok(());
+    };
+    if recorded == live {
+        return Ok(());
+    }
+    bail!(
+        "{}: the review's head is {live}, but the bundle artifact records {recorded}, so Knit did not merge it.\nNext: to land {recorded}, push it with `knit --bundle {bundle_id} push` and land again. To land {live}, take it into the bundle's {} checkout with `git pull --ff-only origin {}` and `knit --bundle {bundle_id} sync`, push the artifact again with `knit --bundle {bundle_id} sync push --bundles`, and land from the new artifact.",
+        repo.id,
+        repo.id,
+        repo.feature_branch.as_deref().unwrap_or_default()
+    )
+}
+
 fn record_receipt(
     bundle: &mut crate::model::ChangeGroup,
     repo: &crate::model::RepoEntry,

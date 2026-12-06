@@ -556,13 +556,17 @@ fn execute_merge_pr(
         detail.push(format!("checks {}", summary.status));
     }
 
+    super::validate::ensure_planned_head(active, plan, repo_id, pr.head_ref_oid.as_deref())?;
     let method = step.method.unwrap_or_default();
     forge.merge(
         &target,
         &publication.url,
         method.as_str(),
         step.delete_branch.unwrap_or(false),
-        pr.head_ref_oid.as_deref(),
+        plan.bundle_heads
+            .get(repo_id)
+            .map(String::as_str)
+            .or(pr.head_ref_oid.as_deref()),
     )?;
     let refreshed = forge
         .view(&target, &publication.url)
@@ -571,7 +575,6 @@ fn execute_merge_pr(
             ..pr.clone()
         });
     detail.push(format!("merged with {method}"));
-    let _ = plan;
 
     Ok(StepOutcome {
         success: true,
