@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub(crate) use apply::{create_provider_revert_prs, provider_revert_context};
+pub(crate) use apply::{create_provider_revert_prs, mainline_args, provider_revert_context};
 
 use apply::{apply_local_revert, apply_provider_revert, plan_uses_provider_revert, preflight_plan};
 use plan::build_plan;

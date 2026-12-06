@@ -653,11 +653,7 @@ fn apply_operation(worktree: &Path, repo_id: &str, operation: &RevertOperation) 
         }
     };
     let mut args = vec![verb, "--no-commit"];
-    // A merge of the base into the branch is undone or replayed relative to
-    // the branch's own first parent: what the merge brought in.
-    if super::fallback::parents(worktree, sha)?.len() > 1 {
-        args.extend(["-m", "1"]);
-    }
+    args.extend(mainline_args(worktree, sha)?);
     args.push(sha);
     git_output(worktree, args).with_context(|| {
         format!(
@@ -666,6 +662,17 @@ fn apply_operation(worktree: &Path, repo_id: &str, operation: &RevertOperation) 
         )
     })?;
     Ok(())
+}
+
+/// The `-m` arguments `git revert` and `git cherry-pick` need for `sha`.
+pub(crate) fn mainline_args(dir: &Path, sha: &str) -> Result<&'static [&'static str]> {
+    // A merge of the base into the branch is undone or replayed relative to
+    // the branch's own first parent: what the merge brought in.
+    if super::fallback::parents(dir, sha)?.len() > 1 {
+        Ok(&["-m", "1"])
+    } else {
+        Ok(&[])
+    }
 }
 
 fn operation_sha(operation: &RevertOperation) -> Result<&str> {
