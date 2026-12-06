@@ -195,7 +195,7 @@ impl HandoffExport {
                 &policy,
             )?;
             if applied.relation == apply::Relation::DeletedHere {
-                bail!("Bundle `{slug}` was deleted locally; restore it before pulling.");
+                bail!(apply::deleted_here(&slug));
             }
             drop(applied);
             clone::materialize_imported_bundle(root, &slug)?;

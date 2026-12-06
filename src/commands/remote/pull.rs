@@ -2118,7 +2118,7 @@ fn pull_bundle_by_slug_classified(
     if applied.relation == Relation::DeletedHere {
         return Err((
             RemoteErrorKind::Other,
-            anyhow!("Bundle `{bundle_id}` was deleted locally; restore it before pulling."),
+            anyhow!(super::apply::deleted_here(&bundle_id)),
         ));
     }
     crate::human!("{} {}", out::node(&bundle_id), describe_styled(&applied));

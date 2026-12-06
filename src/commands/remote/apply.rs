@@ -193,10 +193,22 @@ pub(super) fn apply_remote_artifact(
         acquire_named_lock(root, bundle_id)?
     } else {
         let Some(lock) = try_named_lock(root, bundle_id)? else {
+            // The holder's copy may already match the remote; then nothing would be written.
+            let synced = read_json::<ChangeGroup>(&bundle_path(root, bundle_id))
+                .ok()
+                .filter(|local| {
+                    payload.is_none()
+                        && classify(root, bundle_id, Some(local), receipt, None, false)
+                            == Relation::Synced
+                });
             return Ok(Applied {
-                relation: Relation::Busy,
+                relation: if synced.is_some() {
+                    Relation::Synced
+                } else {
+                    Relation::Busy
+                },
                 took_remote: false,
-                bundle: None,
+                bundle: synced,
                 lock: None,
             });
         };
@@ -335,6 +347,13 @@ fn classify(
         }
         LedgerRelation::RemoteAhead => Relation::RemoteAhead,
     }
+}
+
+/// What to tell someone who pulls a bundle this workspace deleted.
+pub(super) fn deleted_here(bundle_id: &str) -> String {
+    format!(
+        "Bundle `{bundle_id}` was deleted in this workspace. To bring it back, move .knit/deleted/bundles/{bundle_id}.bundle.json to .knit/bundles/ and pull again."
+    )
 }
 
 /// The status phrase every pull flow prints for `applied`.
@@ -687,6 +706,22 @@ mod tests {
         assert!(applied.lock.is_none());
         drop(held);
         assert_eq!(std::fs::read(bundle_path(&root, ID)).unwrap(), before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_held_bundle_that_already_matches_the_remote_is_up_to_date() {
+        let root = workspace();
+        let mut local = bundle(&["a"]);
+        receipt("h1").apply(&mut local);
+        save(&root, &local);
+        let held = acquire_named_lock(&root, ID).unwrap();
+        let same = apply(&root, "h1", None, &ApplyPolicy::default());
+        assert_eq!(same.relation, Relation::Synced);
+        assert!(same.lock.is_none());
+        let newer = apply(&root, "h2", None, &ApplyPolicy::default());
+        assert_eq!(newer.relation, Relation::Busy);
+        drop(held);
         std::fs::remove_dir_all(root).unwrap();
     }
 
