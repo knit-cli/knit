@@ -462,9 +462,15 @@ fn refresh_update_publications(
                 &target.base.branch,
                 false,
             )?;
-            forge
-                .view(&pr_target, &target.publication_url)
-                .with_context(|| format!("{}: failed to refresh PR metadata", target.repo_id))
+            let pushed = repo.head_sha.as_deref().unwrap_or_default();
+            providers::view_pushed_head(
+                forge.as_ref(),
+                &pr_target,
+                &target.publication_url,
+                &target.repo_id,
+                pushed,
+            )
+            .with_context(|| format!("{}: failed to refresh PR metadata", target.repo_id))
         },
     );
     for (target, pr) in targets.iter().zip(viewed) {

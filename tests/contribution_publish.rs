@@ -133,6 +133,26 @@ impl Fixture {
     fn save(&self, v: &Value) {
         fs::write(self.artifact(), serde_json::to_vec(v).unwrap()).unwrap();
     }
+    /// The host keeps showing `sha` as the review's head for the next `reads` reads.
+    fn lag_head(&self, reads: u32, sha: &str) {
+        fs::write(
+            self.api.join("head-lag.json"),
+            json!({"reads": reads, "sha": sha.trim()}).to_string(),
+        )
+        .unwrap();
+    }
+    fn lagged_reads_left(&self) -> u64 {
+        let lag: Value =
+            serde_json::from_slice(&fs::read(self.api.join("head-lag.json")).unwrap()).unwrap();
+        lag["reads"].as_u64().unwrap()
+    }
+    fn commit_more(&self) {
+        append_line(&self.checkout.join("app.txt"), "contribution two");
+        knit(
+            &self.workspace,
+            ["commit", "--all", "-m", "Contribution two"],
+        );
+    }
 }
 
 #[test]
@@ -557,6 +577,75 @@ fn land_update_continues_publication_after_target_base_moves() {
             .count(),
         1
     );
+}
+
+#[test]
+fn publish_waits_until_the_host_shows_the_pushed_head() {
+    let f = Fixture::new();
+    f.create();
+    let previous = git(&f.fork, ["rev-parse", "knit/contribution"]);
+    f.commit_more();
+    f.lag_head(3, &previous);
+    f.run(&["publish", "create", "--no-remote"]);
+    assert_eq!(f.lagged_reads_left(), 0);
+    assert_eq!(
+        git(&f.fork, ["rev-parse", "knit/contribution"]),
+        git(&f.checkout, ["rev-parse", "HEAD"])
+    );
+}
+
+#[test]
+fn land_update_push_waits_until_the_host_shows_the_pushed_head() {
+    let f = Fixture::new();
+    f.create();
+    let previous = git(&f.fork, ["rev-parse", "knit/contribution"]);
+    let collaborator = f.root.join("widget-collaborator");
+    fs::write(collaborator.join("base.txt"), "base movement\n").unwrap();
+    git(&collaborator, ["add", "base.txt"]);
+    git(&collaborator, ["commit", "-m", "Base movement"]);
+    git(&collaborator, ["push", "origin", "main"]);
+    f.lag_head(3, &previous);
+    f.run(&["land", "update", "--push"]);
+    assert_eq!(f.lagged_reads_left(), 0);
+    assert_eq!(
+        git(&f.checkout, ["rev-parse", "HEAD"]),
+        git(&f.fork, ["rev-parse", "knit/contribution"])
+    );
+}
+
+#[test]
+fn publish_names_both_commits_when_the_host_never_shows_the_push() {
+    let f = Fixture::new();
+    f.create();
+    let previous = git(&f.fork, ["rev-parse", "knit/contribution"]);
+    f.commit_more();
+    let pushed = git(&f.checkout, ["rev-parse", "HEAD"]);
+    f.lag_head(100, &previous);
+    let error = f.fail(&["publish", "create", "--no-remote"]);
+    assert!(
+        error.contains(&format!("pushed {}", &pushed[..7])),
+        "{error}"
+    );
+    assert!(
+        error.contains(&format!("still shows {}", &previous[..7])),
+        "{error}"
+    );
+    assert!(error.contains("knit publish sync"), "{error}");
+    assert!(f.lagged_reads_left() < 95, "the host was read only once");
+    assert_eq!(git(&f.fork, ["rev-parse", "knit/contribution"]), pushed);
+}
+
+#[test]
+fn publish_refuses_a_head_someone_else_pushed_without_waiting() {
+    let f = Fixture::new();
+    f.create();
+    f.commit_more();
+    let foreign = f.foreign_fork_commit();
+    f.lag_head(100, &foreign);
+    let error = f.fail(&["publish", "create", "--no-remote"]);
+    assert!(error.contains("contradicts the contribution"), "{error}");
+    assert!(!error.contains("still shows"), "{error}");
+    assert!(f.lagged_reads_left() >= 97, "{}", f.lagged_reads_left());
 }
 
 #[test]

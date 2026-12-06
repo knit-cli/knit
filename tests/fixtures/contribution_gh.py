@@ -26,6 +26,15 @@ def pr():
     p = json.loads(prfile.read_text())
     if p['state'] == 'open':
         p['head']['sha'] = sha('fork', p['head']['ref'])
+    # The host shows `sha` as the head for the next `reads` reads, as it does
+    # for a moment after a push.
+    lag = root / 'head-lag.json'
+    if method == 'GET' and lag.exists():
+        state = json.loads(lag.read_text())
+        if state['reads'] > 0:
+            state['reads'] -= 1
+            lag.write_text(json.dumps(state))
+            p['head']['sha'] = state['sha']
     override = root / 'override.json'
     if override.exists():
         for key, value in json.loads(override.read_text()).items():
