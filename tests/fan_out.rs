@@ -168,6 +168,77 @@ fn fetch_runs_at_most_five_git_processes_per_repository() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn push_runs_at_most_nineteen_git_processes_per_repository_and_fewer_when_nothing_is_new() {
+    let root = unique_temp_dir();
+    let (workspace, sources) = three_repo_bundle(&root);
+    for (id, source) in REPOS.iter().zip(&sources) {
+        let bare = root.join(format!("{id}.git"));
+        git(
+            &root,
+            [
+                "clone",
+                "--bare",
+                "-q",
+                source.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+        git(source, ["remote", "add", "origin", bare.to_str().unwrap()]);
+        append_line(&worktree(&workspace, id).join("app.txt"), "change");
+    }
+    knit(
+        &workspace,
+        ["--bundle", "feat", "commit", "--all", "-m", "Change"],
+    );
+    let (path, log) = logging_git(&root);
+    let push = || {
+        fs::write(&log, "").unwrap();
+        let mut command =
+            knit_command(&workspace, ["--bundle", "feat", "push", "--no-remote"], &[]);
+        command.env("PATH", &path);
+        let (ok, output) = run(command);
+        assert!(ok, "{output}");
+        let calls = fs::read_to_string(&log).unwrap_or_default();
+        for id in REPOS {
+            assert!(output.contains(&format!("{id}: pushed")), "{output}");
+        }
+        calls
+    };
+
+    let first = push();
+    assert_eq!(
+        first
+            .lines()
+            .filter(|line| line.starts_with("push"))
+            .count(),
+        REPOS.len(),
+        "{first}"
+    );
+    assert!(
+        first.lines().count() <= 19 * REPOS.len(),
+        "the first knit push ran {} git processes for {} repositories:\n{first}",
+        first.lines().count(),
+        REPOS.len()
+    );
+    let again = push();
+    assert!(
+        again.lines().count() <= 13 * REPOS.len(),
+        "a knit push with nothing new ran {} git processes for {} repositories:\n{again}",
+        again.lines().count(),
+        REPOS.len()
+    );
+    for (id, source) in REPOS.iter().zip(&sources) {
+        let bare = root.join(format!("{id}.git"));
+        assert_eq!(
+            git(&bare, ["rev-parse", "refs/heads/knit/feat"]),
+            git(source, ["rev-parse", "refs/heads/knit/feat"])
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn pull_current_exits_non_zero_when_one_checkout_cannot_fast_forward() {
     let root = unique_temp_dir();

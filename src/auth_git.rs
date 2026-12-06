@@ -898,7 +898,7 @@ fn read_local_config(checkout: &Path) -> Result<Vec<(String, String)>> {
     Ok(parse_config_list(&String::from_utf8_lossy(&output.stdout)))
 }
 
-fn parse_config_list(text: &str) -> Vec<(String, String)> {
+pub(crate) fn parse_config_list(text: &str) -> Vec<(String, String)> {
     text.split('\0')
         .filter(|entry| !entry.is_empty())
         .map(|entry| match entry.split_once('\n') {
@@ -1144,6 +1144,11 @@ fn raw_git(cwd: &Path, args: &[&str]) -> Option<String> {
 }
 
 pub(crate) fn remote_urls(cwd: &Path, target: &str, push: bool) -> Vec<String> {
+    // Git refuses remote names with a colon or a leading slash or dot, so such
+    // a target is a URL or a path and asking Git for its URLs would only fail.
+    if target.contains(':') || target.starts_with(['/', '.', '\\']) {
+        return vec![target.to_owned()];
+    }
     let args = if push {
         vec!["remote", "get-url", "--push", "--all", target]
     } else {
@@ -1155,29 +1160,9 @@ pub(crate) fn remote_urls(cwd: &Path, target: &str, push: bool) -> Vec<String> {
 }
 
 pub(crate) fn default_remote(cwd: &Path, push: bool) -> String {
-    let branch = raw_git(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
-    if push {
-        if let Some(remote) = branch
-            .as_ref()
-            .and_then(|branch| {
-                raw_git(
-                    cwd,
-                    &["config", "--get", &format!("branch.{branch}.pushRemote")],
-                )
-            })
-            .or_else(|| raw_git(cwd, &["config", "--get", "remote.pushDefault"]))
-        {
-            return remote;
-        }
-    }
-    branch
-        .and_then(|branch| {
-            raw_git(
-                cwd,
-                &["config", "--get", &format!("branch.{branch}.remote")],
-            )
-        })
-        .unwrap_or_else(|| "origin".to_owned())
+    crate::contribution::CheckoutRemotes::read(cwd)
+        .map(|remotes| remotes.default_remote(push))
+        .unwrap_or_else(|_| "origin".to_owned())
 }
 
 fn all_remotes(cwd: &Path) -> Vec<String> {

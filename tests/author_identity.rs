@@ -271,14 +271,16 @@ fn publication_checks_pre_pushed_pollution_and_author_override_cannot_bypass_sig
         ["push", "origin", "HEAD:refs/heads/knit/identity"],
     );
     // A push has no new outgoing work; a new review still introduces this commit.
-    knit::author::preflight_push(&f.checkout, &repo, "origin", false).unwrap();
+    let remotes = knit::contribution::CheckoutRemotes::read(&f.checkout).unwrap();
+    knit::author::preflight_push(&f.checkout, &remotes, &repo, "origin", false).unwrap();
     let error = knit::author::preflight_publish(&f.checkout, &repo, "origin", None, false)
         .unwrap_err()
         .to_string();
     assert!(error.contains(&sha) && error.contains("author"), "{error}");
     knit::author::preflight_publish(&f.checkout, &repo, "origin", None, true).unwrap();
     git(&f.checkout, ["config", "commit.gpgsign", "true"]);
-    knit::author::preflight_push(&f.checkout, &repo, "origin", false).unwrap();
+    let remotes = knit::contribution::CheckoutRemotes::read(&f.checkout).unwrap();
+    knit::author::preflight_push(&f.checkout, &remotes, &repo, "origin", false).unwrap();
     let error = knit::author::preflight_publish(&f.checkout, &repo, "origin", None, true)
         .unwrap_err()
         .to_string();
