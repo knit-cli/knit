@@ -35,6 +35,10 @@ pub struct BehindCheckout {
     /// here on the older head, to replay once the checkout catches up. Zero
     /// for a checkout that is only behind.
     pub local: usize,
+    /// The checkout holds the recorded head, but that head was committed on
+    /// an older one: `missing` counts the recorded commits it lacks, and
+    /// catching up replays the commits made on the older head.
+    pub forked: bool,
 }
 
 /// How each checkout that is not on its recorded head differs from it.
@@ -66,18 +70,20 @@ pub fn ensure_checkouts_not_behind(
     active: &ActiveBundle,
     repo_ids: Option<&[String]>,
 ) -> Result<()> {
-    ensure_checkouts_not_behind_at(active, repo_ids, &BTreeMap::new())
+    ensure_checkouts_not_behind_at(active, repo_ids, &BTreeMap::new()).map(|_| ())
 }
 
 /// [`ensure_checkouts_not_behind`] for a caller that already read some
 /// checkouts' HEAD in this command: `heads` maps repo id to that commit.
+/// Returns the unrecorded work found in the same reading.
 pub fn ensure_checkouts_not_behind_at(
     active: &ActiveBundle,
     repo_ids: Option<&[String]>,
     heads: &BTreeMap<String, String>,
-) -> Result<()> {
+) -> Result<Vec<RepoChange>> {
     let heads = checkout_heads(active, repo_ids, heads)?;
-    let behind: Vec<String> = ledger_drift_for_heads(active, &heads)?
+    let drift = ledger_drift_for_heads(active, &heads)?;
+    let behind: Vec<String> = drift
         .behind
         .iter()
         .map(|behind| format!("{}: {}", behind.repo_id, behind_note(behind)))
@@ -88,7 +94,7 @@ pub fn ensure_checkouts_not_behind_at(
             behind.join("\n")
         );
     }
-    Ok(())
+    Ok(drift.unrecorded)
 }
 
 pub fn detect_ledger_drift(active: &ActiveBundle) -> Result<LedgerDrift> {
@@ -158,6 +164,13 @@ pub fn ledger_drift_for_heads(
         let before_sha = latest_recorded_head_sha(&active.bundle, repo);
 
         if before_sha.as_deref() == Some(after_sha.as_str()) {
+            drift.behind.extend(lacks_recorded_commits(
+                &worktree_dir,
+                &active.bundle,
+                repo,
+                &after_sha,
+                &[],
+            ));
             continue;
         }
 
@@ -168,12 +181,18 @@ pub fn ledger_drift_for_heads(
             }
         }
 
-        drift.unrecorded.push(build_repo_change(
+        let change = build_repo_change(&worktree_dir, repo.id.clone(), before_sha, after_sha)?;
+        if let Some(behind) = lacks_recorded_commits(
             &worktree_dir,
-            repo.id.clone(),
-            before_sha,
-            after_sha,
-        )?);
+            &active.bundle,
+            repo,
+            &change.after_sha,
+            &change.dropped_commits,
+        ) {
+            drift.behind.push(behind);
+            continue;
+        }
+        drift.unrecorded.push(change);
     }
 
     Ok(drift)
@@ -229,6 +248,7 @@ fn behind_checkout(
         recorded_sha: recorded.to_string(),
         missing,
         local,
+        forked: false,
     };
     // Not fetched yet: the ledger arrived before the commits did. The checkout
     // cannot have moved away from a commit it does not have.
@@ -259,6 +279,59 @@ fn behind_checkout(
     let missing = rev_list_first_parent(worktree_dir, &base, recorded).ok()?;
     let local = rev_list_first_parent(worktree_dir, &base, head).ok()?;
     Some(behind(Some(missing.len()), local.len()))
+}
+
+/// `Some` when `head` lacks recorded commits of `repo` other than `dropped`,
+/// the ones a local rewrite replaced.
+///
+/// The recorded head alone cannot show this: a commit made on a checkout that
+/// is behind becomes the recorded head without the commits it was behind.
+/// The ledger shows it as a change that starts away from the head recorded
+/// before it, and only then is git asked, once, which recorded commits `head`
+/// lacks. A recorded commit missing from this repository counts as lacking,
+/// with the number left unknown.
+fn lacks_recorded_commits(
+    worktree_dir: &Path,
+    bundle: &ChangeGroup,
+    repo: &RepoEntry,
+    head: &str,
+    dropped: &[String],
+) -> Option<BehindCheckout> {
+    let (recorded_head, forked) = recorded_line(bundle, repo);
+    if !forked {
+        return None;
+    }
+    let recorded: Vec<&str> = bundle
+        .commit_groups
+        .iter()
+        .flat_map(|group| &group.commits)
+        .filter(|commit| commit.repo_id == repo.id && !dropped.contains(&commit.sha))
+        .map(|commit| commit.sha.as_str())
+        .collect();
+    if recorded.is_empty() {
+        return None;
+    }
+    let mut args = vec!["rev-list"];
+    args.extend(&recorded);
+    args.extend(["--not", head]);
+    let missing = match git_output(worktree_dir, args) {
+        Ok(listed) => {
+            let lacking: std::collections::BTreeSet<&str> = listed.lines().collect();
+            match recorded.iter().filter(|sha| lacking.contains(*sha)).count() {
+                0 => return None,
+                count => Some(count),
+            }
+        }
+        Err(_) => None,
+    };
+    Some(BehindCheckout {
+        repo_id: repo.id.clone(),
+        head_sha: head.to_string(),
+        recorded_sha: recorded_head.unwrap_or_else(|| head.to_string()),
+        missing,
+        local: 0,
+        forked: true,
+    })
 }
 
 /// The reflog of the branch this checkout is on, oldest entry first.
@@ -335,9 +408,25 @@ pub fn latest_recorded_head_sha(bundle: &ChangeGroup, repo: &RepoEntry) -> Optio
 }
 
 pub fn ledger_recorded_head_sha(bundle: &ChangeGroup, repo: &RepoEntry) -> Option<String> {
-    let mut head = None;
+    recorded_line(bundle, repo).0
+}
+
+/// The head the ledger records for `repo`, and whether a recorded change
+/// started away from the head recorded before it: work committed on a
+/// checkout that was behind, or ledgers from two machines merged together.
+fn recorded_line(bundle: &ChangeGroup, repo: &RepoEntry) -> (Option<String>, bool) {
+    let mut head: Option<String> = None;
+    let mut forked = false;
 
     for node in &bundle.nodes {
+        let mut at = head.clone();
+        for change in node.repo_changes.iter().filter(|c| c.repo_id == repo.id) {
+            if let (Some(before), Some(current)) = (&change.before_sha, &at) {
+                // A successor group restates the head its rewrite moved to.
+                forked |= before != current && &change.after_sha != current;
+            }
+            at = Some(change.after_sha.clone());
+        }
         for commit in &node.commits {
             if commit.repo_id == repo.id {
                 head = Some(commit.sha.clone());
@@ -375,7 +464,7 @@ pub fn ledger_recorded_head_sha(bundle: &ChangeGroup, repo: &RepoEntry) -> Optio
         }
     }
 
-    head
+    (head, forked)
 }
 
 pub fn status_note(change: &RepoChange) -> String {
@@ -410,13 +499,32 @@ pub fn sync_note(change: &RepoChange) -> String {
 /// A checkout with commits of its own cannot be fast-forwarded, so the command
 /// named is the one that replays them on the recorded head.
 pub fn behind_note(behind: &BehindCheckout) -> String {
-    match (behind.missing, behind.local) {
-        (Some(count), 0) => format!("behind recorded head by {count}; run `knit pull`"),
-        (Some(count), local) => format!(
-            "behind recorded head by {count}, with {local} commit(s) not on it; run `knit pull --feature --rebase`"
+    let summary = behind_summary(behind);
+    match (behind.forked, behind.missing, behind.local) {
+        (true, _, _) => format!(
+            "{summary}; run `knit pull --feature --rebase {}`",
+            behind.repo_id
         ),
-        (None, _) => format!(
-            "recorded head {} is not in this checkout; run `knit pull`",
+        (false, Some(_), local) if local > 0 => {
+            format!("{summary}; run `knit pull --feature --rebase`")
+        }
+        _ => format!("{summary}; run `knit pull`"),
+    }
+}
+
+/// How far a checkout is behind, without the command that catches it up.
+pub fn behind_summary(behind: &BehindCheckout) -> String {
+    match (behind.forked, behind.missing, behind.local) {
+        (true, Some(count), _) => {
+            format!("{count} recorded commit(s) made on a newer head are not in this checkout")
+        }
+        (true, None, _) => "recorded commits made on a newer head are not in this checkout".into(),
+        (false, Some(count), 0) => format!("behind recorded head by {count}"),
+        (false, Some(count), local) => {
+            format!("behind recorded head by {count}, with {local} commit(s) not on it")
+        }
+        (false, None, _) => format!(
+            "recorded head {} is not in this checkout",
             short_sha(&behind.recorded_sha)
         ),
     }
