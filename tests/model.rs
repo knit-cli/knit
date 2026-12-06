@@ -226,3 +226,47 @@ fn recorded_commit_details_survive_a_round_trip() {
     let decoded: RepoChange = serde_json::from_str(&encoded).unwrap();
     assert_eq!(decoded.commit_details, change.commit_details);
 }
+
+#[test]
+fn publications_without_a_head_commit_round_trip_unchanged() {
+    let old = r#"{"repoId":"backend","provider":"github","kind":"pull_request","number":7,"url":"https://github.com/acme/backend/pull/7","baseBranch":"main","headBranch":"knit/venue-capacity","state":"OPEN","updatedAt":"2026-06-01T00:00:00.000Z"}"#;
+    let publication: knit::model::PublicationEntry = serde_json::from_str(old).unwrap();
+    assert_eq!(publication.head_sha, None);
+    assert_eq!(serde_json::to_string(&publication).unwrap(), old);
+}
+
+#[test]
+fn merged_ledgers_keep_the_head_commit_of_the_newer_publication() {
+    let publication = |head: &str, updated_at: &str| -> knit::model::PublicationEntry {
+        serde_json::from_value(serde_json::json!({
+            "repoId": "backend",
+            "provider": "github",
+            "kind": "pull_request",
+            "number": 7,
+            "url": "https://github.com/acme/backend/pull/7",
+            "baseBranch": "main",
+            "headBranch": "knit/venue-capacity",
+            "state": "OPEN",
+            "headSha": head,
+            "updatedAt": updated_at,
+        }))
+        .unwrap()
+    };
+    let bundle = |entry| {
+        let mut bundle = ChangeGroup::new(
+            "venue-capacity".to_string(),
+            "venue capacity".to_string(),
+            "2026-06-01T00:00:00.000Z".to_string(),
+        );
+        bundle.publications.push(entry);
+        bundle
+    };
+    let older = bundle(publication("aaaa", "2026-06-02T00:00:00.000Z"));
+    let newer = bundle(publication("bbbb", "2026-06-03T00:00:00.000Z"));
+
+    for (local, remote) in [(&older, &newer), (&newer, &older)] {
+        let merged =
+            knit::model::merge_ledgers(local, remote, "2026-06-04T00:00:00.000Z".to_string());
+        assert_eq!(merged.publications[0].head_sha.as_deref(), Some("bbbb"));
+    }
+}

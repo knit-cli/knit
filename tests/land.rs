@@ -3,7 +3,7 @@ mod common;
 use common::*;
 use serde_json::{json, Value};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 // This suite is the v0.1 compatibility contract. New saved-plan execution is
 // covered separately; pin legacy generation instead of depending on the default.
@@ -107,6 +107,11 @@ fn artifact_land_apply_can_use_native_ipv4_transport() {
     let artifact = workspace.join(".knit/bundles/artifact-publish.bundle.json");
     let mut artifact_payload: Value =
         serde_json::from_str(&fs::read_to_string(&artifact).unwrap()).unwrap();
+    let recorded = artifact_payload["repos"][0]["headSha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::write(fake_gh_dir.join("head-backend"), &recorded).unwrap();
     artifact_payload["repos"][0]["remote"] = json!("https://github.com/acme/backend.git");
     artifact_payload["publications"] = json!([
         {
@@ -172,7 +177,7 @@ fn artifact_land_apply_can_use_native_ipv4_transport() {
     )
     .unwrap();
     assert_eq!(payload["merge_method"].as_str(), Some("merge"));
-    assert_eq!(payload["sha"].as_str(), Some("backend-head"));
+    assert_eq!(payload["sha"].as_str(), Some(recorded.as_str()));
     let edit_payload: Value = serde_json::from_str(
         &fs::read_to_string(fake_gh_dir.join("api-backend-edit.json")).unwrap(),
     )
@@ -239,6 +244,11 @@ fn artifact_land_apply_accepts_a_server_resolved_lane_map() {
     let fake_gh_dir = root.join("fake-gh");
     let fake_bin = root.join("fake-bin");
     write_fake_gh(&fake_bin, &fake_gh_dir);
+    fs::write(
+        fake_gh_dir.join("head-backend"),
+        payload["repos"][0]["headSha"].as_str().unwrap(),
+    )
+    .unwrap();
     let api_base = spawn_fake_github_api(&fake_gh_dir);
     let out = root.join("artifact-lane.out.bundle.json");
     let landed = knit_with_fake_gh_env(
@@ -279,6 +289,175 @@ fn artifact_land_apply_accepts_a_server_resolved_lane_map() {
         "landed"
     );
 
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A commit pushed to the review's branch from another clone, after the plan
+/// or artifact was made.
+fn push_to_review_from_collaborator(collaborator: &Path, branch: &str) -> String {
+    git(collaborator, ["fetch", "-q", "origin", branch]);
+    git(collaborator, ["checkout", "-q", "-B", branch, "FETCH_HEAD"]);
+    fs::write(collaborator.join("later.txt"), "pushed after planning\n").unwrap();
+    git(collaborator, ["add", "later.txt"]);
+    git(
+        collaborator,
+        ["commit", "-q", "-m", "Pushed after planning"],
+    );
+    git(collaborator, ["push", "-q", "origin", branch]);
+    git(collaborator, ["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+#[test]
+fn a_legacy_plan_refuses_a_review_whose_head_moved_after_planning() {
+    let root = unique_temp_dir();
+    let (_backend_remote, backend, backend_collaborator) = init_remote_repo(&root, "backend");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+
+    knit(&workspace, ["bundle", "venue capacity"]);
+    knit(&workspace, ["bundle", "add", backend.to_str().unwrap()]);
+    append_line(
+        &workspace.join(".knit/worktrees/venue-capacity/backend/app.txt"),
+        "feature",
+    );
+    knit(&workspace, ["commit", "--all", "-m", "Feature"]);
+    let fake_gh_dir = root.join("fake-gh");
+    let fake_bin = root.join("fake-bin");
+    write_fake_gh(&fake_bin, &fake_gh_dir);
+    knit_with_fake_gh(
+        &workspace,
+        ["publish", "create", "--github", "--no-sync"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    knit_with_fake_gh(
+        &workspace,
+        ["land", "plan", "--schema-version", "0.1"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    let planned = read_bundle(&workspace)["repos"][0]["headSha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let moved = push_to_review_from_collaborator(&backend_collaborator, "knit/venue-capacity");
+
+    let failed = knit_fails_with_fake_gh(&workspace, ["land", "apply"], &fake_bin, &fake_gh_dir);
+    assert!(
+        failed.contains(&format!(
+            "backend: the review's head is {moved}, but the landing plan was made from {planned}, so Knit did not merge it."
+        )),
+        "{failed}"
+    );
+    let checkout = workspace.join(".knit/worktrees/venue-capacity/backend");
+    assert!(
+        failed.contains(".knit/worktrees/venue-capacity/backend pull --ff-only origin knit/venue-capacity` and `knit --bundle venue-capacity sync`, regenerate the plan with `knit --bundle venue-capacity land plan --schema-version 0.1 --force`"),
+        "{failed}"
+    );
+    assert!(!fake_gh_dir.join("merge-order.txt").exists());
+
+    // The advice works: take the commit, regenerate, and it merges, pinned to
+    // the new head.
+    git(
+        &checkout,
+        ["pull", "-q", "--ff-only", "origin", "knit/venue-capacity"],
+    );
+    knit(&workspace, ["--bundle", "venue-capacity", "sync"]);
+    knit_with_fake_gh(
+        &workspace,
+        [
+            "--bundle",
+            "venue-capacity",
+            "land",
+            "plan",
+            "--schema-version",
+            "0.1",
+            "--force",
+        ],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    knit_with_fake_gh(&workspace, ["land", "apply"], &fake_bin, &fake_gh_dir);
+    let args = fs::read_to_string(fake_gh_dir.join("merge-args-backend.txt")).unwrap();
+    assert!(
+        args.contains(&format!("--match-head-commit {moved}")),
+        "{args}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn artifact_landing_refuses_a_review_whose_head_moved_after_the_artifact() {
+    let root = unique_temp_dir();
+    let (_backend_remote, backend, _backend_collaborator) = init_remote_repo(&root, "backend");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+
+    knit(&workspace, ["bundle", "artifact moved"]);
+    knit(&workspace, ["bundle", "add", backend.to_str().unwrap()]);
+    let artifact = workspace.join(".knit/bundles/artifact-moved.bundle.json");
+    let mut payload: Value = serde_json::from_str(&fs::read_to_string(&artifact).unwrap()).unwrap();
+    payload["repos"][0]["remote"] = json!("https://github.com/acme/backend.git");
+    payload["publications"] = json!([{
+        "repoId": "backend",
+        "provider": "github",
+        "kind": "pull_request",
+        "number": 101,
+        "url": "https://github.com/acme/backend/pull/101",
+        "baseBranch": "main",
+        "headBranch": "knit/artifact-moved",
+        "state": "OPEN",
+        "title": "artifact moved (backend)",
+        "updatedAt": "2026-06-06T00:00:00.000Z"
+    }]);
+    fs::write(&artifact, serde_json::to_string_pretty(&payload).unwrap()).unwrap();
+    let recorded = payload["repos"][0]["headSha"].as_str().unwrap().to_owned();
+    let moved = "b".repeat(40);
+
+    let fake_gh_dir = root.join("fake-gh");
+    let fake_bin = root.join("fake-bin");
+    write_fake_gh(&fake_bin, &fake_gh_dir);
+    fs::write(fake_gh_dir.join("head-backend"), &moved).unwrap();
+    let api_base = spawn_fake_github_api(&fake_gh_dir);
+    let out = root.join("artifact-moved.out.bundle.json");
+    let args = vec![
+        "land".to_string(),
+        "apply".to_string(),
+        "--from-artifact".to_string(),
+        artifact.to_string_lossy().to_string(),
+        "--out".to_string(),
+        out.to_string_lossy().to_string(),
+    ];
+    let env = [
+        ("GH_TOKEN", "gho_fake_token"),
+        ("KNIT_GITHUB_API_TRANSPORT", "curl-ipv4"),
+        ("KNIT_GITHUB_API_BASE", api_base.as_str()),
+    ];
+
+    let failed = knit_fails_with_fake_gh_env(&root, args.clone(), &fake_bin, &fake_gh_dir, &env);
+    assert!(
+        failed.contains(&format!(
+            "backend: the review's head is {moved}, but the bundle artifact records {recorded}, so Knit did not merge it."
+        )),
+        "{failed}"
+    );
+    assert!(
+        failed.contains(
+            "push the artifact again with `knit --bundle artifact-moved sync push --bundles`"
+        ),
+        "{failed}"
+    );
+    assert!(!fake_gh_dir.join("api-backend-merge.json").exists());
+    assert!(!fake_gh_dir.join("merged-backend").exists());
+
+    fs::write(fake_gh_dir.join("head-backend"), &recorded).unwrap();
+    let landed = knit_with_fake_gh_env(&root, args, &fake_bin, &fake_gh_dir, &env);
+    assert!(landed.contains("merged backend"), "{landed}");
+    let merge: Value = serde_json::from_str(
+        &fs::read_to_string(fake_gh_dir.join("api-backend-merge.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(merge["sha"].as_str(), Some(recorded.as_str()));
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -1407,9 +1586,181 @@ fn land_update_merges_base_and_records_explicit_node() {
     assert!(log.contains("updated from base"));
     let show = knit(&workspace, ["show", "HEAD"]);
     assert!(show.contains("land.update"));
-    assert!(show.contains("Base branch update"));
+    assert!(show.contains("Merge commit"), "{show}");
+    assert!(!show.contains("Base branch update"), "{show}");
 
     fs::remove_dir_all(root).unwrap();
+}
+
+struct MovedBase {
+    root: PathBuf,
+    workspace: PathBuf,
+    feature: PathBuf,
+    fake_bin: PathBuf,
+    fake_gh_dir: PathBuf,
+    first_base: String,
+    moved_base: String,
+}
+
+/// A published one-repo bundle whose base gained a commit touching `base.txt`.
+fn published_bundle_with_moved_base() -> MovedBase {
+    let root = unique_temp_dir();
+    let (backend_remote, backend, backend_collaborator) = init_remote_repo(&root, "backend");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["bundle", "venue capacity"]);
+    knit(&workspace, ["bundle", "add", backend.to_str().unwrap()]);
+    let feature = workspace.join(".knit/worktrees/venue-capacity/backend");
+    append_line(&feature.join("app.txt"), "backend feature update");
+    knit(&workspace, ["commit", "--all", "-m", "Feature update"]);
+    let fake_gh_dir = root.join("fake-gh");
+    let fake_bin = root.join("fake-bin");
+    write_fake_gh(&fake_bin, &fake_gh_dir);
+    knit_with_fake_gh(
+        &workspace,
+        ["publish", "create", "--github", "--no-sync"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
+    let first_base = read_bundle(&workspace)["repos"][0]["baseSha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::write(backend_collaborator.join("base.txt"), "upstream change\n").unwrap();
+    git(&backend_collaborator, ["add", "base.txt"]);
+    git(&backend_collaborator, ["commit", "-m", "Upstream change"]);
+    git(&backend_collaborator, ["push", "origin", "main"]);
+    let moved_base = git(&backend_remote, ["rev-parse", "main"])
+        .trim()
+        .to_owned();
+    MovedBase {
+        root,
+        workspace,
+        feature,
+        fake_bin,
+        fake_gh_dir,
+        first_base,
+        moved_base,
+    }
+}
+
+#[test]
+fn land_update_records_the_merged_base_so_diff_shows_only_bundle_work() {
+    let f = published_bundle_with_moved_base();
+    knit_with_fake_gh(
+        &f.workspace,
+        ["land", "update"],
+        &f.fake_bin,
+        &f.fake_gh_dir,
+    );
+
+    let bundle = read_bundle(&f.workspace);
+    assert_eq!(bundle["repos"][0]["baseSha"].as_str(), Some(&*f.moved_base));
+    let latest = bundle["nodes"].as_array().unwrap().last().unwrap();
+    assert_eq!(latest["type"].as_str(), Some("land.update"));
+    let change = &latest["repoChanges"][0];
+    assert_eq!(change["baseBeforeSha"].as_str(), Some(&*f.first_base));
+    assert_eq!(change["baseAfterSha"].as_str(), Some(&*f.moved_base));
+
+    let stat = knit(&f.workspace, ["diff", "--stat"]);
+    assert!(stat.contains("app.txt"), "{stat}");
+    assert!(!stat.contains("base.txt"), "{stat}");
+
+    fs::remove_dir_all(f.root).unwrap();
+}
+
+#[test]
+fn land_update_repairs_a_stale_base_the_branch_already_contains() {
+    let f = published_bundle_with_moved_base();
+    knit_with_fake_gh(
+        &f.workspace,
+        ["land", "update"],
+        &f.fake_bin,
+        &f.fake_gh_dir,
+    );
+    let head = git(&f.feature, ["rev-parse", "HEAD"]).trim().to_owned();
+    // What a bundle updated by an older Knit looks like: merged, base never moved.
+    let path = f.workspace.join(".knit/bundles/venue-capacity.bundle.json");
+    let mut bundle = read_bundle(&f.workspace);
+    bundle["repos"][0]["baseSha"] = json!(f.first_base);
+    fs::write(&path, serde_json::to_vec_pretty(&bundle).unwrap()).unwrap();
+    assert!(knit(&f.workspace, ["diff", "--stat"]).contains("base.txt"));
+
+    let update = knit_with_fake_gh(
+        &f.workspace,
+        ["land", "update"],
+        &f.fake_bin,
+        &f.fake_gh_dir,
+    );
+    assert!(update.contains("already contains latest base"), "{update}");
+    assert!(!update.contains("local only"), "{update}");
+
+    let bundle = read_bundle(&f.workspace);
+    assert_eq!(bundle["repos"][0]["baseSha"].as_str(), Some(&*f.moved_base));
+    assert_eq!(bundle["repos"][0]["headSha"].as_str(), Some(&*head));
+    let change = &bundle["nodes"].as_array().unwrap().last().unwrap()["repoChanges"][0];
+    assert_eq!(change["baseBeforeSha"].as_str(), Some(&*f.first_base));
+    assert_eq!(change["baseAfterSha"].as_str(), Some(&*f.moved_base));
+    assert_eq!(change["commits"].as_array().unwrap().len(), 0);
+    let stat = knit(&f.workspace, ["diff", "--stat"]);
+    assert!(
+        stat.contains("app.txt") && !stat.contains("base.txt"),
+        "{stat}"
+    );
+
+    let again = knit_with_fake_gh(
+        &f.workspace,
+        ["land", "update"],
+        &f.fake_bin,
+        &f.fake_gh_dir,
+    );
+    assert!(
+        again.contains("No feature branches needed base updates."),
+        "{again}"
+    );
+
+    fs::remove_dir_all(f.root).unwrap();
+}
+
+#[test]
+fn sync_records_the_base_a_hand_merge_brought_in() {
+    let f = published_bundle_with_moved_base();
+    git(&f.feature, ["fetch", "origin"]);
+    git(&f.feature, ["merge", "--no-ff", "--no-edit", "origin/main"]);
+    knit(&f.workspace, ["sync"]);
+
+    let bundle = read_bundle(&f.workspace);
+    assert_eq!(bundle["repos"][0]["baseSha"].as_str(), Some(&*f.moved_base));
+    let stat = knit(&f.workspace, ["diff", "--stat"]);
+    assert!(
+        stat.contains("app.txt") && !stat.contains("base.txt"),
+        "{stat}"
+    );
+
+    fs::remove_dir_all(f.root).unwrap();
+}
+
+#[test]
+fn land_update_records_only_the_merge_commit_as_bundle_work() {
+    let f = published_bundle_with_moved_base();
+    knit_with_fake_gh(
+        &f.workspace,
+        ["land", "update"],
+        &f.fake_bin,
+        &f.fake_gh_dir,
+    );
+
+    let merge = git(&f.feature, ["rev-parse", "HEAD"]).trim().to_owned();
+    let bundle = read_bundle(&f.workspace);
+    let latest = bundle["nodes"].as_array().unwrap().last().unwrap();
+    assert_eq!(latest["type"].as_str(), Some("land.update"));
+    assert_eq!(latest["repoChanges"][0]["commits"], json!([merge]));
+
+    let log = knit(&f.workspace, ["log"]);
+    assert!(log.contains(&merge[..7]), "{log}");
+    assert!(!log.contains(&f.moved_base[..7]), "{log}");
+
+    fs::remove_dir_all(f.root).unwrap();
 }
 
 #[test]
@@ -3947,7 +4298,12 @@ fn land_update_repins_the_plan_it_prepared() {
     // `knit land update` moves the feature head on purpose. The documented
     // recovery is update-then-land, so the plan's own state check must not
     // turn that into a dead end.
-    knit_with_fake_gh(&workspace, ["land", "update"], &fake_bin, &fake_gh_dir);
+    knit_with_fake_gh(
+        &workspace,
+        ["land", "update", "--push"],
+        &fake_bin,
+        &fake_gh_dir,
+    );
     let applied = knit_with_fake_gh(&workspace, ["land", "apply"], &fake_bin, &fake_gh_dir);
     assert!(applied.contains("Feature landed"), "{applied}");
 

@@ -865,6 +865,9 @@ pub(super) struct RunRequest<'a> {
     pub(super) mode: RunMode,
     pub(super) flags: RunFlags,
     pub(super) local: Option<LocalRun<'a>>,
+    /// The command that writes a current plan when a fresh run's plan no
+    /// longer matches the bundle; runs that continue keep their plan.
+    pub(super) regenerate: Option<String>,
 }
 
 impl<'a> RunRequest<'a> {
@@ -908,6 +911,17 @@ pub fn apply(request: ArtifactApply<'_>) -> Result<()> {
         },
         flags: request.flags,
         local: None,
+        regenerate: (!request.resume).then(|| {
+            format!(
+                "knit land plan --from-artifact {}{} --out {} --force",
+                request.artifact.display(),
+                request
+                    .project_file
+                    .map(|p| format!(" --project-file {}", p.display()))
+                    .unwrap_or_default(),
+                request.plan.display()
+            )
+        }),
     })
 }
 
@@ -1285,6 +1299,36 @@ pub(crate) struct LocalApply<'a> {
     pub(crate) flags: RunFlags,
 }
 
+/// Refuses commits in the bundle's checkouts that Knit has not recorded: the
+/// plan does not describe them. A resumed run also allows the repositories
+/// whose landing gate moves them.
+pub(crate) fn refuse_unrecorded_commits(
+    active: &crate::store::ActiveBundle,
+    plan: &Value,
+    plan_path: &Path,
+    resuming: bool,
+) -> Result<()> {
+    let mut live = super::branch_checkout::live_sources(plan);
+    if resuming {
+        live.extend(super::gates::gated_repos(plan));
+    }
+    let unrecorded: Vec<String> = crate::tracking::detect_unrecorded_changes(active)?
+        .into_iter()
+        .map(|change| change.repo_id)
+        .filter(|repo| !live.contains(repo))
+        .collect();
+    if unrecorded.is_empty() {
+        return Ok(());
+    }
+    let bundle = &active.bundle.id;
+    bail!(
+        "{} {} commits Knit has not recorded, so the landing plan does not describe them and nothing was landed.\nNext: run, in this order, `knit --bundle {bundle} sync` to record them, `knit --bundle {bundle} push` to put them on the reviews, and `{}` to make a plan that includes them; then apply again.",
+        unrecorded.join(", "),
+        if unrecorded.len() == 1 { "has" } else { "have" },
+        super::freshness::regenerate_command(active, plan, plan_path)
+    )
+}
+
 pub(crate) fn local_apply(
     active: &mut crate::store::ActiveBundle,
     request: LocalApply<'_>,
@@ -1331,16 +1375,10 @@ pub(crate) fn local_apply(
         });
     let skip_checks = request.flags.skip_checks;
     if !request.recovering && !finalization_only {
+        refuse_unrecorded_commits(active, &plan, request.plan_path, request.run_path.is_some())?;
         let mut live = super::branch_checkout::live_sources(&plan);
         if request.run_path.is_some() {
             live.extend(super::gates::gated_repos(&plan));
-        }
-        let unrecorded: Vec<_> = crate::tracking::detect_unrecorded_changes(active)?
-            .into_iter()
-            .filter(|change| !live.contains(&change.repo_id))
-            .collect();
-        if !unrecorded.is_empty() {
-            bail!("worktree heads changed; run knit sync and regenerate the plan");
         }
         let checked: Vec<String> = active
             .bundle
@@ -1409,6 +1447,8 @@ pub(crate) fn local_apply(
         serde_json::to_value(&active.bundle)?,
     )?;
     let output = active.bundle_path.clone();
+    let regenerate = (mode == RunMode::Start)
+        .then(|| super::freshness::regenerate_command(active, &plan, request.plan_path));
     execute(RunRequest {
         plan_path: request.plan_path,
         plan: &plan,
@@ -1427,6 +1467,7 @@ pub(crate) fn local_apply(
             active,
             options: request.options,
         }),
+        regenerate,
     })
 }
 

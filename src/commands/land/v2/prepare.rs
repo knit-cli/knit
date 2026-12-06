@@ -47,7 +47,11 @@ pub(super) fn prepare(request: &RunRequest) -> Result<Prepared> {
     );
     check_reviewed_identity(request, &bundle, source, existing.as_ref())?;
     if validation["valid"] != true {
-        bail!("{}", validation["errors"]);
+        return Err(super::graph::invalid_plan(
+            &validation,
+            Some(request.plan_path),
+            request.regenerate.as_deref(),
+        ));
     }
     if plan["schemaVersion"] != "0.2" {
         bail!("exact-plan artifact execution requires v0.2");

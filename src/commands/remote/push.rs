@@ -671,7 +671,7 @@ pub(crate) fn push_active_bundle_to_remote(
     active: &mut ActiveBundle,
     force: PushForce,
 ) -> Result<()> {
-    push_active_bundle_to_remote_impl(remote_name, project, active, force, true, true)
+    push_active_bundle_to_remote_impl(remote_name, project, active, force, true, true, &[])
 }
 
 /// Handoff moves one bundle; it must not reshape an existing hosted project.
@@ -679,7 +679,7 @@ pub(crate) fn push_handoff_bundle_to_remote(
     remote_name: &str,
     active: &mut ActiveBundle,
 ) -> Result<()> {
-    push_active_bundle_to_remote_impl(remote_name, None, active, PushForce::No, false, true)
+    push_active_bundle_to_remote_impl(remote_name, None, active, PushForce::No, false, true, &[])
 }
 
 fn push_active_bundle_to_remote_impl(
@@ -689,6 +689,7 @@ fn push_active_bundle_to_remote_impl(
     force: PushForce,
     publish_project_shape: bool,
     history: bool,
+    pushed: &[String],
 ) -> Result<()> {
     // An open bundle's artifact must never reach a sync remote unless its
     // feature branches are on git origin: pushing a bundle means branches +
@@ -697,6 +698,7 @@ fn push_active_bundle_to_remote_impl(
         &active.root,
         &active.bundle,
         None,
+        pushed,
     )
     .context("feature branches not pushed; artifact not synced")?;
     for line in &branch_lines {
@@ -822,7 +824,7 @@ pub fn maybe_sync_bundle_to_remote(
     force: PushForce,
 ) -> Result<()> {
     let failures =
-        sync_bundle_to_remote_inner(active, remote_overrides, no_remote, force, true, true)?
+        sync_bundle_to_remote_inner(active, remote_overrides, no_remote, force, true, true, &[])?
             .failures;
     for (remote_name, error) in &failures {
         println!(
@@ -863,21 +865,30 @@ pub fn planned_sync_remote_names(remote_overrides: &[String], no_remote: bool) -
 /// the hosted copy every time — a workspace that opted out of sync-on-push
 /// would otherwise leave the bundle page every review links to silently
 /// stale. `--no-remote` stays the explicit opt-out for one invocation, and the
-/// note about `push_sync` only appears when a sync actually ran.
+/// note about `push_sync` only appears when a sync actually ran. `pushed`
+/// names the repositories whose feature branch this command already pushed.
 pub fn sync_bundle_to_remote_after_push(
     active: &mut ActiveBundle,
     remote_overrides: &[String],
     no_remote: bool,
     force: PushForce,
     history: bool,
+    pushed: &[String],
 ) -> Result<()> {
     let push_sync_off = remote_overrides.is_empty() && !no_remote && {
         effective_workspace_config()
             .map(|(_, config)| !config.push_sync)
             .unwrap_or(false)
     };
-    let report =
-        sync_bundle_to_remote_inner(active, remote_overrides, no_remote, force, history, false)?;
+    let report = sync_bundle_to_remote_inner(
+        active,
+        remote_overrides,
+        no_remote,
+        force,
+        history,
+        false,
+        pushed,
+    )?;
     if push_sync_off && report.synced > 0 {
         crate::human!(
             "{}",
@@ -914,6 +925,7 @@ fn sync_bundle_to_remote_inner(
     force: PushForce,
     history: bool,
     respect_push_sync: bool,
+    pushed: &[String],
 ) -> Result<SyncReport> {
     let mut report = SyncReport {
         synced: 0,
@@ -945,7 +957,15 @@ fn sync_bundle_to_remote_inner(
         if multiple {
             println!("{} {}", out::heading("Remote:"), out::repo(&remote_name));
         }
-        match push_active_bundle_to_remote_impl(&remote_name, None, active, force, true, history) {
+        match push_active_bundle_to_remote_impl(
+            &remote_name,
+            None,
+            active,
+            force,
+            true,
+            history,
+            pushed,
+        ) {
             Ok(()) => report.synced += 1,
             Err(error) => report.failures.push((remote_name, format!("{error:#}"))),
         }
@@ -1645,7 +1665,12 @@ pub fn push_all_bundles_to_remote(
         // Open bundles are gated on their feature branches being on git
         // origin; one that cannot satisfy that is warn-skipped so the rest of
         // the sweep continues. Terminal-state bundles sweep artifact-only.
-        match crate::commands::push::ensure_open_bundle_branches_on_origin(&root, &bundle, heads) {
+        match crate::commands::push::ensure_open_bundle_branches_on_origin(
+            &root,
+            &bundle,
+            heads,
+            &[],
+        ) {
             Ok(lines) => {
                 for line in lines {
                     println!("{line}");

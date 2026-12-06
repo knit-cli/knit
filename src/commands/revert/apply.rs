@@ -645,41 +645,34 @@ fn preflight_provider_revert(
 
 fn apply_operation(worktree: &Path, repo_id: &str, operation: &RevertOperation) -> Result<()> {
     let sha = operation_sha(operation)?;
-    match operation.kind {
-        RevertOpKind::Revert => git_output(
-            worktree,
-            [
-                OsString::from("revert"),
-                OsString::from("--no-commit"),
-                OsString::from(sha),
-            ],
-        )
-        .with_context(|| {
-            format!(
-                "{repo_id}: failed to revert {}. Resolve the git state manually before retrying.",
-                short_sha(sha)
-            )
-        })?,
-        RevertOpKind::CherryPick => git_output(
-            worktree,
-            [
-                OsString::from("cherry-pick"),
-                OsString::from("--no-commit"),
-                OsString::from(sha),
-            ],
-        )
-        .with_context(|| {
-            format!(
-                "{repo_id}: failed to cherry-pick {}. Resolve the git state manually before retrying.",
-                short_sha(sha)
-            )
-        })?,
+    let verb = match operation.kind {
+        RevertOpKind::Revert => "revert",
+        RevertOpKind::CherryPick => "cherry-pick",
         RevertOpKind::PrRevert => {
             bail!("{repo_id}: provider PR reverts are not applied as local git operations.")
         }
     };
-
+    let mut args = vec![verb, "--no-commit"];
+    args.extend(mainline_args(worktree, sha)?);
+    args.push(sha);
+    git_output(worktree, args).with_context(|| {
+        format!(
+            "{repo_id}: failed to {verb} {}. Resolve the git state manually before retrying.",
+            short_sha(sha)
+        )
+    })?;
     Ok(())
+}
+
+/// The `-m` arguments `git revert` and `git cherry-pick` need for `sha`.
+pub(crate) fn mainline_args(dir: &Path, sha: &str) -> Result<&'static [&'static str]> {
+    // A merge of the base into the branch is undone or replayed relative to
+    // the branch's own first parent: what the merge brought in.
+    if super::fallback::parents(dir, sha)?.len() > 1 {
+        Ok(&["-m", "1"])
+    } else {
+        Ok(&[])
+    }
 }
 
 fn operation_sha(operation: &RevertOperation) -> Result<&str> {

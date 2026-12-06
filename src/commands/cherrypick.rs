@@ -1,4 +1,5 @@
 use crate::checkout::{checkout_dir, ensure_mutable_checkouts};
+use crate::commands::revert::mainline_args;
 use crate::git::{git_output, git_output_optional, rev_parse};
 use crate::ids::short_sha;
 use crate::model::{BundleNode, ChangeGroup, CommitRef, RepoEntry};
@@ -385,6 +386,7 @@ enum PickOutcome {
 
 fn cherry_pick_one(repo_id: &str, cwd: &Path, sha: &str) -> Result<PickOutcome> {
     let mut args = vec![OsString::from("cherry-pick")];
+    args.extend(mainline_args(cwd, sha)?.iter().map(OsString::from));
     args.push(OsString::from(sha));
     match git_output(cwd, args) {
         Ok(_) => Ok(PickOutcome::Picked),

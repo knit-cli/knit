@@ -6,7 +6,7 @@ use crate::commands::remote::{
     prepare_remote_pull, pull_bundle_remote_state, pull_remote_state, RemoteBundleOutcome,
     RemotePullContext,
 };
-use crate::git::{current_branch, git_output, rev_parse};
+use crate::git::{contained_base, current_branch, git_output, is_ancestor, rev_parse};
 use crate::ids::short_sha;
 use crate::model::{ChangeGroup, ProjectRepoEntry, RepoEntry};
 use crate::output as out;
@@ -47,27 +47,24 @@ pub fn pull_repos(
                 feature,
                 repo_index: *index,
                 repo_id: repo.id.clone(),
-                cwd,
-                explicit: if crate::contribution::configured(repo) {
+                explicit: if feature {
                     Some((
-                        if feature {
-                            crate::contribution::source(repo)
-                        } else {
-                            crate::contribution::destination(repo)
-                        }
-                        .context("missing contribution remote")?
-                        .into(),
-                        if feature {
-                            repo.feature_branch
-                                .clone()
-                                .context("missing feature branch")?
-                        } else {
-                            repo.base_branch.clone()
-                        },
+                        feature_remote(repo, &cwd)?,
+                        repo.feature_branch
+                            .clone()
+                            .context("missing feature branch")?,
+                    ))
+                } else if crate::contribution::configured(repo) {
+                    Some((
+                        crate::contribution::destination(repo)
+                            .context("missing contribution remote")?
+                            .into(),
+                        repo.base_branch.clone(),
                     ))
                 } else {
                     None
                 },
+                cwd,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -75,12 +72,15 @@ pub fn pull_repos(
     preflight_clean(&targets, force)?;
 
     let mut failures = Vec::new();
-    let results = crate::parallel::fan_out(
+    crate::parallel::fan_out(
         &targets,
         crate::parallel::git_jobs()?,
         |target| target.repo_id.clone(),
         |target| run_pull_target(target, rebase),
         |target, result| match result {
+            Ok(PullOutcome {
+                note: Some(note), ..
+            }) => println!("{}: {note}", out::repo(&target.repo_id)),
             Ok(outcome) => print_pull_summary(&target.repo_id, &outcome.before, &outcome.after),
             Err(error) => {
                 println!(
@@ -93,19 +93,16 @@ pub fn pull_repos(
         },
     );
 
-    let mut bundle_changed = false;
-    for outcome in results.into_iter().flatten() {
-        if !feature {
-            let repo = &mut active.bundle.repos[outcome.repo_index];
-            if repo.base_sha.as_deref() != Some(outcome.after.as_str()) {
-                repo.base_sha = Some(outcome.after);
-                bundle_changed = true;
-            }
-        }
-    }
-
     if !failures.is_empty() {
         bail!("pull failed:\n{}", failures.join("\n"));
+    }
+
+    let mut bundle_changed = false;
+    for target in &targets {
+        if let Some(base) = repaired_base(&active, &active.bundle.repos[target.repo_index])? {
+            active.bundle.repos[target.repo_index].base_sha = Some(base);
+            bundle_changed = true;
+        }
     }
 
     if feature {
@@ -117,7 +114,7 @@ pub fn pull_repos(
         for change in &changes {
             println!("{}: {}", out::repo(&change.repo_id), sync_note(change));
         }
-        bundle_changed = !changes.is_empty();
+        bundle_changed |= !changes.is_empty();
     }
 
     if bundle_changed {
@@ -126,6 +123,19 @@ pub fn pull_repos(
     }
 
     Ok(())
+}
+
+/// The base to store when the recorded one is a commit the feature branch lacks.
+fn repaired_base(active: &ActiveBundle, repo: &RepoEntry) -> Result<Option<String>> {
+    let (Some(recorded), Some(checkout)) = (repo.base_sha.as_deref(), checkout_dir(active, repo))
+    else {
+        return Ok(None);
+    };
+    if current_branch(&checkout).ok().flatten().as_deref() != repo.feature_branch.as_deref() {
+        return Ok(None);
+    }
+    let base = contained_base(&checkout, recorded, "HEAD")?;
+    Ok((base != recorded).then_some(base))
 }
 
 struct PullTarget {
@@ -137,15 +147,65 @@ struct PullTarget {
 }
 
 struct PullOutcome {
-    repo_index: usize,
     before: String,
     after: String,
+    note: Option<String>,
+}
+
+/// The remote `knit push` sends the feature branch to: the recorded or
+/// discovered fork, or `origin`.
+fn feature_remote(repo: &RepoEntry, cwd: &Path) -> Result<String> {
+    let mut repo = repo.clone();
+    crate::contribution::discover(cwd, &mut repo)?;
+    Ok(if crate::contribution::configured(&repo) {
+        crate::contribution::source(&repo)
+            .context("missing contribution remote")?
+            .to_owned()
+    } else {
+        "origin".to_owned()
+    })
+}
+
+/// Names the remote and branch to `git pull`, so the feature branch needs no
+/// upstream configuration.
+fn pull_feature(target: &PullTarget, remote: &str, branch: &str, rebase: bool) -> Result<bool> {
+    let cwd = &target.cwd;
+    let Some(tip) = crate::git::remote_ref_sha(cwd, remote, &format!("refs/heads/{branch}"))?
+    else {
+        return Ok(false);
+    };
+    let mode = if rebase { "--rebase" } else { "--ff-only" };
+    if let Err(error) = git_output(cwd, ["pull", mode, remote, branch]) {
+        if !rebase
+            && crate::git::commit_exists(cwd, &tip)
+            && !is_ancestor(cwd, "HEAD", &tip)
+            && !is_ancestor(cwd, &tip, "HEAD")
+        {
+            bail!(
+                "{}: {branch} has commits that are not on {remote}, and {remote} has commits that are not here. Run `knit pull --feature --rebase {}`.",
+                target.repo_id,
+                target.repo_id
+            );
+        }
+        return Err(error);
+    }
+    // A fork is addressed by URL; record its tip for later lease checks.
+    if remote != "origin" {
+        let fetched = rev_parse(cwd, "FETCH_HEAD")?;
+        crate::contribution::record_source_observation(cwd, remote, branch, &fetched)?;
+    }
+    Ok(true)
 }
 
 fn run_pull_target(target: &PullTarget, rebase: bool) -> Result<PullOutcome> {
     let before = rev_parse(&target.cwd, "HEAD")
         .with_context(|| format!("{}: failed to read HEAD before pull", target.repo_id))?;
-    if let Some((remote, branch)) = &target.explicit {
+    let mut note = None;
+    if let (true, Some((remote, branch))) = (target.feature, &target.explicit) {
+        if !pull_feature(target, remote, branch, rebase)? {
+            note = Some(format!("{branch} is not on {remote} yet; nothing to pull."));
+        }
+    } else if let Some((remote, branch)) = &target.explicit {
         git_output(
             &target.cwd,
             [
@@ -155,10 +215,6 @@ fn run_pull_target(target: &PullTarget, rebase: bool) -> Result<PullOutcome> {
                 branch,
             ],
         )?;
-        if target.feature {
-            let fetched = rev_parse(&target.cwd, "FETCH_HEAD")?;
-            crate::contribution::record_source_observation(&target.cwd, remote, branch, &fetched)?;
-        }
     } else {
         run_pull(&target.cwd, rebase)
             .with_context(|| format!("{}: git pull failed", target.repo_id))?;
@@ -166,9 +222,9 @@ fn run_pull_target(target: &PullTarget, rebase: bool) -> Result<PullOutcome> {
     let after = rev_parse(&target.cwd, "HEAD")
         .with_context(|| format!("{}: failed to read HEAD after pull", target.repo_id))?;
     Ok(PullOutcome {
-        repo_index: target.repo_index,
         before,
         after,
+        note,
     })
 }
 

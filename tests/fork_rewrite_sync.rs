@@ -887,3 +887,67 @@ fn manual_fork_rebase_ignores_feature_work_in_fallback_base_refs() {
     f.run(&["bundle", "validate"]);
     fs::remove_dir_all(f.root).unwrap();
 }
+
+/// Rewrites of commits this checkout pushed to its fork still force-push: an
+/// amend made with git, then a squash and a rebase made with Knit.
+#[test]
+fn fork_amend_squash_and_rebase_can_be_force_pushed() {
+    let f = Fixture::new();
+    f.run(&["push"]);
+    let fork_head = || git(&f.fork, ["rev-parse", BRANCH]);
+    let local_head = || git(&f.checkout, ["rev-parse", "HEAD"]);
+
+    git(
+        &f.checkout,
+        ["commit", "--amend", "-m", "First change, amended"],
+    );
+    f.run(&["push", "--force-with-lease"]);
+    assert_eq!(fork_head(), local_head());
+
+    append_line(&f.checkout.join("app.txt"), "second change");
+    f.run(&["commit", "--all", "-m", "Second change"]);
+    f.run(&["push"]);
+    f.run(&["squash", "-m", "Both changes"]);
+    f.run(&["push", "--force-with-lease"]);
+    assert_eq!(fork_head(), local_head());
+
+    let writer = f.root.join("target-writer");
+    git(
+        &f.root,
+        [
+            "clone",
+            f.upstream.to_str().unwrap(),
+            writer.to_str().unwrap(),
+        ],
+    );
+    configure_git_user(&writer);
+    fs::write(writer.join("target.txt"), "target content\n").unwrap();
+    git(&writer, ["add", "."]);
+    git(&writer, ["commit", "-m", "Advance target base"]);
+    git(&writer, ["push", "origin", "main"]);
+    f.run(&["rebase"]);
+    f.run(&["push", "--force-with-lease"]);
+    assert_eq!(fork_head(), local_head());
+    assert!(f.checkout.join("target.txt").exists());
+    fs::remove_dir_all(f.root).unwrap();
+}
+
+#[test]
+fn prune_sees_fork_work_merged_upstream_without_a_recorded_review() {
+    let f = Fixture::new();
+    f.run(&["push"]);
+    f.run(&["fetch", "--mode", "git"]);
+    let unmerged = f.run(&["bundle", "prune", "--no-refresh"]);
+    assert!(!unmerged.contains("Dead bundle candidates"), "{unmerged}");
+
+    let upstream = f.upstream.to_str().unwrap();
+    git(
+        &f.checkout,
+        ["push", "-q", upstream, "HEAD:refs/heads/main"],
+    );
+    f.run(&["fetch", "--mode", "git"]);
+    let merged = f.run(&["bundle", "prune", "--no-refresh"]);
+    assert!(merged.contains("Dead bundle candidates"), "{merged}");
+    assert!(merged.contains("rewrite"), "{merged}");
+    fs::remove_dir_all(f.root).unwrap();
+}

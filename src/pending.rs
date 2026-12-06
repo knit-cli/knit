@@ -1,5 +1,5 @@
 //! Shared, conservative pending-work detection.
-use crate::git::{git_output, is_git_worktree, ref_exists, resolve_base_ref};
+use crate::git::{git_output, is_git_worktree, ref_exists};
 use crate::model::RepoEntry;
 use anyhow::{Context, Result};
 use std::{fs, path::Path};
@@ -43,16 +43,21 @@ pub(crate) fn feature_branch_unmerged_commits(repo: &RepoEntry) -> Result<bool> 
     if !repo_root.exists() {
         return Ok(false);
     }
-    let base_ref = if crate::contribution::configured(repo) {
-        repo.base_sha
-            .clone()
-            .unwrap_or(crate::contribution::role_ref(
-                repo,
-                &repo.base_branch,
-                false,
-            )?)
+    let base_refs = if crate::contribution::configured(repo) {
+        // The fork's own branches may carry feature work; only the cached
+        // upstream branch says what was merged there.
+        let upstream = crate::contribution::role_ref(repo, &repo.base_branch, false)?;
+        match repo.base_sha.clone() {
+            Some(base) if !ref_exists(repo_root, &upstream) => vec![base],
+            _ => vec![upstream],
+        }
     } else {
-        resolve_base_ref(repo_root, &repo.base_branch)
+        // Work merged upstream is merged even before `knit pull --base`
+        // moves the local base branch.
+        vec![
+            repo.base_branch.clone(),
+            format!("origin/{}", repo.base_branch),
+        ]
     };
     let remote_ref = if crate::contribution::configured(repo) {
         crate::contribution::role_ref(repo, branch, true)?
@@ -63,9 +68,20 @@ pub(crate) fn feature_branch_unmerged_commits(repo: &RepoEntry) -> Result<bool> 
         if !ref_exists(repo_root, &candidate) {
             continue;
         }
-        let range = format!("{base_ref}..{candidate}");
-        let count = git_output(repo_root, ["rev-list", "--count", &range])
-            .with_context(|| format!("failed to count commits in {range}"))?;
+        let mut args = vec![
+            "rev-list".to_string(),
+            "--count".to_string(),
+            "--ignore-missing".to_string(),
+            candidate.clone(),
+        ];
+        args.extend(base_refs.iter().map(|base| format!("^{base}")));
+        args.push("--".to_string());
+        let count = git_output(repo_root, &args).with_context(|| {
+            format!(
+                "failed to count commits in {candidate} that are not in {}",
+                base_refs.join(" or ")
+            )
+        })?;
         if count.trim() != "0" {
             return Ok(true);
         }

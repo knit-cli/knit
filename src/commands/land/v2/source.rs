@@ -148,8 +148,8 @@ pub fn source(
     let result = super::graph::validation(&plan, None, None);
     if result["valid"] != true {
         bail!(
-            "authored plan is invalid with this integration source: {}",
-            result["errors"]
+            "The integration source would make the plan invalid.\n{}",
+            super::graph::invalid_plan(&result, Some(&absolute_out), None)
         );
     }
     if let Some(parent) = absolute_out.parent() {

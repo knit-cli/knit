@@ -629,6 +629,13 @@ fn tampered_embedded_plan_keeps_its_bundle_history_local() {
             "{output}"
         );
         assert!(output.contains(reason), "{reason}: {output}");
+        if reason == "Invalid historical landing source" {
+            assert!(
+                output.contains("Invalid historical landing source: The landing run's plan "),
+                "{output}"
+            );
+            assert!(!output.contains("[\""), "{output}");
+        }
         let state = server.state.lock().unwrap().clone();
         assert!(
             state["runs"].as_array().unwrap().is_empty(),
@@ -640,6 +647,34 @@ fn tampered_embedded_plan_keeps_its_bundle_history_local() {
         );
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn a_stale_plan_kept_local_says_whether_its_edits_must_be_made_again() {
+    let _execution = EXECUTION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::new();
+    let root = unique_temp_dir();
+    let (a, b, _, _) = offline_history(&root, &server);
+    let bundle_file = root.join(".knit/bundles/demo.bundle.json");
+    let mut bundle: Value = serde_json::from_slice(&fs::read(&bundle_file).unwrap()).unwrap();
+    bundle["repos"][0]["headSha"] = json!("c".repeat(40));
+    write(&bundle_file, &bundle);
+    let plan_file = root.join(".knit/land-plans/demo.land.json");
+
+    write(&plan_file, &b);
+    let output = knit(&root, ["sync", "push", "--plans", "--remote", "hosted"]);
+    assert!(
+        output.contains("Landing plan not synced: demo: the bundle changed after the plan was generated. Regenerate it with `knit --bundle demo land plan --force`, then make the plan's edits again."),
+        "{output}"
+    );
+
+    write(&plan_file, &a);
+    let output = knit(&root, ["sync", "push", "--plans", "--remote", "hosted"]);
+    assert!(
+        output.contains("Landing plan not synced: demo: the bundle changed after the plan was generated. Regenerate it with `knit --bundle demo land plan --force`."),
+        "{output}"
+    );
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -806,6 +841,7 @@ fn missing_historical_project_refuses_before_any_request_and_an_invalid_one_stay
                 "{output}"
             );
             assert!(output.contains("project snapshot"), "{output}");
+            assert!(!output.contains("[\""), "{output}");
             assert!(server.state.lock().unwrap()["runs"]
                 .as_array()
                 .unwrap()
@@ -1257,7 +1293,18 @@ fn a_regenerated_plan_continues_the_run_that_holds_its_landing_lock() {
     } = failed_unsynced_landing(json!([
         "sh",
         "-c",
-        "test -f \"$KNIT_ROOT/crashed\" || { touch \"$KNIT_ROOT/crashed\"; kill -9 $PPID; }"
+        // Knit records the step's process group only after spawning it; a
+        // crash before that leaves a lock no landing may take over.
+        r#"test -f "$KNIT_ROOT/crashed" && exit 0
+touch "$KNIT_ROOT/crashed"
+owner="$KNIT_HOME/landing-ownership/owner-$(printf %x "$PPID")-"
+tries=0
+until grep -qs '"groups":\[[0-9]' "$owner"*.json; do
+  tries=$((tries + 1))
+  [ "$tries" -lt 3000 ] || exit 1
+  sleep 0.01
+done
+kill -9 "$PPID""#
     ]));
     assert_eq!(
         fs::read_dir(workspace.join(".knit/landing-ownership"))

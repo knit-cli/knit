@@ -455,6 +455,20 @@
       "type": "string",
       "pattern": "^[0-9a-f]{64}$"
     },
+    "projectShape": {
+      "type": "object",
+      "description": "What projectFingerprint covers: the project id, its landing configuration, and each repository's id, remotes and base branch. A stale fingerprint names what changed from it.",
+      "properties": {
+        "id": {},
+        "landing": {},
+        "repos": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    },
     "maxParallel": {
       "type": "integer",
       "minimum": 1,

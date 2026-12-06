@@ -4,55 +4,160 @@ use common::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[test]
-fn pull_updates_original_base_checkout_and_bundle_base_sha() {
+struct BehindBundle {
+    root: PathBuf,
+    workspace: PathBuf,
+    backend: PathBuf,
+    feature: PathBuf,
+    collaborator: PathBuf,
+    first_base: String,
+}
+
+/// A one-repo bundle with two commits on `app.txt` whose base then gained a
+/// commit adding `base.txt` that the feature branch does not contain.
+fn bundle_behind_its_base() -> BehindBundle {
     let root = unique_temp_dir();
     let (_remote, backend, collaborator) = init_remote_repo(&root, "backend");
     let workspace = root.join("workspace");
     fs::create_dir_all(&workspace).unwrap();
-
     knit(&workspace, ["bundle", "venue capacity"]);
     knit(&workspace, ["bundle", "add", backend.to_str().unwrap()]);
-    let feature_head_before = git(
-        &workspace.join(".knit/worktrees/venue-capacity/backend"),
-        ["rev-parse", "HEAD"],
-    );
+    let feature = workspace.join(".knit/worktrees/venue-capacity/backend");
+    append_line(&feature.join("app.txt"), "first feature step");
+    knit(&workspace, ["commit", "--all", "-m", "First feature step"]);
+    append_line(&feature.join("app.txt"), "second feature step");
+    knit(&workspace, ["commit", "--all", "-m", "Second feature step"]);
+    let first_base = read_bundle(&workspace)["repos"][0]["baseSha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
-    append_line(&collaborator.join("app.txt"), "remote base update");
-    git(&collaborator, ["add", "app.txt"]);
-    git(&collaborator, ["commit", "-m", "Remote base update"]);
+    fs::write(collaborator.join("base.txt"), "upstream change\n").unwrap();
+    git(&collaborator, ["add", "base.txt"]);
+    git(&collaborator, ["commit", "-m", "Upstream change"]);
     git(&collaborator, ["push", "origin", "main"]);
-    let remote_sha = git(&collaborator, ["rev-parse", "HEAD"]);
+    BehindBundle {
+        root,
+        workspace,
+        backend,
+        feature,
+        collaborator,
+        first_base,
+    }
+}
 
-    let pull = knit(&workspace, ["pull", "backend"]);
+fn set_recorded_base(workspace: &Path, sha: &str) {
+    let path = workspace.join(".knit/bundles/venue-capacity.bundle.json");
+    let mut bundle = read_bundle(workspace);
+    bundle["repos"][0]["baseSha"] = serde_json::json!(sha);
+    fs::write(&path, serde_json::to_vec_pretty(&bundle).unwrap()).unwrap();
+}
+
+fn assert_diff_shows_only_bundle_work(workspace: &Path) {
+    let stat = knit(workspace, ["diff", "--stat"]);
+    assert!(
+        stat.contains("app.txt") && !stat.contains("base.txt"),
+        "{stat}"
+    );
+}
+
+#[test]
+fn pull_updates_the_base_checkout_and_keeps_the_base_the_branch_contains() {
+    let f = bundle_behind_its_base();
+    let feature_head_before = git(&f.feature, ["rev-parse", "HEAD"]);
+    let remote_sha = git(&f.collaborator, ["rev-parse", "HEAD"]);
+
+    let pull = knit(&f.workspace, ["pull", "backend"]);
     assert!(pull.contains("backend"));
     assert!(pull.contains(&remote_sha[..7]));
-    assert_eq!(git(&backend, ["rev-parse", "HEAD"]), remote_sha);
-
-    let bundle = read_bundle(&workspace);
+    assert_eq!(git(&f.backend, ["rev-parse", "HEAD"]), remote_sha);
     assert_eq!(
-        bundle["repos"][0]["baseSha"].as_str(),
-        Some(remote_sha.trim())
+        read_bundle(&f.workspace)["repos"][0]["baseSha"].as_str(),
+        Some(&*f.first_base)
     );
-    assert_eq!(
-        git(
-            &workspace.join(".knit/worktrees/venue-capacity/backend"),
-            ["rev-parse", "HEAD"],
-        ),
-        feature_head_before
+    assert_eq!(git(&f.feature, ["rev-parse", "HEAD"]), feature_head_before);
+
+    assert_diff_shows_only_bundle_work(&f.workspace);
+    knit(&f.workspace, ["squash", "-m", "Venue capacity"]);
+    let range = format!("{}..HEAD", f.first_base);
+    assert_eq!(git(&f.feature, ["rev-list", "--count", &range]).trim(), "1");
+
+    append_line(&f.collaborator.join("app.txt"), "second remote base update");
+    git(&f.collaborator, ["add", "app.txt"]);
+    git(
+        &f.collaborator,
+        ["commit", "-m", "Second remote base update"],
     );
+    git(&f.collaborator, ["push", "origin", "main"]);
+    append_line(&f.backend.join("app.txt"), "local dirty base checkout");
 
-    append_line(&collaborator.join("app.txt"), "second remote base update");
-    git(&collaborator, ["add", "app.txt"]);
-    git(&collaborator, ["commit", "-m", "Second remote base update"]);
-    git(&collaborator, ["push", "origin", "main"]);
-    append_line(&backend.join("app.txt"), "local dirty base checkout");
-
-    let dirty_pull = knit_fails(&workspace, ["pull", "backend"]);
+    let dirty_pull = knit_fails(&f.workspace, ["pull", "backend"]);
     assert!(dirty_pull.contains("Refusing to pull with uncommitted changes"));
     assert!(dirty_pull.contains("backend"));
 
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(f.root).unwrap();
+}
+
+#[test]
+fn a_recorded_base_the_branch_lacks_falls_back_to_the_fork_point_and_is_repaired() {
+    let f = bundle_behind_its_base();
+    git(&f.backend, ["pull", "--ff-only"]);
+    let pulled = git(&f.backend, ["rev-parse", "HEAD"]).trim().to_owned();
+    // What an older Knit wrote after `knit pull` inside the bundle.
+    set_recorded_base(&f.workspace, &pulled);
+
+    assert_diff_shows_only_bundle_work(&f.workspace);
+    knit(&f.workspace, ["squash", "-m", "Venue capacity"]);
+    assert_eq!(
+        read_bundle(&f.workspace)["repos"][0]["baseSha"].as_str(),
+        Some(&*f.first_base)
+    );
+    let range = format!("{}..HEAD", f.first_base);
+    assert_eq!(git(&f.feature, ["rev-list", "--count", &range]).trim(), "1");
+
+    set_recorded_base(&f.workspace, &pulled);
+    knit(&f.workspace, ["pull", "backend"]);
+    assert_eq!(
+        read_bundle(&f.workspace)["repos"][0]["baseSha"].as_str(),
+        Some(&*f.first_base)
+    );
+
+    fs::remove_dir_all(f.root).unwrap();
+}
+
+#[test]
+fn sync_repairs_a_recorded_base_the_branch_lacks() {
+    let f = bundle_behind_its_base();
+    let upstream = git(&f.collaborator, ["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+    append_line(&f.collaborator.join("app.txt"), "second upstream change");
+    git(&f.collaborator, ["commit", "-am", "Second upstream change"]);
+    git(&f.collaborator, ["push", "origin", "main"]);
+    git(&f.backend, ["pull", "--ff-only"]);
+    let pulled = git(&f.backend, ["rev-parse", "HEAD"]).trim().to_owned();
+
+    // An outside commit on top of a base an older Knit recorded after `knit pull`.
+    set_recorded_base(&f.workspace, &pulled);
+    append_line(&f.feature.join("app.txt"), "third feature step");
+    git(&f.feature, ["commit", "-am", "Third feature step"]);
+    knit(&f.workspace, ["sync"]);
+    assert_eq!(
+        read_bundle(&f.workspace)["repos"][0]["baseSha"].as_str(),
+        Some(&*f.first_base)
+    );
+
+    // A hand merge of an older base commit than the one recorded.
+    set_recorded_base(&f.workspace, &pulled);
+    git(&f.feature, ["merge", "--no-ff", "--no-edit", &upstream]);
+    knit(&f.workspace, ["sync"]);
+    let bundle = read_bundle(&f.workspace);
+    assert_eq!(bundle["repos"][0]["baseSha"].as_str(), Some(&*upstream));
+    let change = &bundle["nodes"].as_array().unwrap().last().unwrap()["repoChanges"][0];
+    assert_eq!(change["baseAfterSha"].as_str(), Some(&*upstream));
+    assert_diff_shows_only_bundle_work(&f.workspace);
+
+    fs::remove_dir_all(f.root).unwrap();
 }
 
 #[test]
@@ -5717,6 +5822,88 @@ fn a_bundle_pull_fetches_the_other_branches_when_origin_lost_one() {
         git(&backend, ["rev-parse", "HEAD"]),
         "{output}"
     );
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A collaborator clone checks out the bundle's feature branch, commits on it
+/// and pushes; returns the pushed commit.
+fn push_feature_commit_from(collaborator: &Path, branch: &str, line: &str) -> String {
+    git(collaborator, ["fetch", "origin"]);
+    git(
+        collaborator,
+        ["checkout", "-B", branch, &format!("origin/{branch}")],
+    );
+    append_line(&collaborator.join("app.txt"), line);
+    git(collaborator, ["commit", "--all", "-m", line]);
+    git(collaborator, ["push", "origin", branch]);
+    git(collaborator, ["rev-parse", "HEAD"]).trim().to_string()
+}
+
+#[test]
+fn pull_feature_needs_no_upstream_on_the_feature_branch() {
+    let root = unique_temp_dir();
+    let (_remote, backend, collaborator) = init_remote_repo(&root, "backend");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["bundle", "venue capacity"]);
+    knit(&workspace, ["bundle", "add", backend.to_str().unwrap()]);
+    let feature = workspace.join(".knit/worktrees/venue-capacity/backend");
+    append_line(&feature.join("app.txt"), "local change");
+    knit(&workspace, ["commit", "--all", "-m", "Local change"]);
+    knit(&workspace, ["push"]);
+    assert!(!git_success(
+        &feature,
+        ["config", "branch.knit/venue-capacity.remote"]
+    ));
+
+    let pushed = push_feature_commit_from(&collaborator, "knit/venue-capacity", "from elsewhere");
+    let pull = knit(&workspace, ["pull", "--feature", "backend"]);
+    assert!(pull.contains(&pushed[..7]), "{pull}");
+    assert_eq!(git(&feature, ["rev-parse", "HEAD"]).trim(), pushed);
+
+    fs::write(feature.join("other.txt"), "local follow-up\n").unwrap();
+    git(&feature, ["add", "other.txt"]);
+    git(&feature, ["commit", "-m", "Local follow-up"]);
+    let pushed = push_feature_commit_from(
+        &collaborator,
+        "knit/venue-capacity",
+        "second from elsewhere",
+    );
+    knit(&workspace, ["pull", "--feature", "--rebase", "backend"]);
+    assert_eq!(git(&feature, ["rev-parse", "HEAD~1"]).trim(), pushed);
+    assert_eq!(
+        git(&feature, ["log", "-1", "--format=%s"]).trim(),
+        "Local follow-up"
+    );
+
+    push_feature_commit_from(&collaborator, "knit/venue-capacity", "third from elsewhere");
+    let diverged = knit_fails(&workspace, ["pull", "--feature", "backend"]);
+    assert!(
+        diverged.contains("Run `knit pull --feature --rebase backend`."),
+        "{diverged}"
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn pull_feature_reports_a_branch_that_is_not_on_the_remote_yet() {
+    let root = unique_temp_dir();
+    let (_remote, backend, _collaborator) = init_remote_repo(&root, "backend");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["bundle", "venue capacity"]);
+    knit(&workspace, ["bundle", "add", backend.to_str().unwrap()]);
+    let feature = workspace.join(".knit/worktrees/venue-capacity/backend");
+    let head = git(&feature, ["rev-parse", "HEAD"]);
+
+    let pull = knit(&workspace, ["pull", "--feature", "backend"]);
+    assert!(
+        pull.contains("backend: knit/venue-capacity is not on origin yet; nothing to pull."),
+        "{pull}"
+    );
+    assert_eq!(git(&feature, ["rev-parse", "HEAD"]), head);
 
     fs::remove_dir_all(root).unwrap();
 }

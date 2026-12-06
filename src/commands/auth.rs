@@ -5,7 +5,7 @@ use crate::model::{KnitProject, ProjectAuthGroup, ProjectRepoEntry};
 use anyhow::{bail, Context, Result};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::path::Path;
 
 /// `knit auth` with no subcommand is the primary credential flow. `None`
@@ -780,7 +780,7 @@ fn require_terminal() -> Result<()> {
 
 fn prompt(message: &str) -> Result<String> {
     print!("{message}");
-    io::stdout().flush()?;
+    crate::output::flush(crate::output::Stream::Out);
     let mut input = String::new();
     if io::stdin().read_line(&mut input)? == 0 {
         bail!("Setup cancelled: input closed.");
@@ -1763,11 +1763,13 @@ fn status_project_with(
                 Some(group) => {
                     failed = true;
                     format!(
-                        "existing Git/forge authentication; auth group `{}` has no credential linked",
+                        "no saved credential; auth group `{}` has no credential linked",
                         group.id
                     )
                 }
-                None => "existing Git/forge authentication".into(),
+                None => {
+                    "no saved credential; uses your own Git and forge CLI logins (unchecked)".into()
+                }
             },
             Some(auth::Decision::Refused {
                 reason: auth::Refusal::Ambiguous,

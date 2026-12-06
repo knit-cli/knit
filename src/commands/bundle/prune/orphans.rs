@@ -339,6 +339,7 @@ mod tests {
                 head_branch: format!("knit/feature-{index}"),
                 state: (*state).to_string(),
                 title: None,
+                head_sha: None,
                 author: None,
                 applied: None,
                 gates: None,

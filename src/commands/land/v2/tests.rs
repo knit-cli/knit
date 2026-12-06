@@ -203,11 +203,12 @@ fn portable_fingerprints_ignore_localization_but_detect_recipe_and_head_changes(
 #[test]
 fn a_project_with_repositories_the_plan_never_saw_does_not_make_the_plan_stale() {
     let mut f = Fixture::new();
-    let project = json!({"id":"synthetic","landing":{"deployments":[]},"repos":[{"id":"service","baseBranch":"main"}]});
+    let project = json!({"id":"synthetic","landing":{"deployments":[]},"repos":[{"id":"service","baseBranch":"main"},{"id":"docs","baseBranch":"main"}]});
     f.plan["onFailure"] = json!("stop");
     f.plan["steps"] = json!([{"id":"build","type":"run","repoId":"service","command":["true"],"effect":"read_only","recovery":{"mode":"none"}}]);
-    f.plan["recipeRepos"] = json!(["service"]);
+    f.plan["recipeRepos"] = json!(["service", "docs"]);
     f.plan["projectFingerprint"] = json!(project_fingerprint(&project));
+    f.plan["projectShape"] = project_shape(&project);
 
     let mut wider = project.clone();
     wider["repos"]
@@ -217,13 +218,46 @@ fn a_project_with_repositories_the_plan_never_saw_does_not_make_the_plan_stale()
     let result = validation(&f.plan, Some(&f.bundle), Some(&wider));
     assert_eq!(result["valid"], true, "{result}");
 
-    wider["repos"][0]["baseBranch"] = json!("stable");
+    wider["repos"].as_array_mut().unwrap().remove(1);
     let result = validation(&f.plan, Some(&f.bundle), Some(&wider));
     assert_eq!(result["valid"], false, "{result}");
+    let errors = result["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{result}");
+    let error = errors[0].as_str().unwrap();
     assert!(
-        result.to_string().contains("stale project fingerprint"),
-        "{result}"
+        error.starts_with("stale project fingerprint: repository `docs` is in the plan but not in the project. Next, either take the sync remote's project with `knit pull` and regenerate the plan with `knit --bundle synthetic land plan --force`, make the sync remote's project match yours with `knit project push synthetic`, or land without the sync remote with `knit --bundle synthetic land apply --no-remote`."),
+        "{error}"
     );
+    assert!(!error.contains("elsewhere"), "{error}");
+    let local = invalid_plan(&result, None, Some("knit land plan --force")).to_string();
+    assert_eq!(
+        local,
+        "The generated landing plan was made before the project's landing configuration or repositories changed: repository `docs` is in the plan but not in the project.\nNext: regenerate it with `knit land plan --force` and inspect it; edits made to the old plan must be made again."
+    );
+}
+#[test]
+fn a_stale_project_fingerprint_names_a_changed_base_branch_and_landing_key() {
+    let mut f = Fixture::new();
+    let project = json!({"id":"synthetic","landing":{"deployments":[],"maxParallel":2},"repos":[{"id":"service","baseBranch":"main"}]});
+    f.plan["onFailure"] = json!("stop");
+    f.plan["steps"] = json!([{"id":"build","type":"run","repoId":"service","command":["true"],"effect":"read_only","recovery":{"mode":"none"}}]);
+    f.plan["recipeRepos"] = json!(["service"]);
+    f.plan["projectFingerprint"] = json!(project_fingerprint(&project));
+    f.plan["projectShape"] = project_shape(&project);
+
+    let mut changed = project.clone();
+    changed["repos"][0]["baseBranch"] = json!("stable");
+    changed["landing"]["maxParallel"] = json!(1);
+    let result = validation(&f.plan, Some(&f.bundle), Some(&changed));
+    assert_eq!(result["valid"], false, "{result}");
+    let error = result["errors"][0].as_str().unwrap();
+    assert!(
+        error.starts_with("stale project fingerprint: repository `service` has base branch `stable` in the project and `main` in the plan; landing `maxParallel` differs between the project and the plan. Next, either take the sync remote's project with `knit project set-base service stable`, then `knit sync pull --plans` and regenerate the plan"),
+        "{error}"
+    );
+    assert!(error.contains("`knit project push synthetic`"), "{error}");
+    assert!(error.contains("--no-remote"), "{error}");
+    assert!(!error.contains('\n'), "{error}");
 }
 #[test]
 fn immutable_resume_checks_commands_even_with_same_step_ids() {
@@ -2062,4 +2096,39 @@ fn a_check_wait_that_times_out_on_a_failed_reading_names_its_error() {
         wait_scripted(vec![None, Some("fail")], 60).unwrap_err()
     );
     assert!(failing.contains("check `build` failed"), "{failing}");
+}
+
+#[test]
+fn the_landing_contract_names_every_field_a_generated_plan_has() {
+    let contract = include_str!("../../../../docs/landing-implementation-contract.md");
+    let f = Fixture::new();
+    let mut project = serde_json::to_value(crate::model::KnitProject::new(
+        "synthetic-project".into(),
+        crate::time::now_iso(),
+    ))
+    .unwrap();
+    project["repos"] = json!([{"id":"service","path":"portable","baseBranch":"main"}]);
+    project["landing"] = json!({"deployments":[{"id":"release","repoId":"service","whenChanged":["*"],"command":["true"]}]});
+    let active = crate::store::ActiveBundle::unlocked(
+        f.dir.clone(),
+        f.dir.join("bundle.json"),
+        serde_json::from_value(f.bundle.clone()).unwrap(),
+    );
+    let plan = generate::build(&active, &f.bundle, &project, None, None, None).unwrap();
+    let existing: Vec<&str> = contract
+        .split_once("The existing plan fields remain: ")
+        .and_then(|(_, rest)| rest.split_once('.'))
+        .map(|(list, _)| list.split([',', '/']).map(str::trim).collect())
+        .unwrap_or_default();
+    let missing: Vec<&String> = plan
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|key| {
+            !existing.contains(&key.as_str())
+                && !contract.contains(&format!("`{key}`"))
+                && !contract.contains(&format!("`{key}: "))
+        })
+        .collect();
+    assert!(missing.is_empty(), "{missing:?}");
 }

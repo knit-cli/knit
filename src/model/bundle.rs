@@ -444,6 +444,9 @@ pub struct PublicationEntry {
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// The review's head commit, as the host last reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
     /// Who opened the review object, as the host reports it. It can differ
     /// from the bundle's author when a bundle takes in someone else's PR.
     #[serde(default, skip_serializing_if = "Option::is_none")]

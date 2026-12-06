@@ -820,6 +820,80 @@ fn bundle_prune_keeps_bundles_with_unpublished_commits() {
 }
 
 #[test]
+fn bundle_prune_offers_work_merged_on_the_fetched_base_before_the_local_base_moves() {
+    let root = unique_temp_dir();
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let (_remote, backend, collaborator) = init_remote_repo(&root, "backend");
+
+    knit(&workspace, ["bundle", "merged upstream"]);
+    knit(&workspace, ["bundle", "add", backend.to_str().unwrap()]);
+    let merged = workspace.join(".knit/worktrees/merged-upstream/backend");
+    append_line(&merged.join("app.txt"), "merged upstream");
+    knit(&workspace, ["commit", "--all", "-m", "Merged upstream"]);
+
+    knit(&workspace, ["bundle", "still open"]);
+    knit(
+        &workspace,
+        [
+            "--bundle",
+            "still-open",
+            "bundle",
+            "add",
+            backend.to_str().unwrap(),
+        ],
+    );
+    let open = workspace.join(".knit/worktrees/still-open/backend");
+    fs::write(open.join("open.txt"), "still open\n").unwrap();
+    knit(
+        &workspace,
+        [
+            "--bundle",
+            "still-open",
+            "commit",
+            "--all",
+            "-m",
+            "Still open",
+        ],
+    );
+
+    git(
+        &collaborator,
+        ["fetch", backend.to_str().unwrap(), "knit/merged-upstream"],
+    );
+    git(
+        &collaborator,
+        ["merge", "--no-ff", "--no-edit", "FETCH_HEAD"],
+    );
+    git(&collaborator, ["push", "origin", "main"]);
+    git(&backend, ["fetch", "origin"]);
+    assert_ne!(
+        git(&backend, ["rev-parse", "main"]),
+        git(&backend, ["rev-parse", "origin/main"])
+    );
+
+    let preview = knit(&workspace, ["bundle", "prune", "--no-refresh", "--report"]);
+    let line = |bundle: &str| {
+        preview
+            .lines()
+            .find(|line| line.contains(bundle))
+            .unwrap_or_else(|| panic!("{bundle} missing: {preview}"))
+            .to_owned()
+    };
+    assert!(
+        !line("merged-upstream").contains("unpublished commits"),
+        "{preview}"
+    );
+    assert!(
+        line("still-open").contains("unpublished commits"),
+        "{preview}"
+    );
+    assert!(preview.contains("Dead bundle candidates"), "{preview}");
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn bundle_prune_keeps_finished_bundles_unless_archived_flag() {
     let root = unique_temp_dir();
     let backend = root.join("backend");

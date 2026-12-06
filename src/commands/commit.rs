@@ -10,7 +10,7 @@ use crate::store::{
     load_active_bundle_for_update, load_effective_config, save_active_bundle, ActiveBundle,
 };
 use crate::time::now_iso;
-use crate::tracking::{behind_note, sync_note, sync_observed_changes_and_behind};
+use crate::tracking::{behind_note, behind_summary, sync_note, sync_observed_changes_and_behind};
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -59,21 +59,29 @@ fn commit_selected(
             out::warn(sync_note(change))
         );
     }
-    // Committing on a checkout that is behind forks the branch from commits
-    // made elsewhere. Git allows it, so this only warns.
-    for checkout in &behind {
-        crate::human!(
-            "{}: {}",
-            out::repo(&checkout.repo_id),
-            out::warn(behind_note(checkout))
-        );
-    }
 
     print_commit_plan(&commit_plan(active, selection, stage_first)?, stage_first);
     if stage_first {
         stage_all_tracked(active, selection)?;
     }
     let repos_to_commit = repos_with_staged_changes(active, selection)?;
+    // Committing on a checkout that is behind forks the branch from commits
+    // made elsewhere. Git allows it, so this only warns.
+    for checkout in &behind {
+        let note = if repos_to_commit
+            .iter()
+            .any(|target| target.repo_id == checkout.repo_id)
+        {
+            format!(
+                "{}; this commit goes on the older head. Before pushing, run `knit pull --feature --rebase {}` to replay it on the recorded commits",
+                behind_summary(checkout),
+                checkout.repo_id
+            )
+        } else {
+            behind_note(checkout)
+        };
+        crate::human!("{}: {}", out::repo(&checkout.repo_id), out::warn(note));
+    }
 
     if repos_to_commit.is_empty() {
         report::print_not_committed(active, selection, &repos_to_commit);

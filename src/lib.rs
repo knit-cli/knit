@@ -1,3 +1,7 @@
+// First, so its print macros replace the standard ones in every module below.
+#[macro_use]
+pub mod output;
+
 pub mod advice;
 pub mod auth;
 pub mod auth_git;
@@ -13,7 +17,6 @@ pub mod history;
 pub mod history_query;
 pub mod ids;
 pub mod model;
-pub mod output;
 pub mod parallel;
 pub mod paths;
 pub mod pending;
@@ -608,7 +611,7 @@ pub fn run(cli: Cli) -> Result<()> {
                 renew,
                 sync,
                 no_sync,
-                set_upstream,
+                set_upstream: _,
                 remote,
                 no_remote,
                 provider,
@@ -650,7 +653,6 @@ pub fn run(cli: Cli) -> Result<()> {
                         target.as_deref(),
                         lane.as_deref(),
                         sync || !no_sync,
-                        set_upstream,
                         &remote,
                         no_remote,
                         provider.as_deref(),
