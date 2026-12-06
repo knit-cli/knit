@@ -253,7 +253,8 @@ fn land_apply_gates_on_required_checks() {
     assert!(stale.contains("ci (stale)"), "expected stale gate: {stale}");
 
     // --skip-checks is the explicit escape hatch... but use the real path:
-    // a fresh green verdict lands.
+    // a fresh green verdict on the pushed commit lands.
+    knit(&workspace, ["push", "--no-remote"]);
     knit(&workspace, ["check", "record", "ci", "--pass"]);
     let apply = knit_with_fake_gh(
         &workspace,
