@@ -232,6 +232,17 @@ fn workspace_publish_status_and_land_apply_archive_through_bitbucket() {
     );
     assert!(publish.contains("created"), "{publish}");
     assert!(publish.contains("synced"), "{publish}");
+    assert_eq!(
+        publish
+            .matches("with a Bitbucket token from the environment")
+            .count(),
+        1,
+        "{publish}"
+    );
+    assert!(
+        publish.contains("`knit auth add bitbucket --provider bitbucket --host bitbucket.org --token-type access_token`"),
+        "{publish}"
+    );
     let published: Value =
         serde_json::from_str(&fs::read_to_string(&bundle_path).unwrap()).unwrap();
     assert_eq!(published["publications"][0]["provider"], "bitbucket");
@@ -397,6 +408,10 @@ fn bitbucket_provider_filter_skips_github_and_uses_basic_auth() {
     );
     assert!(output.contains("backend"), "{output}");
     assert!(!output.contains("frontend"), "{output}");
+    assert!(
+        output.contains("--username user@example.test --token-type atlassian_api_token`"),
+        "{output}"
+    );
     assert!(bitbucket_state.join("bitbucket-create.json").exists());
     assert!(!fake_gh.join("create-frontend.args").exists());
     assert!(!fake_gh.join("api-frontend.json").exists());
@@ -718,4 +733,91 @@ fn configure_landing_fixture(
         [merged.trim(), base.trim(), head.trim()]
     );
     merged.trim().to_owned()
+}
+
+#[test]
+fn environment_token_child() {
+    let Ok(expected) = std::env::var("ENVIRONMENT_TOKEN_CHILD") else {
+        return;
+    };
+    let target = PrTarget::checkout(std::env::current_dir().unwrap());
+    let options = knit::providers::bitbucket::environment_token_options(&target).unwrap();
+    assert_eq!(
+        options.as_deref(),
+        (!expected.is_empty()).then_some(expected.as_str())
+    );
+}
+
+#[test]
+fn only_an_unsaved_environment_token_is_reported() {
+    let root = unique_temp_dir();
+    let repo = root.join("backend");
+    common::init_repo(&repo, "backend");
+    git(
+        &repo,
+        [
+            "remote",
+            "add",
+            "origin",
+            "https://bitbucket.org/acme/backend.git",
+        ],
+    );
+    let home = root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let child = |expected: &str| {
+        let mut command = common::hermetic(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "environment_token_child", "--nocapture"])
+            .current_dir(&repo)
+            .env("KNIT_HOME", &home);
+        common::scrub_ambient_forge_env(&mut command);
+        command
+            .env("KNIT_BITBUCKET_ACCESS_TOKEN", "environment-token")
+            .env("ENVIRONMENT_TOKEN_CHILD", expected);
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    child("--token-type access_token");
+
+    let mut add = common::hermetic(env!("CARGO_BIN_EXE_knit"));
+    add.args([
+        "auth",
+        "add",
+        "bitbucket",
+        "--provider",
+        "bitbucket",
+        "--token-type",
+        "access_token",
+        "--token-stdin",
+    ])
+    .current_dir(&root)
+    .env("KNIT_HOME", &home)
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+    let mut process = add.spawn().unwrap();
+    {
+        use std::io::Write as _;
+        process
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"saved-token")
+            .unwrap();
+    }
+    let output = process.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    child("");
+    fs::remove_dir_all(root).unwrap();
 }

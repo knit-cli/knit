@@ -551,6 +551,28 @@ fn auth_header() -> Result<String> {
     )
 }
 
+/// The `knit auth add` options that save the environment token Bitbucket
+/// calls for `target` fall back to, when no saved credential covers it.
+pub fn environment_token_options(target: &PrTarget) -> Result<Option<String>> {
+    if super::target_credential(target, "bitbucket")?.is_some() {
+        return Ok(None);
+    }
+    if non_empty_env("KNIT_BITBUCKET_ACCESS_TOKEN").is_some() {
+        return Ok(Some("--token-type access_token".to_string()));
+    }
+    Ok(
+        match (
+            non_empty_env("KNIT_BITBUCKET_EMAIL"),
+            non_empty_env("KNIT_BITBUCKET_API_TOKEN"),
+        ) {
+            (Some(email), Some(_)) => Some(format!(
+                "--username {email} --token-type atlassian_api_token"
+            )),
+            _ => None,
+        },
+    )
+}
+
 fn non_empty_env(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
