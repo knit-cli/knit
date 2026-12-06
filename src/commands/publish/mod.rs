@@ -853,6 +853,7 @@ mod tests {
             head_branch: "knit/venue-capacity".to_string(),
             state: "OPEN".to_string(),
             title: None,
+            head_sha: None,
             author: None,
             applied: None,
             gates: None,
