@@ -18,6 +18,7 @@ fn python_executable() -> &'static str {
     })
 }
 
+use super::runtime::{ArtifactApply, RunFlags};
 use super::{command, generate, graph::*, journal, merge, recover, runtime};
 use serde_json::{json, Value};
 use std::{fs, path::PathBuf};
@@ -57,16 +58,17 @@ impl Fixture {
     }
     fn apply(&self, resume: bool) -> anyhow::Result<()> {
         self.files();
-        runtime::apply(
-            &self.dir.join("plan.json"),
-            &self.dir.join("bundle.json"),
-            None,
-            Some(&self.dir.join("roots.json")),
-            &self.dir.join("run.json"),
-            &self.dir.join("out.json"),
+        runtime::apply(ArtifactApply {
+            plan: &self.dir.join("plan.json"),
+            artifact: &self.dir.join("bundle.json"),
+            project_file: None,
+            roots_file: Some(&self.dir.join("roots.json")),
+            run_out: &self.dir.join("run.json"),
+            out: &self.dir.join("out.json"),
             resume,
-            false,
-        )
+            expected_plan_hash: None,
+            flags: RunFlags::default(),
+        })
     }
     fn run(&self) -> Value {
         crate::store::read_json(&self.dir.join("run.json")).unwrap()
@@ -286,30 +288,32 @@ fn unchanged_command_reuses_latest_successful_receipt() {
     f.files();
     let runs = f.dir.join(".knit/land-runs");
     fs::create_dir_all(&runs).unwrap();
-    runtime::apply(
-        &f.dir.join("plan.json"),
-        &f.dir.join("bundle.json"),
-        None,
-        Some(&f.dir.join("roots.json")),
-        &runs.join("first.run.json"),
-        &f.dir.join("first-out.json"),
-        false,
-        false,
-    )
+    runtime::apply(ArtifactApply {
+        plan: &f.dir.join("plan.json"),
+        artifact: &f.dir.join("bundle.json"),
+        project_file: None,
+        roots_file: Some(&f.dir.join("roots.json")),
+        run_out: &runs.join("first.run.json"),
+        out: &f.dir.join("first-out.json"),
+        resume: false,
+        expected_plan_hash: None,
+        flags: RunFlags::default(),
+    })
     .unwrap();
     let first: Value = crate::store::read_json(&runs.join("first.run.json")).unwrap();
     // A finished run keeps only its receipt; reuse must not need its checkouts.
     assert!(!runs.join("first.run.checkouts").exists());
-    runtime::apply(
-        &f.dir.join("plan.json"),
-        &f.dir.join("bundle.json"),
-        None,
-        Some(&f.dir.join("roots.json")),
-        &runs.join("second.run.json"),
-        &f.dir.join("second-out.json"),
-        false,
-        false,
-    )
+    runtime::apply(ArtifactApply {
+        plan: &f.dir.join("plan.json"),
+        artifact: &f.dir.join("bundle.json"),
+        project_file: None,
+        roots_file: Some(&f.dir.join("roots.json")),
+        run_out: &runs.join("second.run.json"),
+        out: &f.dir.join("second-out.json"),
+        resume: false,
+        expected_plan_hash: None,
+        flags: RunFlags::default(),
+    })
     .unwrap();
     let second: Value = crate::store::read_json(&runs.join("second.run.json")).unwrap();
     let run_schema: Value =
@@ -351,16 +355,17 @@ fn unchanged_command_reuses_latest_successful_receipt() {
         second["steps"][0]["environmentKey"],
         first["steps"][0]["environmentKey"]
     );
-    runtime::apply(
-        &f.dir.join("plan.json"),
-        &f.dir.join("bundle.json"),
-        None,
-        Some(&f.dir.join("roots.json")),
-        &runs.join("third.run.json"),
-        &f.dir.join("third-out.json"),
-        false,
-        false,
-    )
+    runtime::apply(ArtifactApply {
+        plan: &f.dir.join("plan.json"),
+        artifact: &f.dir.join("bundle.json"),
+        project_file: None,
+        roots_file: Some(&f.dir.join("roots.json")),
+        run_out: &runs.join("third.run.json"),
+        out: &f.dir.join("third-out.json"),
+        resume: false,
+        expected_plan_hash: None,
+        flags: RunFlags::default(),
+    })
     .unwrap();
     let third: Value = crate::store::read_json(&runs.join("third.run.json")).unwrap();
     assert_eq!(third["steps"][0]["output"]["reused"]["runId"], second["id"]);
@@ -376,16 +381,17 @@ fn unchanged_command_reuses_latest_successful_receipt() {
         "{\"steps\":[{\"id\":\"prepare\"},",
     )
     .unwrap();
-    runtime::apply(
-        &f.dir.join("plan.json"),
-        &f.dir.join("bundle.json"),
-        None,
-        Some(&f.dir.join("roots.json")),
-        &runs.join("after-failure.run.json"),
-        &f.dir.join("after-failure-out.json"),
-        false,
-        false,
-    )
+    runtime::apply(ArtifactApply {
+        plan: &f.dir.join("plan.json"),
+        artifact: &f.dir.join("bundle.json"),
+        project_file: None,
+        roots_file: Some(&f.dir.join("roots.json")),
+        run_out: &runs.join("after-failure.run.json"),
+        out: &f.dir.join("after-failure-out.json"),
+        resume: false,
+        expected_plan_hash: None,
+        flags: RunFlags::default(),
+    })
     .unwrap();
     assert_eq!(fs::read_to_string(f.dir.join("count")).unwrap(), "2");
     fs::remove_file(runs.join("later.run.json")).unwrap();
@@ -395,48 +401,51 @@ fn unchanged_command_reuses_latest_successful_receipt() {
     restored["steps"][0]["recovery"] = json!({"status":"succeeded"});
     restored["steps"][0]["startedAt"] = json!("9999-01-01T00:00:00Z");
     journal::durable(&runs.join("restored.run.json"), &restored).unwrap();
-    runtime::apply(
-        &f.dir.join("plan.json"),
-        &f.dir.join("bundle.json"),
-        None,
-        Some(&f.dir.join("roots.json")),
-        &runs.join("after-recovery.run.json"),
-        &f.dir.join("after-recovery-out.json"),
-        false,
-        false,
-    )
+    runtime::apply(ArtifactApply {
+        plan: &f.dir.join("plan.json"),
+        artifact: &f.dir.join("bundle.json"),
+        project_file: None,
+        roots_file: Some(&f.dir.join("roots.json")),
+        run_out: &runs.join("after-recovery.run.json"),
+        out: &f.dir.join("after-recovery-out.json"),
+        resume: false,
+        expected_plan_hash: None,
+        flags: RunFlags::default(),
+    })
     .unwrap();
     assert_eq!(fs::read_to_string(f.dir.join("count")).unwrap(), "3");
     fs::remove_file(runs.join("restored.run.json")).unwrap();
-    runtime::apply_with_checks(
-        &f.dir.join("plan.json"),
-        &f.dir.join("bundle.json"),
-        None,
-        Some(&f.dir.join("roots.json")),
-        &runs.join("uncached.run.json"),
-        &f.dir.join("uncached-out.json"),
-        false,
-        false,
-        false,
-        None,
-        true,
-    )
+    runtime::apply(ArtifactApply {
+        plan: &f.dir.join("plan.json"),
+        artifact: &f.dir.join("bundle.json"),
+        project_file: None,
+        roots_file: Some(&f.dir.join("roots.json")),
+        run_out: &runs.join("uncached.run.json"),
+        out: &f.dir.join("uncached-out.json"),
+        resume: false,
+        expected_plan_hash: None,
+        flags: RunFlags {
+            no_cache: true,
+            ..RunFlags::default()
+        },
+    })
     .unwrap();
     assert_eq!(fs::read_to_string(f.dir.join("count")).unwrap(), "4");
     let uncached: Value = crate::store::read_json(&runs.join("uncached.run.json")).unwrap();
     assert!(uncached["steps"][0]["fingerprint"].is_string());
     f.plan["steps"][0]["env"]["RECIPE_VERSION"] = json!("changed");
     f.files();
-    runtime::apply(
-        &f.dir.join("plan.json"),
-        &f.dir.join("bundle.json"),
-        None,
-        Some(&f.dir.join("roots.json")),
-        &runs.join("changed.run.json"),
-        &f.dir.join("changed-out.json"),
-        false,
-        false,
-    )
+    runtime::apply(ArtifactApply {
+        plan: &f.dir.join("plan.json"),
+        artifact: &f.dir.join("bundle.json"),
+        project_file: None,
+        roots_file: Some(&f.dir.join("roots.json")),
+        run_out: &runs.join("changed.run.json"),
+        out: &f.dir.join("changed-out.json"),
+        resume: false,
+        expected_plan_hash: None,
+        flags: RunFlags::default(),
+    })
     .unwrap();
     assert_eq!(fs::read_to_string(f.dir.join("count")).unwrap(), "5");
     let changed: Value = crate::store::read_json(&runs.join("changed.run.json")).unwrap();
@@ -455,16 +464,17 @@ fn unchanged_command_reuses_latest_successful_receipt() {
     f.plan["bundleHeads"] = json!({"service":next_revision});
     f.plan["bundleFingerprint"] = json!(bundle_fingerprint(&f.bundle));
     f.files();
-    runtime::apply(
-        &f.dir.join("plan.json"),
-        &f.dir.join("bundle.json"),
-        None,
-        Some(&f.dir.join("roots.json")),
-        &runs.join("new-revision.run.json"),
-        &f.dir.join("new-revision-out.json"),
-        false,
-        false,
-    )
+    runtime::apply(ArtifactApply {
+        plan: &f.dir.join("plan.json"),
+        artifact: &f.dir.join("bundle.json"),
+        project_file: None,
+        roots_file: Some(&f.dir.join("roots.json")),
+        run_out: &runs.join("new-revision.run.json"),
+        out: &f.dir.join("new-revision-out.json"),
+        resume: false,
+        expected_plan_hash: None,
+        flags: RunFlags::default(),
+    })
     .unwrap();
     let next: Value = crate::store::read_json(&runs.join("new-revision.run.json")).unwrap();
     assert_ne!(
@@ -474,16 +484,17 @@ fn unchanged_command_reuses_latest_successful_receipt() {
     assert_eq!(fs::read_to_string(f.dir.join("count")).unwrap(), "6");
     f.plan["lane"] = json!("preview");
     f.files();
-    runtime::apply(
-        &f.dir.join("plan.json"),
-        &f.dir.join("bundle.json"),
-        None,
-        Some(&f.dir.join("roots.json")),
-        &runs.join("lane.run.json"),
-        &f.dir.join("lane-out.json"),
-        false,
-        false,
-    )
+    runtime::apply(ArtifactApply {
+        plan: &f.dir.join("plan.json"),
+        artifact: &f.dir.join("bundle.json"),
+        project_file: None,
+        roots_file: Some(&f.dir.join("roots.json")),
+        run_out: &runs.join("lane.run.json"),
+        out: &f.dir.join("lane-out.json"),
+        resume: false,
+        expected_plan_hash: None,
+        flags: RunFlags::default(),
+    })
     .unwrap();
     let lane: Value = crate::store::read_json(&runs.join("lane.run.json")).unwrap();
     assert_ne!(
@@ -499,16 +510,17 @@ fn unchanged_command_reuses_latest_successful_receipt() {
     f.files();
     for (name, expected) in [("plain-first", "8"), ("plain-second", "9")] {
         let path = runs.join(format!("{name}.run.json"));
-        runtime::apply(
-            &f.dir.join("plan.json"),
-            &f.dir.join("bundle.json"),
-            None,
-            Some(&f.dir.join("roots.json")),
-            &path,
-            &f.dir.join(format!("{name}-out.json")),
-            false,
-            false,
-        )
+        runtime::apply(ArtifactApply {
+            plan: &f.dir.join("plan.json"),
+            artifact: &f.dir.join("bundle.json"),
+            project_file: None,
+            roots_file: Some(&f.dir.join("roots.json")),
+            run_out: &path,
+            out: &f.dir.join(format!("{name}-out.json")),
+            resume: false,
+            expected_plan_hash: None,
+            flags: RunFlags::default(),
+        })
         .unwrap();
         let receipt: Value = crate::store::read_json(&path).unwrap();
         assert!(receipt["steps"][0]["fingerprint"].is_string());
@@ -530,16 +542,17 @@ fn recovery_skips_a_reused_deployment() {
     f.files();
     let runs = f.dir.join(".knit/land-runs");
     fs::create_dir_all(&runs).unwrap();
-    runtime::apply(
-        &f.dir.join("plan.json"),
-        &f.dir.join("bundle.json"),
-        None,
-        Some(&f.dir.join("roots.json")),
-        &runs.join("first.run.json"),
-        &f.dir.join("first-out.json"),
-        false,
-        false,
-    )
+    runtime::apply(ArtifactApply {
+        plan: &f.dir.join("plan.json"),
+        artifact: &f.dir.join("bundle.json"),
+        project_file: None,
+        roots_file: Some(&f.dir.join("roots.json")),
+        run_out: &runs.join("first.run.json"),
+        out: &f.dir.join("first-out.json"),
+        resume: false,
+        expected_plan_hash: None,
+        flags: RunFlags::default(),
+    })
     .unwrap();
     assert_eq!(fs::read_to_string(f.dir.join("state")).unwrap(), "new");
 
@@ -551,16 +564,17 @@ fn recovery_skips_a_reused_deployment() {
     failing["needs"] = json!(["release"]);
     f.plan["steps"].as_array_mut().unwrap().push(failing);
     f.files();
-    assert!(runtime::apply(
-        &f.dir.join("plan.json"),
-        &f.dir.join("bundle.json"),
-        None,
-        Some(&f.dir.join("roots.json")),
-        &runs.join("second.run.json"),
-        &f.dir.join("second-out.json"),
-        false,
-        false,
-    )
+    assert!(runtime::apply(ArtifactApply {
+        plan: &f.dir.join("plan.json"),
+        artifact: &f.dir.join("bundle.json"),
+        project_file: None,
+        roots_file: Some(&f.dir.join("roots.json")),
+        run_out: &runs.join("second.run.json"),
+        out: &f.dir.join("second-out.json"),
+        resume: false,
+        expected_plan_hash: None,
+        flags: RunFlags::default(),
+    })
     .is_err());
     let second: Value = crate::store::read_json(&runs.join("second.run.json")).unwrap();
     assert_eq!(second["steps"][0]["attribution"], "already_satisfied");
@@ -635,16 +649,17 @@ fn cached_branch_checkout_follows_the_routed_remote() {
     let runs = f.dir.join(".knit/land-runs");
     let apply = |name: &str| -> Value {
         let path = runs.join(format!("{name}.run.json"));
-        runtime::apply(
-            &f.dir.join("plan.json"),
-            &f.dir.join("bundle.json"),
-            None,
-            Some(&f.dir.join("roots.json")),
-            &path,
-            &f.dir.join(format!("{name}-out.json")),
-            false,
-            false,
-        )
+        runtime::apply(ArtifactApply {
+            plan: &f.dir.join("plan.json"),
+            artifact: &f.dir.join("bundle.json"),
+            project_file: None,
+            roots_file: Some(&f.dir.join("roots.json")),
+            run_out: &path,
+            out: &f.dir.join(format!("{name}-out.json")),
+            resume: false,
+            expected_plan_hash: None,
+            flags: RunFlags::default(),
+        })
         .unwrap();
         crate::store::read_json(&path).unwrap()
     };
@@ -810,16 +825,17 @@ assert pathlib.Path('../started').exists(); pathlib.Path('done').write_text('yes
         &json!({"service":f.dir,"other":f.dir.join("other")}),
     )
     .unwrap();
-    runtime::apply(
-        &f.dir.join("plan.json"),
-        &f.dir.join("bundle.json"),
-        None,
-        Some(&f.dir.join("roots.json")),
-        &f.dir.join("run.json"),
-        &f.dir.join("out.json"),
-        false,
-        false,
-    )
+    runtime::apply(ArtifactApply {
+        plan: &f.dir.join("plan.json"),
+        artifact: &f.dir.join("bundle.json"),
+        project_file: None,
+        roots_file: Some(&f.dir.join("roots.json")),
+        run_out: &f.dir.join("run.json"),
+        out: &f.dir.join("out.json"),
+        resume: false,
+        expected_plan_hash: None,
+        flags: RunFlags::default(),
+    })
     .unwrap();
 }
 #[test]
@@ -1007,16 +1023,17 @@ fn superseded_recovery_refuses_before_restoring_old_state() {
         "import pathlib; pathlib.Path('state').write_text('second')"
     ]);
     journal::durable(&f.dir.join("next-plan.json"), &next).unwrap();
-    runtime::apply(
-        &f.dir.join("next-plan.json"),
-        &f.dir.join("bundle.json"),
-        None,
-        Some(&f.dir.join("roots.json")),
-        &f.dir.join("second-run.json"),
-        &f.dir.join("second-out.json"),
-        false,
-        false,
-    )
+    runtime::apply(ArtifactApply {
+        plan: &f.dir.join("next-plan.json"),
+        artifact: &f.dir.join("bundle.json"),
+        project_file: None,
+        roots_file: Some(&f.dir.join("roots.json")),
+        run_out: &f.dir.join("second-run.json"),
+        out: &f.dir.join("second-out.json"),
+        resume: false,
+        expected_plan_hash: None,
+        flags: RunFlags::default(),
+    })
     .unwrap();
     let error = recover::recover(
         Some(&f.dir.join("plan.json")),

@@ -341,23 +341,27 @@ pub fn apply_land_plan(
         let mut active = load_active_bundle_for_update()?;
         return v2::local_apply(
             &mut active,
-            &candidate,
-            None,
-            false,
-            Some(&FinishLandOptions {
-                remote,
-                no_remote,
-                keep_worktrees,
-                tag,
-                no_tag,
-                acknowledge: &[],
-                note: None,
-                mark: &[],
-            }),
-            skip_checks,
-            json_output,
-            expected_plan_hash.or(inspected_hash.as_deref()),
-            no_cache,
+            v2::LocalApply {
+                plan_path: &candidate,
+                run_path: None,
+                recovering: false,
+                options: Some(&FinishLandOptions {
+                    remote,
+                    no_remote,
+                    keep_worktrees,
+                    tag,
+                    no_tag,
+                    acknowledge: &[],
+                    note: None,
+                    mark: &[],
+                }),
+                expected_plan_hash: expected_plan_hash.or(inspected_hash.as_deref()),
+                flags: v2::RunFlags {
+                    json_output,
+                    skip_checks,
+                    no_cache,
+                },
+            },
         );
     }
     if json_output {
@@ -821,23 +825,27 @@ pub fn resume_land_run(
         let recovering = !mark.is_empty() && raw["recoveryStartedAt"].is_string();
         return v2::local_apply(
             &mut active,
-            &plan_path,
-            Some(&path),
-            recovering,
-            Some(&FinishLandOptions {
-                remote,
-                no_remote,
-                keep_worktrees,
-                tag,
-                no_tag,
-                acknowledge,
-                note,
-                mark,
-            }),
-            skip_checks,
-            json_output,
-            None,
-            false,
+            v2::LocalApply {
+                plan_path: &plan_path,
+                run_path: Some(&path),
+                recovering,
+                options: Some(&FinishLandOptions {
+                    remote,
+                    no_remote,
+                    keep_worktrees,
+                    tag,
+                    no_tag,
+                    acknowledge,
+                    note,
+                    mark,
+                }),
+                expected_plan_hash: None,
+                flags: v2::RunFlags {
+                    json_output,
+                    skip_checks,
+                    no_cache: false,
+                },
+            },
         );
     }
     if !acknowledge.is_empty() || note.is_some() || json_output || !mark.is_empty() {
