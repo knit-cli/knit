@@ -774,6 +774,61 @@ pub(crate) fn validation(plan: &Value, bundle: Option<&Value>, project: Option<&
     json!({"valid":errors.is_empty(),"errors":errors,"waves":waves,"recovery":{"automatic":manual.is_empty(),"manualSteps":manual}})
 }
 
+/// The errors of a failed `validation` as sentences about the plan at `path`
+/// (`None`: a plan just generated).
+/// A plan that no longer matches its bundle or project gets a `Next:` line
+/// with `regenerate`, the command that writes a current one.
+pub(crate) fn invalid_plan(
+    result: &Value,
+    path: Option<&std::path::Path>,
+    regenerate: Option<&str>,
+) -> anyhow::Error {
+    let plan = match path {
+        Some(path) => format!("The landing plan {}", path.display()),
+        None => "The generated landing plan".to_owned(),
+    };
+    let mut lines = Vec::new();
+    let mut outdated = false;
+    for error in result["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        let reason = match error {
+            "stale bundle fingerprint" => "was made before the bundle's latest commits",
+            "bundleHeads differ from the reviewed bundle source revisions" => {
+                "pins other repository heads than the bundle records"
+            }
+            "stale project fingerprint" => {
+                "was made before the project's landing configuration or repositories changed"
+            }
+            "explicit remote identities require a newly generated plan with repositoryIdentities" => {
+                "does not record the source and target remotes the bundle's repositories now use"
+            }
+            "saved repository identities differ from bundle"
+            | "saved repository identities differ from project/bundle" => {
+                "records other repository remotes than the bundle uses"
+            }
+            other => {
+                lines.push(format!("{plan} is invalid: {other}."));
+                continue;
+            }
+        };
+        outdated = true;
+        lines.push(format!("{plan} {reason}."));
+    }
+    if outdated {
+        lines.push(match regenerate {
+            Some(command) => format!(
+                "Next: regenerate it with `{command}` and inspect it; edits made to the old plan must be made again."
+            ),
+            None => "Next: regenerate it from the current bundle and inspect it; edits made to the old plan must be made again.".into(),
+        });
+    }
+    anyhow::anyhow!(lines.join("\n"))
+}
+
 /// Preserve both transport identities for standalone source resolution and recipe checkouts.
 pub(super) fn repository_identities(bundle: &Value, project: &Value) -> Value {
     let mut result = serde_json::Map::new();

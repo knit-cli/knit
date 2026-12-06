@@ -146,6 +146,24 @@ pub fn land_default_version(
         serde_json::Value::Null
     };
     if raw["schemaVersion"] == "0.2" {
+        let freshness = v2::assess(&active, &raw, target_branch, lane_name)?;
+        if freshness == v2::Freshness::StaleUnedited {
+            println!(
+                "The bundle changed after the landing plan was made, so Knit regenerated it: {}",
+                candidate.display()
+            );
+            drop(active);
+            return v2::generate(
+                None,
+                None,
+                None,
+                None,
+                target_branch,
+                lane_name,
+                true,
+                false,
+            );
+        }
         if let Some(path) = resolve_land_run_path(&active, None)? {
             let run: serde_json::Value = read_json(&path)?;
             if run["schemaVersion"] == "0.2"
@@ -160,7 +178,15 @@ pub fn land_default_version(
                 print_v2_reused_steps(&run);
             }
         }
-        return v2::display_plan(&active, &raw, &candidate);
+        v2::display_plan(&active, &raw, &candidate)?;
+        if freshness == v2::Freshness::StaleEdited {
+            println!(
+                "{} this plan was made before the bundle's latest commits and has edits Knit will not overwrite, so it cannot be applied. Regenerate it with `{}` and make the edits again.",
+                crate::output::warn("Warning:"),
+                v2::regenerate_command(&active, &raw, &candidate)
+            );
+        }
+        return Ok(());
     }
     let target_branch = normalize_target_branch(target_branch)?;
     let lane_name = normalize_lane_name(lane_name)?;
@@ -290,7 +316,7 @@ pub fn apply_land_plan(
     if json_output {
         crate::output::route_human_lines_to_stderr();
     }
-    let active = crate::store::load_active_bundle()?;
+    let mut active = crate::store::load_active_bundle()?;
     let destination = v2::destination_path(&active, target_branch, lane_name);
     if plan_path.is_none() && !json_output && plan_superseded_by_revert(&active, &destination)? {
         v2::generate(
@@ -310,7 +336,33 @@ pub fn apply_land_plan(
         resolve_land_plan_path(&active, plan_path)?
     };
     if candidate.exists() && read_json::<serde_json::Value>(&candidate)?["schemaVersion"] == "0.2" {
-        let raw: serde_json::Value = read_json(&candidate)?;
+        let mut raw: serde_json::Value = read_json(&candidate)?;
+        // Decided before waiting: a plan the bundle has moved past would only
+        // be refused once every review is ready.
+        if v2::is_stale(&active, &raw)?
+            && crate::commands::remote::landing::held_run_for_plan(&active.root, &raw)?.is_none()
+        {
+            if plan_path.is_some() || expected_plan_hash.is_some() {
+                return Err(v2::stale_error(&active, &raw, &candidate));
+            }
+            match v2::assess(&active, &raw, target_branch, lane_name)? {
+                v2::Freshness::Current => {}
+                v2::Freshness::StaleEdited => {
+                    return Err(v2::edited_error(&active, &raw, &candidate))
+                }
+                v2::Freshness::StaleUnedited => {
+                    let Some(plan) = v2::regenerate_default(target_branch, lane_name)? else {
+                        return Ok(());
+                    };
+                    crate::human!(
+                        "The bundle changed after the landing plan was made, so Knit regenerated it: {}",
+                        candidate.display()
+                    );
+                    raw = plan;
+                    active = crate::store::load_active_bundle()?;
+                }
+            }
+        }
         v2::verify_expected_hash(&raw, expected_plan_hash)?;
         if plan_path.is_none() || target_branch.is_some() || lane_name.is_some() {
             let typed: LandPlan = serde_json::from_value(raw.clone())?;

@@ -865,6 +865,9 @@ pub(super) struct RunRequest<'a> {
     pub(super) mode: RunMode,
     pub(super) flags: RunFlags,
     pub(super) local: Option<LocalRun<'a>>,
+    /// The command that writes a current plan when a fresh run's plan no
+    /// longer matches the bundle; runs that continue keep their plan.
+    pub(super) regenerate: Option<String>,
 }
 
 impl<'a> RunRequest<'a> {
@@ -908,6 +911,17 @@ pub fn apply(request: ArtifactApply<'_>) -> Result<()> {
         },
         flags: request.flags,
         local: None,
+        regenerate: (!request.resume).then(|| {
+            format!(
+                "knit land plan --from-artifact {}{} --out {} --force",
+                request.artifact.display(),
+                request
+                    .project_file
+                    .map(|p| format!(" --project-file {}", p.display()))
+                    .unwrap_or_default(),
+                request.plan.display()
+            )
+        }),
     })
 }
 
@@ -1409,6 +1423,8 @@ pub(crate) fn local_apply(
         serde_json::to_value(&active.bundle)?,
     )?;
     let output = active.bundle_path.clone();
+    let regenerate = (mode == RunMode::Start)
+        .then(|| super::freshness::regenerate_command(active, &plan, request.plan_path));
     execute(RunRequest {
         plan_path: request.plan_path,
         plan: &plan,
@@ -1427,6 +1443,7 @@ pub(crate) fn local_apply(
             active,
             options: request.options,
         }),
+        regenerate,
     })
 }
 

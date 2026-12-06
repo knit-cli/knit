@@ -2082,6 +2082,7 @@ fn wrap_fake_gh_merges(fake_bin: &Path) {
         &wrapper,
         r#"#!/bin/sh
 real="$(dirname "$0")/gh-real"
+printf '%s %s\n' "$1" "$2" >> "$GH_FAKE_DIR/gh-calls.txt"
 if [ "$1" = "pr" ] && [ "$2" = "merge" ]; then
   repo="${3#https://github.com/acme/}"
   repo="${repo%%/*}"
@@ -2626,4 +2627,204 @@ fn an_unresolved_run_in_one_workspace_does_not_block_another() {
     assert!(!again.status.success());
     assert!(stderr.contains(run.to_str().unwrap()), "{stderr}");
     assert!(stderr.contains("--mark deploy=applied"), "{stderr}");
+}
+
+/// One more commit on the bundle after `knit land`, pushed and published.
+#[cfg(unix)]
+fn commit_after_planning(workspace: &Path, fake_gh_dir: &Path) {
+    let checkout = workspace.join(".knit/worktrees/venue-capacity/backend");
+    append_line(&checkout.join("app.txt"), "fix after planning");
+    knit(workspace, ["commit", "--all", "-m", "Fix after planning"]);
+    git(&checkout, ["push", "origin", "HEAD"]);
+    for repo in read_bundle(workspace)["repos"].as_array().unwrap() {
+        let id = repo["id"].as_str().unwrap();
+        fs::write(
+            fake_gh_dir.join(format!("head-{id}")),
+            repo["headSha"].as_str().unwrap(),
+        )
+        .unwrap();
+        fs::write(fake_gh_dir.join(format!("ci-{id}")), "pass\n").unwrap();
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_commit_after_planning_regenerates_the_untouched_default_plan_on_apply() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) = ready_two_repo_bundle(&root);
+    commit_after_planning(&workspace, &fake_gh_dir);
+
+    let landed = knit_with_fake_gh_env(
+        &workspace,
+        ["land", "apply", "--no-remote", "--wait", "--timeout", "60s"],
+        &fake_bin,
+        &fake_gh_dir,
+        QUICK_RETRIES,
+    );
+    assert!(
+        landed.contains("The bundle changed after the landing plan was made"),
+        "{landed}"
+    );
+    assert!(landed.contains("Every review is ready"), "{landed}");
+    assert_eq!(merge_calls(&fake_gh_dir, "backend"), 1);
+    assert_eq!(merge_calls(&fake_gh_dir, "frontend"), 1);
+    assert_eq!(read_bundle(&workspace)["state"], "archived");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn an_edited_plan_made_before_the_latest_commit_is_refused_before_waiting() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) = ready_two_repo_bundle(&root);
+    let plan_path = workspace.join(".knit/land-plans/venue-capacity.land.json");
+    let mut plan = read(&plan_path);
+    plan["maxParallel"] = json!(1);
+    write(&plan_path, &plan);
+    commit_after_planning(&workspace, &fake_gh_dir);
+    let _ = fs::remove_file(fake_gh_dir.join("gh-calls.txt"));
+
+    let failed = knit_fails_with_fake_gh_env(
+        &workspace,
+        ["land", "apply", "--no-remote", "--wait", "--timeout", "60s"],
+        &fake_bin,
+        &fake_gh_dir,
+        QUICK_RETRIES,
+    );
+    assert!(
+        failed.contains(&format!(
+            "The landing plan {} was made before the bundle's latest commits and has edits Knit will not overwrite",
+            plan_path.display()
+        )),
+        "{failed}"
+    );
+    assert!(
+        failed.contains(
+            "Next: regenerate it with `knit --bundle venue-capacity land plan --force`, inspect it, and make the edits again."
+        ),
+        "{failed}"
+    );
+    assert!(!failed.contains("Waiting"), "{failed}");
+    assert!(!failed.contains("same command again"), "{failed}");
+    assert!(
+        !fake_gh_dir.join("gh-calls.txt").exists(),
+        "the forge was asked: {}",
+        fs::read_to_string(fake_gh_dir.join("gh-calls.txt")).unwrap_or_default()
+    );
+    assert_eq!(read(&plan_path), plan);
+    assert_eq!(merge_calls(&fake_gh_dir, "backend"), 0);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn knit_land_regenerates_an_untouched_stale_plan_and_warns_about_an_edited_one() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) = ready_two_repo_bundle(&root);
+    let plan_path = workspace.join(".knit/land-plans/venue-capacity.land.json");
+    commit_after_planning(&workspace, &fake_gh_dir);
+
+    let shown = knit_with_fake_gh(&workspace, ["land"], &fake_bin, &fake_gh_dir);
+    assert!(
+        shown
+            .contains("The bundle changed after the landing plan was made, so Knit regenerated it"),
+        "{shown}"
+    );
+    knit_with_fake_gh(&workspace, ["land", "validate"], &fake_bin, &fake_gh_dir);
+
+    let mut plan = read(&plan_path);
+    plan["maxParallel"] = json!(1);
+    write(&plan_path, &plan);
+    append_line(
+        &workspace.join(".knit/worktrees/venue-capacity/frontend/app.txt"),
+        "another fix",
+    );
+    knit(&workspace, ["commit", "--all", "-m", "Another fix"]);
+
+    let shown = knit_with_fake_gh(&workspace, ["land"], &fake_bin, &fake_gh_dir);
+    assert!(
+        shown.contains("this plan was made before the bundle's latest commits and has edits Knit will not overwrite, so it cannot be applied. Regenerate it with `knit --bundle venue-capacity land plan --force` and make the edits again."),
+        "{shown}"
+    );
+    assert_eq!(read(&plan_path), plan);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn an_explicit_stale_plan_is_never_regenerated_and_names_the_command_that_fixes_it() {
+    let root = unique_temp_dir();
+    let (workspace, fake_bin, fake_gh_dir) = ready_two_repo_bundle(&root);
+    let default_path = workspace.join(".knit/land-plans/venue-capacity.land.json");
+    let copy = workspace.join("reviewed.land.json");
+    fs::copy(&default_path, &copy).unwrap();
+    commit_after_planning(&workspace, &fake_gh_dir);
+    let _ = fs::remove_file(fake_gh_dir.join("gh-calls.txt"));
+
+    let failed = knit_fails_with_fake_gh_env(
+        &workspace,
+        [
+            "land",
+            "apply",
+            "--no-remote",
+            "--wait",
+            "--plan",
+            copy.to_str().unwrap(),
+        ],
+        &fake_bin,
+        &fake_gh_dir,
+        QUICK_RETRIES,
+    );
+    assert!(
+        failed.contains(&format!(
+            "The landing plan {} was made before the bundle's latest commits.",
+            copy.display()
+        )),
+        "{failed}"
+    );
+    assert!(
+        failed.contains(&format!(
+            "Next: regenerate it with `knit --bundle venue-capacity land plan --force --out {}` and inspect it; edits made to the old plan must be made again.",
+            copy.display()
+        )),
+        "{failed}"
+    );
+    assert!(!failed.contains("Waiting"), "{failed}");
+    assert!(!fake_gh_dir.join("gh-calls.txt").exists());
+
+    // An artifact run refuses it with the same advice, as sentences rather
+    // than a JSON array, and without the advice to repeat the command.
+    let artifact = workspace.join(".knit/bundles/venue-capacity.bundle.json");
+    let run_out = workspace.join("artifact.run.json");
+    let out = workspace.join("artifact.bundle.json");
+    let failed = knit_fails_with_fake_gh_env(
+        &workspace,
+        [
+            "land",
+            "apply",
+            "--from-artifact",
+            artifact.to_str().unwrap(),
+            "--plan",
+            copy.to_str().unwrap(),
+            "--run-out",
+            run_out.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ],
+        &fake_bin,
+        &fake_gh_dir,
+        QUICK_RETRIES,
+    );
+    assert!(
+        failed.contains(&format!(
+            "Next: regenerate it with `knit land plan --from-artifact {} --out {} --force` and inspect it",
+            artifact.display(),
+            copy.display()
+        )),
+        "{failed}"
+    );
+    assert!(!failed.contains("[\""), "{failed}");
+    assert!(!failed.contains("same command again"), "{failed}");
+    assert_eq!(merge_calls(&fake_gh_dir, "backend"), 0);
+    fs::remove_dir_all(root).unwrap();
 }

@@ -474,5 +474,6 @@ pub fn recover(
             ..RunFlags::default()
         },
         local: None,
+        regenerate: None,
     })
 }

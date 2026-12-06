@@ -48,6 +48,38 @@ pub fn generate(
     force: bool,
     json_output: bool,
 ) -> Result<()> {
+    let Some((active, plan, path)) =
+        write_plan(artifact, project_file, out, provider, target, lane, force)?
+    else {
+        return Ok(());
+    };
+    if json_output {
+        println!("{}", serde_json::to_string(&plan)?);
+    } else {
+        display_plan(&active, &plan, &path)?;
+    }
+    Ok(())
+}
+
+/// `knit land plan --force` for a destination, without showing the plan.
+/// `None` when every review is merged and the bundle was closed instead.
+pub(crate) fn regenerate_default(
+    target: Option<&str>,
+    lane: Option<&str>,
+) -> Result<Option<Value>> {
+    Ok(write_plan(None, None, None, None, target, lane, true)?.map(|(_, plan, _)| plan))
+}
+
+#[allow(clippy::type_complexity)]
+fn write_plan(
+    artifact: Option<&Path>,
+    project_file: Option<&Path>,
+    out: Option<&Path>,
+    provider: Option<&str>,
+    target: Option<&str>,
+    lane: Option<&str>,
+    force: bool,
+) -> Result<Option<(ActiveBundle, Value, PathBuf)>> {
     let active = match artifact {
         Some(p) => ActiveBundle::unlocked(std::env::current_dir()?, p.into(), read_json(p)?),
         None => {
@@ -73,7 +105,7 @@ pub fn generate(
     {
         let mut locked = crate::store::load_active_bundle_for_update()?;
         crate::commands::bundle::close_if_merged(&mut locked, Some(&plan))?;
-        return Ok(());
+        return Ok(None);
     }
     if plan["steps"].as_array().is_some_and(Vec::is_empty) {
         bail!("every review is merged; the plan has nothing left to land");
@@ -88,12 +120,7 @@ pub fn generate(
         std::fs::create_dir_all(parent)?;
     }
     write_json(&path, &plan)?;
-    if json_output {
-        println!("{}", serde_json::to_string(&plan)?);
-    } else {
-        display_plan(&active, &plan, &path)?;
-    }
-    Ok(())
+    Ok(Some((active, plan, path)))
 }
 
 pub(super) fn build(
@@ -475,7 +502,7 @@ pub(super) fn build(
     }
     let result = validation(&plan, Some(bundle), Some(project));
     if result["valid"] != true {
-        bail!("{}", result["errors"]);
+        return Err(super::graph::invalid_plan(&result, None, None));
     }
     Ok(plan)
 }
