@@ -15,7 +15,7 @@ use crate::store::{load_global_config, save_global_config};
 use crate::token_entry::{read_token, redact};
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Read};
 use std::time::Duration;
 
 /// Verification and introspection requests are bounded and never follow
@@ -693,7 +693,7 @@ fn prompt_service_url(remote_name: &str) -> Result<String> {
 
 fn prompt_input(message: &str) -> Result<String> {
     print!("{message}");
-    io::stdout().flush()?;
+    crate::output::flush(crate::output::Stream::Out);
     let mut input = String::new();
     if io::stdin().read_line(&mut input)? == 0 {
         bail!("Setup cancelled: input closed.");
@@ -704,6 +704,7 @@ fn prompt_input(message: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     fn remote(url: &str, token: Option<&str>) -> KnitRemote {
         KnitRemote {

@@ -1,12 +1,58 @@
 use std::env;
-use std::fmt::Display;
-use std::io::IsTerminal;
+use std::fmt::{self, Display};
+use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// When set, `human!` lines go to stderr instead of stdout. A `--json` command
-/// flips this once at startup so stdout carries only its machine-readable
-/// document while progress lines stay visible on stderr.
+// `lib.rs` declares this module first with `#[macro_use]`, so these replace the
+// standard print macros crate-wide; those panic once a pipe's reader is gone.
+macro_rules! print {
+    ($($arg:tt)*) => {
+        $crate::output::write_stream($crate::output::Stream::Out, format_args!($($arg)*), false)
+    };
+}
+
+macro_rules! println {
+    () => {
+        $crate::output::write_stream($crate::output::Stream::Out, format_args!(""), true)
+    };
+    ($($arg:tt)*) => {
+        $crate::output::write_stream($crate::output::Stream::Out, format_args!($($arg)*), true)
+    };
+}
+
+macro_rules! eprint {
+    ($($arg:tt)*) => {
+        $crate::output::write_stream($crate::output::Stream::Err, format_args!($($arg)*), false)
+    };
+}
+
+macro_rules! eprintln {
+    () => {
+        $crate::output::write_stream($crate::output::Stream::Err, format_args!(""), true)
+    };
+    ($($arg:tt)*) => {
+        $crate::output::write_stream($crate::output::Stream::Err, format_args!($($arg)*), true)
+    };
+}
+
+/// Print a human progress/status line: stdout normally, stderr when a `--json`
+/// command has claimed stdout for its machine-readable document.
+#[macro_export]
+macro_rules! human {
+    ($($arg:tt)*) => {
+        $crate::output::write_stream($crate::output::human_stream(), format_args!($($arg)*), true)
+    };
+}
+
+#[derive(Clone, Copy)]
+pub enum Stream {
+    Out,
+    Err,
+}
+
 static HUMAN_LINES_TO_STDERR: AtomicBool = AtomicBool::new(false);
+static STDOUT_CLOSED: AtomicBool = AtomicBool::new(false);
+static STDERR_CLOSED: AtomicBool = AtomicBool::new(false);
 
 pub fn route_human_lines_to_stderr() {
     HUMAN_LINES_TO_STDERR.store(true, Ordering::Relaxed);
@@ -16,17 +62,83 @@ pub fn human_lines_to_stderr() -> bool {
     HUMAN_LINES_TO_STDERR.load(Ordering::Relaxed)
 }
 
-/// Print a human progress/status line: stdout normally, stderr when a `--json`
-/// command has claimed stdout for its machine-readable document.
-#[macro_export]
-macro_rules! human {
-    ($($arg:tt)*) => {{
-        if $crate::output::human_lines_to_stderr() {
-            eprintln!($($arg)*);
-        } else {
-            println!($($arg)*);
+pub fn human_stream() -> Stream {
+    if human_lines_to_stderr() {
+        Stream::Err
+    } else {
+        Stream::Out
+    }
+}
+
+/// Write one message; once the stream's reader is gone, output to it is dropped.
+// SIGPIPE stays ignored: dying at a progress line could stop a multi-repo
+// commit, land or merge before its ledger write, rollback or lock release.
+#[cfg(not(test))]
+pub fn write_stream(stream: Stream, args: fmt::Arguments<'_>, newline: bool) {
+    if closed(stream).load(Ordering::Relaxed) {
+        return;
+    }
+    let result = match stream {
+        Stream::Out => write_message(io::stdout().lock(), args, newline),
+        Stream::Err => write_message(io::stderr().lock(), args, newline),
+    };
+    settle(stream, result);
+}
+
+// The test harness only captures output written by the standard macros.
+#[cfg(test)]
+pub fn write_stream(stream: Stream, args: fmt::Arguments<'_>, newline: bool) {
+    match (stream, newline) {
+        (Stream::Out, false) => std::print!("{args}"),
+        (Stream::Out, true) => std::println!("{args}"),
+        (Stream::Err, false) => std::eprint!("{args}"),
+        (Stream::Err, true) => std::eprintln!("{args}"),
+    }
+}
+
+/// Flush a prompt written with `print!` or `eprint!` before reading the answer.
+pub fn flush(stream: Stream) {
+    if closed(stream).load(Ordering::Relaxed) {
+        return;
+    }
+    let result = match stream {
+        Stream::Out => io::stdout().flush(),
+        Stream::Err => io::stderr().flush(),
+    };
+    settle(stream, result);
+}
+
+#[cfg(not(test))]
+fn write_message(mut out: impl Write, args: fmt::Arguments<'_>, newline: bool) -> io::Result<()> {
+    out.write_fmt(args)?;
+    if newline {
+        out.write_all(b"\n")?;
+    }
+    Ok(())
+}
+
+fn closed(stream: Stream) -> &'static AtomicBool {
+    match stream {
+        Stream::Out => &STDOUT_CLOSED,
+        Stream::Err => &STDERR_CLOSED,
+    }
+}
+
+// Windows reports a closed pipe as ERROR_NO_DATA, which std also maps to BrokenPipe.
+fn settle(stream: Stream, result: io::Result<()>) {
+    match result {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+            closed(stream).store(true, Ordering::Relaxed);
         }
-    }};
+        Err(error) => {
+            let name = match stream {
+                Stream::Out => "stdout",
+                Stream::Err => "stderr",
+            };
+            panic!("failed printing to {name}: {error}")
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
