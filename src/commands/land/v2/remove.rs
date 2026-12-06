@@ -31,9 +31,13 @@ pub fn remove(
     let result = super::graph::validation(&plan, Some(&bundle), Some(&project));
     if result["valid"] != true {
         bail!(
-            "the plan would no longer be valid without {}: {}",
+            "Knit did not remove {}: the plan would not be valid afterwards.\n{}",
             ids.join(", "),
-            result["errors"]
+            super::graph::invalid_plan(
+                &result,
+                Some(&path),
+                Some(&super::freshness::regenerate_command(&active, &plan, &path))
+            )
         );
     }
     write_json(&path, &plan)?;

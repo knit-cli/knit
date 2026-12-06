@@ -961,6 +961,11 @@ api_pr_json() {
     draft="true"
   fi
   head_oid="$pr_repo-head"
+  # Like GitHub, a review's head is its branch's tip on the remote.
+  pushed="$(git ls-remote origin "refs/heads/$head" 2>/dev/null | cut -f1)"
+  if [ -n "$pushed" ]; then
+    head_oid="$pushed"
+  fi
   if [ "$head" = "knit/revert-$pr_repo" ] && [ -f "$GH_FAKE_DIR/revert-head-$pr_repo" ]; then
     head_oid="$(cat "$GH_FAKE_DIR/revert-head-$pr_repo")"
   elif [ "$head" != "knit/revert-$pr_repo" ] && [ -f "$GH_FAKE_DIR/head-$pr_repo" ]; then
@@ -1159,6 +1164,10 @@ case "$sub" in
           base="$2"
           shift 2
           ;;
+        --head)
+          printf '%s\n' "$2" > "$GH_FAKE_DIR/create-$repo.head"
+          shift 2
+          ;;
         *)
           shift
           ;;
@@ -1254,6 +1263,15 @@ case "$sub" in
     fi
     review="${GH_FAKE_REVIEW:-}"
     head_oid="$pr_repo-head"
+    # Like GitHub, a review's head is its branch's tip on the remote.
+    pushed_branch="$head"
+    if [ -f "$GH_FAKE_DIR/create-$pr_repo.head" ] && [ "$head" != "knit/revert-$pr_repo" ]; then
+      pushed_branch="$(cat "$GH_FAKE_DIR/create-$pr_repo.head")"
+    fi
+    pushed="$(git ls-remote origin "refs/heads/$pushed_branch" 2>/dev/null | cut -f1)"
+    if [ -n "$pushed" ]; then
+      head_oid="$pushed"
+    fi
     if [ "$head" = "knit/revert-$pr_repo" ] && [ -f "$GH_FAKE_DIR/revert-head-$pr_repo" ]; then
       head_oid="$(cat "$GH_FAKE_DIR/revert-head-$pr_repo")"
     elif [ "$head" != "knit/revert-$pr_repo" ] && [ -f "$GH_FAKE_DIR/head-$pr_repo" ]; then
@@ -1374,6 +1392,7 @@ case "$sub" in
       esac
     done
     printf '%s %s\n' "$pr_repo" "$method" >> "$GH_FAKE_DIR/merge-methods.txt"
+    printf '%s\n' "$*" >> "$GH_FAKE_DIR/merge-args-$pr_repo.txt"
     merge_head="knit/venue-capacity"
     merged_marker="merged-$pr_repo"
     if [ -f "$GH_FAKE_DIR/revert-$pr_repo.number" ] && [ "${url##*/}" = "$(cat "$GH_FAKE_DIR/revert-$pr_repo.number")" ]; then
@@ -1753,8 +1772,11 @@ fn fake_github_pr_json(dir: &Path, number: &str) -> String {
     let base =
         fs::read_to_string(dir.join("api-backend.base")).unwrap_or_else(|_| "main".to_string());
     let base = base.trim();
+    let head = fs::read_to_string(dir.join("head-backend"))
+        .map(|head| head.trim().to_owned())
+        .unwrap_or_else(|_| "backend-head".to_owned());
     format!(
-        "{{\"number\":{number},\"html_url\":\"https://github.com/acme/backend/pull/{number}\",\"state\":\"{state}\",\"title\":\"backend PR\",\"body\":\"Existing body\",\"draft\":false,\"head\":{{\"ref\":\"knit/artifact-publish\",\"sha\":\"backend-head\"}},\"base\":{{\"ref\":\"{base}\"}},\"merged\":{merged_flag},\"mergeable\":true,\"mergeable_state\":\"clean\"}}"
+        "{{\"number\":{number},\"html_url\":\"https://github.com/acme/backend/pull/{number}\",\"state\":\"{state}\",\"title\":\"backend PR\",\"body\":\"Existing body\",\"draft\":false,\"head\":{{\"ref\":\"knit/artifact-publish\",\"sha\":\"{head}\"}},\"base\":{{\"ref\":\"{base}\"}},\"merged\":{merged_flag},\"mergeable\":true,\"mergeable_state\":\"clean\"}}"
     )
 }
 

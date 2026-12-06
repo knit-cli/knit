@@ -4,10 +4,16 @@ mod base_commits;
 mod branch_checkout;
 pub(crate) mod checkouts;
 mod destinations;
+mod freshness;
 mod gates;
+pub(crate) use freshness::{
+    assess, edited_error, regenerate_command, stale_error, staleness, Freshness,
+};
 mod generate;
 pub use destinations::destinations;
-pub(crate) use generate::{default_plan, destination_path, merged_review_repos};
+pub(crate) use generate::{
+    default_plan, destination_path, merged_review_repos, regenerate_default,
+};
 mod graph;
 mod mergeability;
 pub(crate) use mergeability::KnownNoEffect;
@@ -37,12 +43,14 @@ pub(super) use generate::display_plan;
 pub use generate::generate;
 #[cfg(test)]
 pub(crate) use graph::bundle_fingerprint;
-pub(crate) use graph::{bundle_fingerprint_is_stale, canonical_hash, strings, validation};
+pub(crate) use graph::{
+    bundle_fingerprint_is_stale, canonical_hash, plan_errors, strings, validation,
+};
 pub(crate) use journal::{next_line, run_is_quiescent};
 pub(super) use recover::immutable_plan_path;
 pub use recover::recover;
 pub use runtime::{apply, ArtifactApply, RunFlags};
-pub(super) use runtime::{local_apply, LocalApply};
+pub(super) use runtime::{local_apply, refuse_unrecorded_commits, LocalApply};
 use serde_json::Value;
 use std::path::Path;
 
@@ -54,8 +62,8 @@ pub fn validate(
     target: Option<&str>,
     lane: Option<&str>,
 ) -> Result<()> {
-    let plan: Value = match plan {
-        Some(plan) => read_json(plan)?,
+    let (path, plan, regenerate) = match plan {
+        Some(plan) => (plan.to_path_buf(), read_json::<Value>(plan)?, None),
         None => {
             let active = crate::store::load_active_bundle()?;
             let path = destination_path(&active, target, lane);
@@ -66,7 +74,9 @@ pub fn validate(
                     active.bundle.id
                 );
             }
-            read_json(&path)?
+            let plan: Value = read_json(&path)?;
+            let regenerate = regenerate_command(&active, &plan, &path);
+            (path, plan, Some(regenerate))
         }
     };
     let bundle = bundle.map(read_json::<Value>).transpose()?;
@@ -74,7 +84,11 @@ pub fn validate(
     let result = validation(&plan, bundle.as_ref(), project.as_ref());
     println!("{}", serde_json::to_string(&result)?);
     if result["valid"] != true {
-        bail!("Landing plan is invalid");
+        return Err(graph::invalid_plan(
+            &result,
+            Some(&path),
+            regenerate.as_deref(),
+        ));
     }
     Ok(())
 }

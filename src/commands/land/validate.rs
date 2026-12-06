@@ -224,6 +224,7 @@ pub(super) fn preflight_publications(
             continue;
         }
         ensure_open_and_ready(repo_id, &pr)?;
+        ensure_planned_head(active, plan, repo_id, pr.head_ref_oid.as_deref())?;
         if step.step_type == LandStepKind::WaitChecks || step.wait_for_checks.unwrap_or(true) {
             let runs = forge.check_runs(
                 &target,
@@ -236,6 +237,35 @@ pub(super) fn preflight_publications(
         }
     }
     Ok(())
+}
+
+/// Refuses a review whose head is not the commit the plan recorded for it. A
+/// plan without a recorded head for the repository is not checked.
+pub(super) fn ensure_planned_head(
+    active: &ActiveBundle,
+    plan: &LandPlan,
+    repo_id: &str,
+    live: Option<&str>,
+) -> Result<()> {
+    let (Some(planned), Some(live)) = (plan.bundle_heads.get(repo_id), live) else {
+        return Ok(());
+    };
+    if planned == live {
+        return Ok(());
+    }
+    let bundle = &active.bundle.id;
+    let mut regenerate = format!("knit --bundle {bundle} land plan --schema-version 0.1 --force");
+    if let Some(lane) = &plan.lane {
+        regenerate.push_str(&format!(" --lane {lane}"));
+    } else if let Some(target) = &plan.target_branch {
+        regenerate.push_str(&format!(" --target {target}"));
+    }
+    let (_, repo, checkout) = repo_context(active, repo_id)?;
+    let branch = repo.feature_branch.as_deref().unwrap_or_default();
+    bail!(
+        "{repo_id}: the review's head is {live}, but the landing plan was made from {planned}, so Knit did not merge it.\nNext: to land {planned}, push it with `knit --bundle {bundle} push` and apply again. To land {live}, take it into the bundle with `git -C {} pull --ff-only origin {branch}` and `knit --bundle {bundle} sync`, regenerate the plan with `{regenerate}`, inspect it, and apply again.",
+        checkout.display()
+    )
 }
 
 fn ensure_checks_ready(repo_id: &str, runs: &[CheckRun]) -> Result<()> {
