@@ -131,7 +131,7 @@ pub(super) fn build(
     target: Option<&str>,
     lane: Option<&str>,
 ) -> Result<Value> {
-    super::gates::validate_project(project)?;
+    super::gates::validate_project(project, super::gates::ProjectCheck::Authoring)?;
     if target.is_none() && lane.is_none() {
         for publication in &active.bundle.publications {
             let recorded_target = &project["landing"]["targets"][&publication.base_branch];

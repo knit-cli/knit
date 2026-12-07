@@ -40,6 +40,9 @@ struct Artifacts {
     plans: Vec<PlanRecord>,
     #[serde(default)]
     runs: Vec<RunRecord>,
+    /// Runs per bundle whose project snapshot is valid only as a record.
+    #[serde(skip)]
+    recorded: BTreeMap<String, usize>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -294,7 +297,9 @@ fn retain_record(root: &Path, record: &PlanRecord) -> Result<()> {
     private_save(&path, &serde_json::to_value(retained)?)
 }
 
-fn validate_historical_run(run: &Value, bundle: &str, project_id: &str) -> Result<()> {
+/// Whether the run's project snapshot is valid only as a record, which a sync
+/// remote running an older Knit refuses.
+fn validate_historical_run(run: &Value, bundle: &str, project_id: &str) -> Result<bool> {
     let plan = &run["plan"];
     if run["kind"] != "KnitLandRun"
         || plan["kind"] != "KnitLandPlan"
@@ -326,8 +331,27 @@ fn validate_historical_run(run: &Value, bundle: &str, project_id: &str) -> Resul
                 crate::commands::land::v2::plan_errors(&snapshot, "The landing run's plan")
             );
         }
+        return Ok(crate::commands::land::v2::validate_project(
+            project,
+            crate::commands::land::v2::ProjectCheck::Authoring,
+        )
+        .is_err());
     }
-    Ok(())
+    Ok(false)
+}
+
+fn report_unsynced(runs: usize, bundles: &BTreeSet<String>, reason: &str) {
+    let shown: Vec<&str> = bundles.iter().take(3).map(String::as_str).collect();
+    let more = match bundles.len() - shown.len() {
+        0 => String::new(),
+        rest => format!(" and {rest} more"),
+    };
+    crate::human!(
+        "{} {runs} {} of {}{more}: {reason}. Their landing plans and runs stay local.",
+        crate::output::warn("Landing history not synced:"),
+        if runs == 1 { "run" } else { "runs" },
+        shown.join(", ")
+    );
 }
 
 fn outgoing(root: &Path, index: &SyncIndex) -> Result<Artifacts> {
@@ -404,7 +428,7 @@ fn outgoing_scoped(root: &Path, index: &SyncIndex, bundle_slug: Option<&str>) ->
     let mut histories: BTreeMap<String, BTreeMap<String, ExecutedPlan>> = BTreeMap::new();
     let mut run_hashes = BTreeMap::new();
     let mut deferred_authored = std::collections::BTreeSet::new();
-    let mut withheld: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+    let mut withheld: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
     for path in json_files(&root.join(".knit/land-runs"), ".run.json")? {
         let run: Value = read_json(&path)?;
         if run["schemaVersion"] != "0.2" {
@@ -453,12 +477,15 @@ fn outgoing_scoped(root: &Path, index: &SyncIndex, bundle_slug: Option<&str>) ->
         // One old receipt that today's validation refuses must not hold back
         // every other bundle. Its whole bundle stays local: uploading the
         // bundle's other revisions without it would rewrite their ancestry.
-        if let Err(reason) = validate_historical_run(&run, bundle, &index.project) {
-            withheld
-                .entry(format!("{reason:#}"))
-                .or_default()
-                .insert(bundle.to_owned());
-            continue;
+        match validate_historical_run(&run, bundle, &index.project) {
+            Ok(true) => *result.recorded.entry(bundle.to_owned()).or_default() += 1,
+            Ok(false) => {}
+            Err(reason) => {
+                let (runs, bundles) = withheld.entry(format!("{reason:#}")).or_default();
+                *runs += 1;
+                bundles.insert(bundle.to_owned());
+                continue;
+            }
         }
         let plan = &run["plan"];
         let key = plan_key(plan)?;
@@ -505,19 +532,16 @@ fn outgoing_scoped(root: &Path, index: &SyncIndex, bundle_slug: Option<&str>) ->
     }
     // Named once per reason: these are usually old receipts that a later
     // validation rule refuses, and every routine sync would repeat them.
-    for (reason, bundles) in &withheld {
-        let shown: Vec<&str> = bundles.iter().take(3).map(String::as_str).collect();
-        let more = match bundles.len().saturating_sub(shown.len()) {
-            0 => String::new(),
-            rest => format!(" and {rest} more"),
-        };
-        crate::human!(
-            "{} {}{more}: {reason}. Their landing plans and runs stay local.",
-            crate::output::warn("Landing history not synced:"),
-            shown.join(", ")
-        );
+    for (reason, (runs, bundles)) in &withheld {
+        report_unsynced(*runs, bundles, reason);
     }
-    let withheld: std::collections::BTreeSet<String> = withheld.into_values().flatten().collect();
+    let withheld: BTreeSet<String> = withheld
+        .into_values()
+        .flat_map(|(_, bundles)| bundles)
+        .collect();
+    result
+        .recorded
+        .retain(|bundle, _| !withheld.contains(bundle));
     let withheld_plan = |plan: &Value| {
         plan["bundleId"]
             .as_str()
@@ -860,7 +884,7 @@ pub(super) fn push_plans_scoped_at(
     let _lock = crate::store::acquire_named_lock(root, "landing-sync")?;
     let project = resolve_project_id(root, config, project)?;
     let mut index = load_index(root, &project, remote_name)?;
-    let payload = match bundle_slug {
+    let mut payload = match bundle_slug {
         Some(_) => outgoing_scoped(root, &index, bundle_slug)?,
         None => outgoing(root, &index)?,
     };
@@ -881,16 +905,53 @@ pub(super) fn push_plans_scoped_at(
     if !payload.plans.is_empty() {
         super::push::add_missing_hosted_repos_for_landing(root, client, &project)?;
     }
-    let mut body = serde_json::to_value(&payload)?;
-    if let Some(slug) = bundle_slug {
-        body["bundleSlug"] = json!(slug);
-    }
-    let _: Value = client
-        .request_json(
+    let post = |payload: &Artifacts| -> Result<super::HttpResponse> {
+        let mut body = serde_json::to_value(payload)?;
+        if let Some(slug) = bundle_slug {
+            body["bundleSlug"] = json!(slug);
+        }
+        client.request(
             "POST",
             &format!("/projects/{project}/landing-artifacts"),
             Some(&body),
         )
+    };
+    let mut response = post(&payload)?;
+    let refused: BTreeSet<String> = payload
+        .plans
+        .iter()
+        .map(|record| &record.bundle_slug)
+        .chain(payload.runs.iter().map(|record| &record.bundle_slug))
+        .filter(|bundle| payload.recorded.contains_key(*bundle))
+        .cloned()
+        .collect();
+    // A sync remote running an older Knit checks a recorded merge order as
+    // configuration being written and refuses the whole upload.
+    if response.status == 422
+        && response
+            .body
+            .contains("repoOrder names unknown project repository")
+        && !refused.is_empty()
+    {
+        payload
+            .plans
+            .retain(|record| !refused.contains(&record.bundle_slug));
+        payload
+            .runs
+            .retain(|record| !refused.contains(&record.bundle_slug));
+        let rest = !payload.plans.is_empty() || !payload.runs.is_empty();
+        if rest {
+            response = post(&payload)?;
+        }
+        if !rest || (200..300).contains(&response.status) {
+            let runs = refused.iter().map(|bundle| payload.recorded[bundle]).sum();
+            report_unsynced(runs, &refused, "the sync remote runs an older Knit that refuses their recorded merge order, which names repositories the project did not have yet");
+        }
+        if !rest {
+            return Ok(());
+        }
+    }
+    let _: Value = super::client::decode_response(response)
         .map_err(|error| hosted_project_hint(error, &project))?;
     // The server commits the import atomically. Only record ancestry after it
     // accepts; a lost response is safe to retry by immutable content hash.

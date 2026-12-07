@@ -71,6 +71,7 @@ impl Server {
                 reader.read_exact(&mut body).unwrap();
                 let mut state = shared.lock().unwrap();
                 let mut code = 200;
+                let mut message = "conflicting revision".to_owned();
                 let mut response = None;
                 let recipes = request.contains("/api/v1/projects/demo/landing-recipes ");
                 let executing = state["execution"] == true;
@@ -129,6 +130,26 @@ impl Server {
                             && (p["bundleSnapshot"].is_null() || p["projectSnapshot"].is_null())
                         {
                             code = 422;
+                            break;
+                        }
+                        // A host running an older Knit validates a recorded
+                        // merge order as configuration being written.
+                        let snapshot = &p["projectSnapshot"];
+                        let absent = snapshot["landing"]["merge"]["repoOrder"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .find(|id| {
+                                !snapshot["repos"]
+                                    .as_array()
+                                    .is_some_and(|repos| repos.iter().any(|r| r["id"] == **id))
+                            });
+                        if let (true, Some(id)) = (state["rejectRecordedOrder"] == true, absent) {
+                            code = 422;
+                            message = format!(
+                                "repoOrder names unknown project repository `{}`",
+                                id.as_str().unwrap()
+                            );
                             break;
                         }
                         if let Some(known) = imported["plans"]
@@ -231,7 +252,7 @@ impl Server {
                         json!({"data":*state})
                     }
                 } else {
-                    json!({"error":{"message":"conflicting revision"}})
+                    json!({"error":{"message":message}})
                 }
                 .to_string();
                 write!(stream,"HTTP/1.1 {code} Result\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{output}",output.len()).unwrap();
@@ -625,7 +646,7 @@ fn tampered_embedded_plan_keeps_its_bundle_history_local() {
         write(&path_of(&root), &run);
         let output = knit(&root, ["sync", "push", "--plans", "--remote", "hosted"]);
         assert!(
-            output.contains("Landing history not synced: demo"),
+            output.contains("Landing history not synced: 1 run of demo:"),
             "{output}"
         );
         assert!(output.contains(reason), "{reason}: {output}");
@@ -837,7 +858,7 @@ fn missing_historical_project_refuses_before_any_request_and_an_invalid_one_stay
             // landing history local and names it, instead of failing the sync.
             let output = knit(&root, ["sync", "push", "--plans", "--remote", "hosted"]);
             assert!(
-                output.contains("Landing history not synced: demo"),
+                output.contains("Landing history not synced: 1 run of demo:"),
                 "{output}"
             );
             assert!(output.contains("project snapshot"), "{output}");
@@ -1340,4 +1361,217 @@ kill -9 "$PPID""#
     assert_eq!(runs, 1);
     assert!(server.state.lock().unwrap()["ownership"].is_null());
     fs::remove_dir_all(dir).unwrap();
+}
+
+/// Rewrite the offline runs as if they were made from a project whose merge
+/// order named `docs` before `docs` was a repository of the project.
+fn record_order_naming_absent_repo(root: &Path) {
+    for name in ["z-first", "a-second"] {
+        let path = root.join(format!(".knit/land-runs/{name}.run.json"));
+        let mut run: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let plan = &mut run["plan"];
+        assert_eq!(
+            plan["projectFingerprint"],
+            json!(hash(&plan["projectShape"]))
+        );
+        plan["projectShape"]["landing"]["merge"] = json!({"repoOrder":["service","docs"]});
+        plan["projectFingerprint"] = json!(hash(&plan["projectShape"]));
+        run["planHash"] = json!(hash(&run["plan"]));
+        run["sourceProject"]["landing"]["merge"] = json!({"repoOrder":["service","docs"]});
+        if name == "a-second" {
+            write(&root.join(".knit/land-plans/demo.land.json"), &run["plan"]);
+        }
+        write(&path, &run);
+    }
+}
+
+#[test]
+fn a_recorded_merge_order_naming_a_repository_the_project_lacked_syncs_and_validates_on_the_host() {
+    let _execution = EXECUTION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::new();
+    let root = unique_temp_dir();
+    offline_history(&root, &server);
+    record_order_naming_absent_repo(&root);
+    let output = knit(&root, ["sync", "push", "--plans", "--remote", "hosted"]);
+    assert!(!output.contains("not synced"), "{output}");
+    let imported = server.state.lock().unwrap().clone();
+    assert_eq!(imported["runs"].as_array().unwrap().len(), 2, "{output}");
+    let plans = imported["plans"].as_array().unwrap();
+    assert_eq!(plans.len(), 2, "{output}");
+    // The host validates each uploaded revision with these exact documents.
+    for (index, record) in plans.iter().enumerate() {
+        assert_eq!(
+            record["projectSnapshot"]["landing"]["merge"]["repoOrder"],
+            json!(["service", "docs"])
+        );
+        let dir = root.join(format!("host-{index}"));
+        write(&dir.join("plan.json"), &record["plan"]);
+        write(&dir.join("bundle.json"), &record["bundleSnapshot"]);
+        write(&dir.join("project.json"), &record["projectSnapshot"]);
+        let result = knit(
+            &dir,
+            [
+                "land",
+                "validate",
+                "--plan",
+                "plan.json",
+                "--from-artifact",
+                "bundle.json",
+                "--project-file",
+                "project.json",
+                "--json",
+            ],
+        );
+        assert!(result.contains(r#""valid":true"#), "{result}");
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn authoring_still_refuses_a_merge_order_naming_a_repository_outside_the_project() {
+    let _execution = EXECUTION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::new();
+    let root = unique_temp_dir();
+    offline_history(&root, &server);
+    let project_file = root.join(".knit/projects/demo.project.json");
+    let mut project: Value = serde_json::from_slice(&fs::read(&project_file).unwrap()).unwrap();
+    project["landing"]["merge"] = json!({"repoOrder":["service","docs"]});
+    write(&project_file, &project);
+    let today = "repoOrder names unknown project repository `docs`, which is not a repository of project `demo`. If bundles track `docs` directly, add it to the project as an observed repository (observed repositories are not added to new bundles): `knit project add docs <path> --observe`.";
+    let generated = knit_fails(
+        &root,
+        [
+            "land",
+            "plan",
+            "--force",
+            "--from-artifact",
+            ".knit/bundles/demo.bundle.json",
+            "--project-file",
+            ".knit/projects/demo.project.json",
+            "--out",
+            "new.land.json",
+        ],
+    );
+    assert!(generated.contains(today), "{generated}");
+    let validated = knit_fails(
+        &root,
+        [
+            "land",
+            "validate",
+            "--plan",
+            ".knit/land-plans/demo.land.json",
+            "--from-artifact",
+            ".knit/bundles/demo.bundle.json",
+            "--project-file",
+            ".knit/projects/demo.project.json",
+        ],
+    );
+    assert!(validated.contains(today), "{validated}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_recorded_snapshot_whose_steps_name_a_repository_it_lacks_stays_local_without_authoring_advice()
+{
+    let _execution = EXECUTION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path_of = |root: &Path| root.join(".knit/land-runs/z-first.run.json");
+    type Tampering = (&'static str, fn(&mut Value));
+    let tamperings: [Tampering; 2] = [
+        ("unknown repository ghost", |run| {
+            let mut step = run["plan"]["steps"][0].clone();
+            step["id"] = json!("ghost-inspect");
+            step["repoId"] = json!("ghost");
+            run["plan"]["steps"].as_array_mut().unwrap().push(step);
+        }),
+        ("steps names unknown project repository `ghost`", |run| {
+            run["sourceProject"]["landing"]["steps"][0]["repoId"] = json!("ghost");
+            run["plan"]["projectShape"]["landing"] = run["sourceProject"]["landing"].clone();
+            run["plan"]["projectFingerprint"] = json!(hash(&run["plan"]["projectShape"]));
+        }),
+    ];
+    for (reason, tamper) in tamperings {
+        let server = Server::new();
+        let root = unique_temp_dir();
+        offline_history(&root, &server);
+        let mut run: Value = serde_json::from_slice(&fs::read(path_of(&root)).unwrap()).unwrap();
+        tamper(&mut run);
+        run["planHash"] = json!(hash(&run["plan"]));
+        write(&path_of(&root), &run);
+        let output = knit(&root, ["sync", "push", "--plans", "--remote", "hosted"]);
+        assert!(
+            output.contains("Landing history not synced: 1 run of demo:"),
+            "{output}"
+        );
+        assert!(output.contains(reason), "{reason}: {output}");
+        assert!(!output.contains("--observe"), "{output}");
+        let state = server.state.lock().unwrap().clone();
+        assert!(state["runs"].as_array().unwrap().is_empty(), "{state}");
+        assert!(state["plans"].as_array().unwrap().is_empty(), "{state}");
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn runs_kept_local_for_one_reason_share_one_line_with_their_count() {
+    let server = Server::new();
+    let root = unique_temp_dir();
+    setup(&root, &server.url);
+    for index in 1..=5 {
+        let bundle = format!("bundle-{index}");
+        write(
+            &root.join(format!(".knit/bundles/{bundle}.bundle.json")),
+            &json!({"id":bundle,"projectId":"demo"}),
+        );
+        write(
+            &root.join(format!(".knit/land-runs/{bundle}.run.json")),
+            &json!({"schemaVersion":"0.2","kind":"KnitLandRun","id":format!("run-{index}"),"bundleId":bundle,"status":"succeeded","planHash":"0".repeat(64),"plan":{"kind":"KnitLandPlan","schemaVersion":"0.2","bundleId":bundle}}),
+        );
+    }
+    let output = knit(&root, ["sync", "push", "--plans", "--remote", "hosted"]);
+    assert_eq!(output.matches("not synced").count(), 1, "{output}");
+    assert!(
+        output.contains("Landing history not synced: 5 runs of bundle-1, bundle-2, bundle-3 and 2 more: a landing run has an invalid embedded plan hash or source scope. Their landing plans and runs stay local."),
+        "{output}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_older_host_refusing_a_recorded_merge_order_keeps_only_those_runs_local() {
+    let _execution = EXECUTION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::new();
+    let root = unique_temp_dir();
+    offline_history(&root, &server);
+    record_order_naming_absent_repo(&root);
+    let mut other: Value =
+        serde_json::from_slice(&fs::read(root.join(".knit/bundles/demo.bundle.json")).unwrap())
+            .unwrap();
+    other["id"] = json!("other");
+    write(&root.join(".knit/bundles/other.bundle.json"), &other);
+    knit(
+        &root,
+        [
+            "land",
+            "plan",
+            "--from-artifact",
+            ".knit/bundles/other.bundle.json",
+            "--project-file",
+            ".knit/projects/demo.project.json",
+            "--out",
+            ".knit/land-plans/other.land.json",
+        ],
+    );
+    server.state.lock().unwrap()["rejectRecordedOrder"] = json!(true);
+    let output = knit(&root, ["sync", "push", "--plans", "--remote", "hosted"]);
+    assert_eq!(output.matches("not synced").count(), 1, "{output}");
+    assert!(
+        output.contains("Landing history not synced: 2 runs of demo: the sync remote runs an older Knit that refuses their recorded merge order"),
+        "{output}"
+    );
+    let state = server.state.lock().unwrap().clone();
+    let plans = state["plans"].as_array().unwrap();
+    assert_eq!(plans.len(), 1, "{state}");
+    assert_eq!(plans[0]["bundleSlug"], "other");
+    assert!(state["runs"].as_array().unwrap().is_empty(), "{state}");
+    fs::remove_dir_all(root).unwrap();
 }

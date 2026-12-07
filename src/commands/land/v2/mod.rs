@@ -39,6 +39,7 @@ mod tests;
 pub use super::ownership::unlock;
 use crate::store::read_json;
 use anyhow::{bail, Result};
+pub(crate) use gates::{validate_project, ProjectCheck};
 pub(super) use generate::display_plan;
 pub use generate::generate;
 #[cfg(test)]
