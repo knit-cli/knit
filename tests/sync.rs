@@ -2465,7 +2465,10 @@ fn sync_push_lease_without_saved_hash_does_not_authorize_remote_overwrite() {
         ["sync", "push", "--bundles", "--force-with-lease"],
         &[("KNIT_REMOTE_TOKEN", "test-token")],
     );
-    assert!(failure.contains("local rewrite"), "{failure}");
+    assert!(
+        failure.contains("the remote ledger has entries this workspace lacks"),
+        "{failure}"
+    );
     let body = last_artifact_body(&fake_dir, "quick-fix");
     assert!(body.get("force").is_none());
     assert!(body.get("expectedArtifactHash").is_none());

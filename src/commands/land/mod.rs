@@ -525,13 +525,9 @@ fn finish_successful_land(
     // — a staging lane, a preview branch — is a stop on the way, so the
     // bundle, its worktrees, and its ledger stay live for the next landing.
     if !plan.terminal {
-        crate::commands::remote::sync_active_bundle_to_remote_if_enabled(
-            active,
-            options.remote,
-            options.no_remote,
-        )?;
+        let synced = sync_landed_bundle(active, options);
         print_intermediate_landing_summary(active, plan);
-        return Ok(());
+        return synced;
     }
     if active
         .bundle
@@ -557,11 +553,7 @@ fn finish_successful_land(
     } else {
         archive_landed_bundle(active, options.keep_worktrees)?
     };
-    crate::commands::remote::sync_active_bundle_to_remote_if_enabled(
-        active,
-        options.remote,
-        options.no_remote,
-    )?;
+    let synced = sync_landed_bundle(active, options);
     print_landed_summary(&active.bundle.id, removed_worktrees, options.keep_worktrees);
     tag_landed_bundle(
         active,
@@ -570,7 +562,23 @@ fn finish_successful_land(
         options.remote,
         options.no_remote,
     );
-    Ok(())
+    synced
+}
+
+/// The last sync of a landing whose merges and deployments succeeded. Its
+/// failure leaves only the upload to do, which is not a landing to resume.
+fn sync_landed_bundle(active: &mut ActiveBundle, options: &FinishLandOptions<'_>) -> Result<()> {
+    crate::commands::remote::sync_active_bundle_to_remote_if_enabled(
+        active,
+        options.remote,
+        options.no_remote,
+    )
+    .map_err(|error| {
+        anyhow::anyhow!(
+            "The landing succeeded; only the upload of bundle `{}` to the sync remote is pending.\n{error:#}\nNext: `knit sync push --bundles` finishes the upload.",
+            active.bundle.id
+        )
+    })
 }
 
 /// `knit tag` pins each repo's configured base branch, so it can only speak

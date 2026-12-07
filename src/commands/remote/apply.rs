@@ -160,6 +160,9 @@ pub(super) struct ApplyPolicy<'a> {
     pub(super) wait_for_lock: bool,
     pub(super) create_missing: bool,
     pub(super) merge_diverged: bool,
+    /// Take the remote ledger into a finished local bundle, merging diverged
+    /// ledgers; an open one is left as it is.
+    pub(super) merge_finished: bool,
     pub(super) stop_on_divergence: bool,
     /// Feature branches this pull fetched. When set, the remote heads must
     /// fast-forward the local ones before the ledger is replaced or merged.
@@ -223,6 +226,43 @@ pub(super) fn apply_remote_artifact(
     } else {
         None
     };
+    let mut applied = apply_locked(root, bundle_id, local, project, receipt, payload, policy)?;
+    applied.lock = Some(lock);
+    Ok(applied)
+}
+
+/// [`apply_remote_artifact`] for a caller that already holds the bundle lock
+/// and has `local` as the bundle stands under it.
+pub(super) fn apply_remote_artifact_held(
+    root: &Path,
+    local: ChangeGroup,
+    project: &KnitProject,
+    receipt: &SyncReceipt,
+    payload: Option<ChangeGroup>,
+    policy: &ApplyPolicy,
+) -> Result<Applied> {
+    let bundle_id = local.id.clone();
+    apply_locked(
+        root,
+        &bundle_id,
+        Some(local),
+        project,
+        receipt,
+        payload,
+        policy,
+    )
+}
+
+fn apply_locked(
+    root: &Path,
+    bundle_id: &str,
+    local: Option<ChangeGroup>,
+    project: &KnitProject,
+    receipt: &SyncReceipt,
+    payload: Option<ChangeGroup>,
+    policy: &ApplyPolicy,
+) -> Result<Applied> {
+    let path = bundle_path(root, bundle_id);
     let relation = classify(
         root,
         bundle_id,
@@ -235,7 +275,7 @@ pub(super) fn apply_remote_artifact(
         relation,
         took_remote: false,
         bundle: None,
-        lock: Some(lock),
+        lock: None,
     };
     let (mut local, remote) = match (local, payload) {
         (None, Some(remote)) if relation == Relation::Missing && policy.create_missing => {
@@ -246,7 +286,11 @@ pub(super) fn apply_remote_artifact(
             applied.bundle = Some(created);
             return Ok(applied);
         }
-        (Some(local), Some(remote)) => (local, remote),
+        (Some(local), Some(remote))
+            if !policy.merge_finished || bundle_state(&local) != BundleStatus::Open =>
+        {
+            (local, remote)
+        }
         (local, _) => {
             applied.bundle = local;
             return Ok(applied);
@@ -262,7 +306,7 @@ pub(super) fn apply_remote_artifact(
             "Local and remote ledgers diverged; run `knit --bundle {bundle_id} pull --merge` in {} and retry handoff in.",
             root.display()
         ),
-        Relation::Diverged if policy.merge_diverged => {
+        Relation::Diverged if policy.merge_diverged || policy.merge_finished => {
             let remote = localize_bundle(remote, project)?;
             if let Some(fetched) = policy.fetched {
                 prepare_feature_branches(&remote, Some(fetched))?;
@@ -694,6 +738,52 @@ mod tests {
             Some(".knit/worktrees/feature/backend")
         );
         assert_eq!(merged.synced_artifact_hash("hosted"), Some("h1"));
+    }
+
+    #[test]
+    fn a_finished_bundle_takes_in_what_the_host_recorded() {
+        let root = workspace();
+        let mut local = local_with_worktree(&["landed", "archived-here"]);
+        local.state = Some(BundleState::Archived);
+        save(&root, &local);
+        let policy = ApplyPolicy {
+            merge_finished: true,
+            ..ApplyPolicy::default()
+        };
+        let applied = apply_remote_artifact_held(
+            &root,
+            local,
+            &project(),
+            &receipt("h1"),
+            Some(bundle(&["archived-on-host"])),
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(applied.relation, Relation::Diverged);
+        assert!(applied.took_remote);
+        let merged = saved(&root).unwrap();
+        assert_eq!(
+            nodes(&merged),
+            ["archived-here", "archived-on-host", "created", "landed"]
+        );
+        assert_eq!(merged.state, Some(BundleState::Archived));
+        assert_eq!(merged.synced_artifact_hash("hosted"), Some("h1"));
+    }
+
+    #[test]
+    fn an_open_bundle_takes_nothing_under_the_finished_policy() {
+        for remote in [bundle(&["remote"]), bundle(&["local", "remote"])] {
+            let root = workspace();
+            save(&root, &local_with_worktree(&["local"]));
+            let before = std::fs::read(bundle_path(&root, ID)).unwrap();
+            let policy = ApplyPolicy {
+                merge_finished: true,
+                ..waiting()
+            };
+            let applied = apply(&root, "h1", Some(remote), &policy);
+            assert!(!applied.took_remote);
+            assert_eq!(std::fs::read(bundle_path(&root, ID)).unwrap(), before);
+        }
     }
 
     #[test]
