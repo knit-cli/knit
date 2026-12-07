@@ -2201,6 +2201,16 @@ fn respond_with_json(stream: &mut std::net::TcpStream, body: &str) -> std::io::R
 /// - `hold-artifact-<slug>`: that bundle's artifact POST writes
 ///   `held-artifact-<slug>` and answers only once `release-artifact-<slug>`
 ///   exists
+/// - `ledger-artifacts`: the remote keeps each bundle's ledger in
+///   `<dir>/ledger-<slug>.json`, refuses (plain 409) a non-forced artifact that
+///   lacks any of its entries, and serves it from `GET /bundles/:id`
+/// - `host-entries-<slug>.json` (with `ledger-artifacts`):
+///   `{"after": "<node type>", "entries": [node, ...]}`; each artifact POST
+///   whose payload has a node of that type first moves one entry into the
+///   stored ledger, as a host recording its own entry at that moment. An entry
+///   without `createdAt` gets the current time.
+/// - `landing-authority`: landing plans and runs upload, and landing ownership
+///   is granted and released, so `knit land apply` runs against this remote
 ///
 /// Every request is appended to `<dir>/requests.log` as `METHOD /path`; read
 /// them with [`recorded_requests`].
@@ -2278,6 +2288,24 @@ fn handle_fake_remote_push_request(
         {
             (200, fs::read_to_string(dir.join("landing-plans.json"))?)
         }
+        ("GET" | "POST", ["api", "v1", "projects", _, "landing-artifacts"])
+            if dir.join("landing-authority").exists() =>
+        {
+            (200, r#"{"data":{"plans":[],"runs":[]}}"#.to_string())
+        }
+        ("POST", ["api", "v1", "projects", _, "landing-ownership"])
+            if dir.join("landing-authority").exists() =>
+        {
+            (
+                200,
+                r#"{"data":{"id":"lease-1","token":"lease-token"}}"#.to_string(),
+            )
+        }
+        ("DELETE", ["api", "v1", "projects", _, "landing-ownership", _])
+            if dir.join("landing-authority").exists() =>
+        {
+            (200, r#"{"data":{}}"#.to_string())
+        }
         ("GET", ["api", "v1", "me", "access-token"]) => (
             200,
             r#"{"data":{"scopes":["bundle:push","bundle:read"]}}"#.to_string(),
@@ -2298,7 +2326,9 @@ fn handle_fake_remote_push_request(
         // client uses when the export is slim: served from
         // `<dir>/bundle-<id>.json` when a test staged one.
         ("GET", ["api", "v1", "bundles", bundle_id]) => {
-            match fs::read_to_string(dir.join(format!("bundle-{bundle_id}.json"))) {
+            match fs::read_to_string(dir.join(format!("bundle-{bundle_id}.json")))
+                .or_else(|_| stored_ledger_detail(dir, bundle_id))
+            {
                 Ok(body) => (200, body),
                 Err(_) => (
                     404,
@@ -2504,7 +2534,12 @@ fn handle_fake_remote_push_request(
             let injected = fs::read_to_string(dir.join(format!("fail-artifact-{slug}")))
                 .ok()
                 .and_then(|status| status.trim().parse::<u16>().ok());
-            let result = if let Some(status) = injected {
+            let ledger = (dir.join("ledger-artifacts").exists() && injected.is_none())
+                .then(|| ledger_artifact_post(dir, slug, &body, force))
+                .transpose()?;
+            let result = if let Some(result) = ledger {
+                result
+            } else if let Some(status) = injected {
                 (
                     status,
                     format!(r#"{{"error":{{"message":"stub refused /{path}"}}}}"#),
@@ -2561,6 +2596,96 @@ fn handle_fake_remote_push_request(
         response.len()
     )?;
     stream.flush()
+}
+
+static LEDGER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// `ledger-artifacts` mode of [`spawn_fake_remote_push_api`] for one artifact POST.
+fn ledger_artifact_post(
+    dir: &Path,
+    slug: &str,
+    body: &Value,
+    force: bool,
+) -> std::io::Result<(u16, String)> {
+    use sha2::{Digest, Sha256};
+    let _guard = LEDGER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let stored_path = dir.join(format!("ledger-{slug}.json"));
+    let mut stored: Option<Value> = fs::read(&stored_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let payload = &body["payload"];
+    let has_type = |kind: &str| {
+        payload["nodes"]
+            .as_array()
+            .is_some_and(|nodes| nodes.iter().any(|node| node["type"] == kind))
+    };
+    let hook_path = dir.join(format!("host-entries-{slug}.json"));
+    if let (Some(ledger), Ok(text)) = (stored.as_mut(), fs::read_to_string(&hook_path)) {
+        let mut hook: Value = serde_json::from_str(&text).unwrap();
+        let after = hook["after"].as_str().unwrap().to_string();
+        let queued = hook["entries"].as_array_mut().unwrap();
+        if has_type(&after) && !queued.is_empty() {
+            let mut entry = queued.remove(0);
+            if entry.get("createdAt").is_none() {
+                entry["createdAt"] =
+                    json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+            }
+            ledger["nodes"].as_array_mut().unwrap().push(entry);
+            if hook["entries"].as_array().unwrap().is_empty() {
+                fs::remove_file(&hook_path)?;
+            } else {
+                fs::write(&hook_path, hook.to_string())?;
+            }
+            fs::write(&stored_path, ledger.to_string())?;
+        }
+    }
+    let offered: Vec<&Value> = payload["nodes"]
+        .as_array()
+        .map(|nodes| nodes.iter().map(|node| &node["id"]).collect())
+        .unwrap_or_default();
+    let lacks_stored = stored.as_ref().is_some_and(|ledger| {
+        ledger["nodes"]
+            .as_array()
+            .is_some_and(|nodes| nodes.iter().any(|node| !offered.contains(&&node["id"])))
+    });
+    if lacks_stored && !force {
+        return Ok((
+            409,
+            r#"{"error":{"kind":"conflict","message":"artifact is not a fast-forward of the current ledger"}}"#
+                .to_string(),
+        ));
+    }
+    fs::write(&stored_path, payload.to_string())?;
+    let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(payload).unwrap()));
+    Ok((
+        201,
+        json!({"data": {"id": "art-1", "artifactHash": hash}}).to_string(),
+    ))
+}
+
+/// `GET /bundles/:id` from the ledger `ledger-artifacts` mode stored.
+fn stored_ledger_detail(dir: &Path, bundle_id: &str) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let slug = bundle_id.trim_start_matches("rb-");
+    let _guard = LEDGER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let bytes = fs::read(dir.join(format!("ledger-{slug}.json")))?;
+    let payload: Value = serde_json::from_slice(&bytes)?;
+    let hash = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&payload).unwrap())
+    );
+    Ok(json!({"data": {"id": bundle_id, "slug": slug,
+        "currentArtifact": {"artifactHash": hash, "payload": payload}}})
+    .to_string())
+}
+
+/// The ledger a `ledger-artifacts` fake remote holds for `slug`.
+pub fn stored_ledger(dir: &Path, slug: &str) -> Value {
+    serde_json::from_slice(&fs::read(dir.join(format!("ledger-{slug}.json"))).unwrap()).unwrap()
 }
 
 fn record_request(dir: &Path, method: &str, path: &str) -> std::io::Result<()> {

@@ -3,16 +3,18 @@
 //! sync-on-push.
 
 use super::apply::{
-    already_pushed, pushed_artifact, pushed_content_hash, record_sync_target_for_active,
-    record_sync_target_locked, SyncReceipt,
+    already_pushed, apply_remote_artifact, apply_remote_artifact_held, pushed_artifact,
+    pushed_content_hash, record_sync_target_for_active, record_sync_target_locked, ApplyPolicy,
+    SyncReceipt,
 };
 use super::client::{
     configured_sync_remote_names, decode_response, effective_workspace_config,
-    fetch_project_export, load_project_if_present, normalize_base_url, remote_token_env_name,
-    resolve_project_id, resolve_remote, resolve_sync_remote_names, resolve_token, token_from_env,
-    workspace_config, SyncClient,
+    fetch_bundle_artifact, fetch_project_export, load_project_if_present, normalize_base_url,
+    remote_token_env_name, resolve_project_id, resolve_remote, resolve_sync_remote_names,
+    resolve_token, token_from_env, workspace_config, SyncClient,
 };
 use super::{RemoteArtifact, RemoteBundle, RemoteProject};
+use crate::commands::bundle::{bundle_state, BundleStatus};
 use crate::commands::push::{OriginHeads, PushForce};
 use crate::ids::slugify;
 use crate::model::{ChangeGroup, KnitConfig, KnitProject, KnitRemote, ProjectRepoEntry};
@@ -743,8 +745,28 @@ fn push_active_bundle_to_remote_impl(
         content_hash: None,
     };
     record_sync_target_for_active(active, &receipt)?;
+    let held = active.holds_lock();
+    let artifact = match push_artifact_taking_host_entries(
+        client,
+        &active.root,
+        &project_id,
+        &receipt,
+        &mut active.bundle,
+        force,
+        held,
+    )? {
+        ArtifactPushOutcome::Pushed(artifact) => artifact,
+        ArtifactPushOutcome::RemoteAhead(gap) => {
+            bail!("{}", rejected_artifact_message(&active.bundle, gap))
+        }
+        ArtifactPushOutcome::LeaseMismatch { current } => {
+            bail!(
+                "{}",
+                lease_mismatch_message(&active.bundle.id, current.as_deref())
+            )
+        }
+    };
     let content_hash = pushed_content_hash(&active.bundle)?;
-    let artifact = push_bundle_artifact(client, &pushed_bundle.id, &active.bundle, force)?;
     receipt.artifact_hash = Some(&artifact.artifact_hash);
     receipt.content_hash = Some(&content_hash);
     record_sync_target_for_active(active, &receipt)?;
@@ -1418,7 +1440,9 @@ fn upsert_bundle(
 
 enum ArtifactPushOutcome {
     Pushed(RemoteArtifact),
-    RemoteAhead,
+    /// The remote ledger has entries this one lacks; the gap when the remote
+    /// copy could be read.
+    RemoteAhead(Option<LedgerGap>),
     /// A forced-with-lease push was refused: the remote's current artifact no
     /// longer matches the hash fetched for the lease (someone pushed
     /// meanwhile). Carries the hash the remote reported as current, when it
@@ -1523,9 +1547,118 @@ fn push_bundle_artifact_outcome(
                 });
             }
         }
-        return Ok(ArtifactPushOutcome::RemoteAhead);
+        return Ok(ArtifactPushOutcome::RemoteAhead(None));
     }
     decode_response(response).map(ArtifactPushOutcome::Pushed)
+}
+
+/// Ledger entries only one side records.
+#[derive(Clone, Copy)]
+struct LedgerGap {
+    remote_only: usize,
+    local_only: usize,
+}
+
+impl LedgerGap {
+    fn between(local: &ChangeGroup, remote: &ChangeGroup) -> Self {
+        let only = |side: &ChangeGroup, other: &ChangeGroup| {
+            side.nodes
+                .iter()
+                .filter(|node| !other.nodes.iter().any(|known| known.id == node.id))
+                .count()
+        };
+        Self {
+            remote_only: only(remote, local),
+            local_only: only(local, remote),
+        }
+    }
+}
+
+/// Merge-and-upload rounds before a refused upload is reported: each round
+/// takes in one more write that reached the remote meanwhile.
+const HOST_ENTRY_ROUNDS: usize = 3;
+
+/// Upload `bundle`. When the remote refuses a finished bundle because the host
+/// recorded ledger entries of its own (it archives a bundle whose reviews
+/// merged), take those entries in under the bundle lock and upload the union.
+/// `held` says whether the caller already holds that lock.
+fn push_artifact_taking_host_entries(
+    client: &SyncClient,
+    root: &Path,
+    project_id: &str,
+    receipt: &SyncReceipt,
+    bundle: &mut ChangeGroup,
+    force: PushForce,
+    held: bool,
+) -> Result<ArtifactPushOutcome> {
+    let mut lock = None;
+    let mut taken = 0;
+    for round in 0..=HOST_ENTRY_ROUNDS {
+        let outcome =
+            push_bundle_artifact_outcome(client, receipt.remote_bundle_id, bundle, force)?;
+        if !matches!(outcome, ArtifactPushOutcome::RemoteAhead(_)) {
+            if taken > 0 && matches!(outcome, ArtifactPushOutcome::Pushed(_)) {
+                crate::human!(
+                    "{} {} had recorded {} for {} that this workspace lacked",
+                    out::movement("merged ledgers:"),
+                    receipt.remote_name,
+                    entries(taken),
+                    out::repo(&bundle.id)
+                );
+            }
+            return Ok(outcome);
+        }
+        let Ok((remote, hash)) =
+            fetch_bundle_artifact(client, receipt.remote_bundle_id, &bundle.id)
+        else {
+            return Ok(outcome);
+        };
+        let gap = LedgerGap::between(bundle, &remote);
+        if round == HOST_ENTRY_ROUNDS || bundle_state(bundle) == BundleStatus::Open {
+            return Ok(ArtifactPushOutcome::RemoteAhead(Some(gap)));
+        }
+        let project = load_project_if_present(root, project_id)?
+            .unwrap_or_else(|| KnitProject::new(project_id.to_string(), crate::time::now_iso()));
+        let fetched = SyncReceipt {
+            remote_name: receipt.remote_name,
+            remote_bundle_id: receipt.remote_bundle_id,
+            api_url: receipt.api_url,
+            web_url: receipt.web_url,
+            artifact_hash: Some(&hash),
+            content_hash: None,
+        };
+        let policy = ApplyPolicy {
+            merge_finished: true,
+            ..ApplyPolicy::default()
+        };
+        let applied = if held || lock.is_some() {
+            apply_remote_artifact_held(
+                root,
+                bundle.clone(),
+                &project,
+                &fetched,
+                Some(remote),
+                &policy,
+            )?
+        } else {
+            apply_remote_artifact(root, &bundle.id, &project, &fetched, Some(remote), &policy)?
+        };
+        lock = lock.or(applied.lock);
+        match applied.bundle {
+            Some(merged) if applied.took_remote => *bundle = merged,
+            _ => return Ok(ArtifactPushOutcome::RemoteAhead(Some(gap))),
+        }
+        taken += gap.remote_only;
+    }
+    unreachable!("the last round returns")
+}
+
+fn entries(count: usize) -> String {
+    if count == 1 {
+        "1 ledger entry".to_string()
+    } else {
+        format!("{count} ledger entries")
+    }
 }
 
 /// The per-bundle failure message for a refused force lease. Kept in one place
@@ -1539,28 +1672,20 @@ fn lease_mismatch_message(bundle_id: &str, current: Option<&str>) -> String {
     )
 }
 
-fn push_bundle_artifact(
-    client: &SyncClient,
-    bundle_id: &str,
-    bundle: &ChangeGroup,
-    force: PushForce,
-) -> Result<RemoteArtifact> {
-    match push_bundle_artifact_outcome(client, bundle_id, bundle, force)? {
-        ArtifactPushOutcome::Pushed(artifact) => Ok(artifact),
-        ArtifactPushOutcome::RemoteAhead => bail!("{}", rejected_artifact_message(bundle)),
-        ArtifactPushOutcome::LeaseMismatch { current } => {
-            bail!("{}", lease_mismatch_message(&bundle.id, current.as_deref()))
-        }
+fn rejected_artifact_message(bundle: &ChangeGroup, gap: Option<LedgerGap>) -> String {
+    let id = &bundle.id;
+    if super::has_local_rewrite(bundle) {
+        return format!("{id}: local rewrite: the remote ledger still has entries this workspace removed. To publish the rewrite, run `knit sync push --bundles --force-with-lease`; `knit --bundle {id} pull --merge` keeps both ledgers instead.");
     }
-}
-
-fn rejected_artifact_message(bundle: &ChangeGroup) -> String {
-    let reason = if super::has_local_rewrite(bundle) {
-        "local rewrite: the remote ledger still contains nodes missing locally"
-    } else {
-        "the remote ledger contains nodes missing locally; a local rewrite or intentionally removed ledger nodes can cause this"
+    let sides = match gap {
+        Some(gap) => format!(
+            "the remote ledger has {} this workspace lacks, and this workspace has {} the remote lacks",
+            entries(gap.remote_only),
+            entries(gap.local_only)
+        ),
+        None => "the remote ledger has entries this workspace lacks".to_string(),
     };
-    format!("{}: {reason}. To publish an intentional rewrite, run `knit sync push --bundles --force-with-lease`. Otherwise run `knit sync pull --bundles` to fast-forward, or `knit pull --merge` to combine divergent histories.", bundle.id)
+    format!("{id}: {sides}. Run `knit --bundle {id} pull --merge` to merge the two ledgers, then push again. Only to publish an intentional rewrite that removed ledger entries, run `knit sync push --bundles --force-with-lease`.")
 }
 
 /// Push every local bundle artifact — open, landed, and archived alike — to a
@@ -1723,8 +1848,16 @@ pub fn push_all_bundles_to_remote(
             };
             record_sync_target_locked(&root, &bundle.id, &receipt)?;
             receipt.apply(&mut bundle);
+            let outcome = push_artifact_taking_host_entries(
+                client,
+                &root,
+                &project_id,
+                &receipt,
+                &mut bundle,
+                force,
+                false,
+            )?;
             let content_hash = pushed_content_hash(&bundle)?;
-            let outcome = push_bundle_artifact_outcome(client, &remote_bundle.id, &bundle, force)?;
             if let ArtifactPushOutcome::Pushed(artifact) = &outcome {
                 receipt.artifact_hash = Some(&artifact.artifact_hash);
                 receipt.content_hash = Some(&content_hash);
@@ -1751,8 +1884,8 @@ pub fn push_all_bundles_to_remote(
                     );
                 }
             }
-            Ok(ArtifactPushOutcome::RemoteAhead) => {
-                remote_ahead.push(rejected_artifact_message(&bundle))
+            Ok(ArtifactPushOutcome::RemoteAhead(gap)) => {
+                remote_ahead.push(rejected_artifact_message(&bundle, gap))
             }
             Ok(ArtifactPushOutcome::LeaseMismatch { current }) => {
                 failures.push(lease_mismatch_message(&bundle.id, current.as_deref()));

@@ -1512,6 +1512,7 @@ pub(super) fn finish_local(
 ) -> Result<()> {
     active.bundle = read_json(&active.bundle_path)?;
     let run = journal.snapshot();
+    let mut upload = Ok(());
     if run["finalization"]["cleanup"] != "succeeded" {
         journal.edit(|r| r["finalization"]["cleanup"] = json!("pending"))?;
         if plan["terminal"] != false && !options.is_some_and(|o| o.keep_worktrees) {
@@ -1534,11 +1535,7 @@ pub(super) fn finish_local(
     }
     if let Some(options) = options {
         if run["finalization"]["bundleSynchronization"] != "succeeded" {
-            crate::commands::remote::sync_active_bundle_to_remote_if_enabled(
-                active,
-                options.remote,
-                options.no_remote,
-            )?;
+            let synced = super::super::sync_landed_bundle(active, options);
             let mut raw = journal.bundle.lock().unwrap();
             *raw = crate::model::preserve_bundle_extensions(
                 &raw,
@@ -1546,7 +1543,13 @@ pub(super) fn finish_local(
             )?;
             durable(&active.bundle_path, &raw)?;
             drop(raw);
-            journal.edit(|r| r["finalization"]["bundleSynchronization"] = json!("succeeded"))?;
+            let state = if synced.is_ok() {
+                "succeeded"
+            } else {
+                "failed"
+            };
+            journal.edit(|r| r["finalization"]["bundleSynchronization"] = json!(state))?;
+            upload = synced;
         }
         if run["finalization"]["tag"] != "succeeded" {
             super::super::tag_landed_bundle(
@@ -1559,7 +1562,8 @@ pub(super) fn finish_local(
             journal.edit(|r| r["finalization"]["tag"] = json!("succeeded"))?;
         }
     }
-    journal.edit(|r| r["finalized"] = json!(true))
+    journal.edit(|r| r["finalized"] = json!(true))?;
+    upload
 }
 
 #[cfg(test)]
