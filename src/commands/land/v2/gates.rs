@@ -90,9 +90,20 @@ fn ensure_project_repo(project: &Value, id: &str, context: &str) -> Result<()> {
         return Ok(());
     }
     bail!(
-        "{context} names unknown project repository `{id}`, which is not a repository of project `{}`. If bundles track `{id}` directly, add it to the project as an observed repository (observed repositories are not added to new bundles): `knit project add {id} <path> --observe`. Otherwise use a project repository id, or `\"*\"`.",
+        "{context} names unknown project repository `{id}`, which is not a repository of project `{}`{PROJECT_REPO_ADVICE} `{id}` directly, add it to the project as an observed repository (observed repositories are not added to new bundles): `knit project add {id} <path> --observe`. Otherwise use a project repository id, or `\"*\"`.",
         project["id"].as_str().unwrap_or("?")
     )
+}
+
+/// Where the advice for editing the project starts in an unknown project
+/// repository error.
+pub(crate) const PROJECT_REPO_ADVICE: &str = ". If bundles track";
+
+/// Whether a project is being written now or is the record a plan was made from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProjectCheck {
+    Authoring,
+    Record,
 }
 
 /// Parse a `whenChanged` list: `None` when absent, `Some(None)` for `"*"`,
@@ -296,7 +307,7 @@ fn parse_dependencies(project: &Value) -> Result<Vec<Dependency>> {
 
 /// Validate named repository references even in inactive scopes. A project
 /// recipe must not become valid only for a particular bundle.
-pub(crate) fn validate_project(project: &Value) -> Result<()> {
+pub(crate) fn validate_project(project: &Value, check: ProjectCheck) -> Result<()> {
     let dependencies = parse_dependencies(project)?;
     let repos = project_repo_ids(project).unwrap_or_default();
     let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -380,12 +391,16 @@ pub(crate) fn validate_project(project: &Value) -> Result<()> {
                 }
             }
         }
-        for order in [
-            &scope["merge"]["repoOrder"],
-            &scope["execution"]["repoOrder"],
-        ] {
-            for id in super::graph::strings(order) {
-                ensure_project_repo(project, &id, "repoOrder")?;
+        // A recorded order may name repositories the project did not have yet;
+        // no step refers to them, and every reader of the order skips them.
+        if check == ProjectCheck::Authoring {
+            for order in [
+                &scope["merge"]["repoOrder"],
+                &scope["execution"]["repoOrder"],
+            ] {
+                for id in super::graph::strings(order) {
+                    ensure_project_repo(project, &id, "repoOrder")?;
+                }
             }
         }
         for id in scope["merge"]["repositories"]
@@ -1347,7 +1362,7 @@ mod tests {
         let mut invalid = project.clone();
         invalid["landing"]["targets"]["unused"]["steps"] =
             json!([{"id":"gate","whenChanged":["typo"]}]);
-        assert!(validate_project(&invalid)
+        assert!(validate_project(&invalid, ProjectCheck::Authoring)
             .unwrap_err()
             .to_string()
             .contains("--observe"));
@@ -1355,7 +1370,7 @@ mod tests {
     #[test]
     fn dependencies_expand_bundle_only_consumers_and_refuse_cycles() {
         let project = json!({"repos":[{"id":"library"}],"landing":{"dependencies":[{"library":"library","consumers":"*","release":{"instructions":"Publish"},"bump":{"instructions":"Bump","paths":["Cargo.toml"]}}]}});
-        validate_project(&project).unwrap();
+        validate_project(&project, ProjectCheck::Authoring).unwrap();
         let mut steps = vec![
             json!({"id":"merge-library","repoId":"library","type":"merge_pr"}),
             json!({"id":"merge-extra","repoId":"extra","type":"merge_pr"}),
@@ -1382,13 +1397,13 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({"library":"second","consumers":"*"}));
-        assert!(validate_project(&invalid)
+        assert!(validate_project(&invalid, ProjectCheck::Authoring)
             .unwrap_err()
             .to_string()
             .contains("cycle"));
         let mut unknown = project;
         unknown["landing"]["dependencies"][0]["consumers"] = json!(["extra"]);
-        assert!(validate_project(&unknown)
+        assert!(validate_project(&unknown, ProjectCheck::Authoring)
             .unwrap_err()
             .to_string()
             .contains("--observe"));

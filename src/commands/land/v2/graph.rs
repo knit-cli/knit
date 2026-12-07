@@ -620,7 +620,13 @@ pub(crate) fn validation(plan: &Value, bundle: Option<&Value>, project: Option<&
                 }
             }
             if let Some(project) = project {
-                super::gates::validate_project(project)?;
+                // The project a plan was made from is a record, not configuration being written.
+                let check = if project_fingerprint_is_stale(plan, project) {
+                    super::gates::ProjectCheck::Authoring
+                } else {
+                    super::gates::ProjectCheck::Record
+                };
+                super::gates::validate_project(project, check)?;
             }
             super::gates::validate_gates(plan, &steps)?;
             super::sequence::validate_plan_execution(plan)?;
@@ -966,7 +972,17 @@ pub(crate) fn validation(plan: &Value, bundle: Option<&Value>, project: Option<&
 /// The errors of a failed `validation` as sentences about `plan`, without
 /// advice.
 pub(crate) fn plan_errors(result: &Value, plan: &str) -> String {
-    plan_error_lines(result, plan).0.join(" ")
+    plan_error_lines(result, plan)
+        .0
+        .into_iter()
+        .map(
+            |line| match line.split_once(super::gates::PROJECT_REPO_ADVICE) {
+                Some((fact, _)) => format!("{fact}."),
+                None => line,
+            },
+        )
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The errors of a failed `validation` as sentences about the plan at `path`
