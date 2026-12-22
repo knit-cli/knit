@@ -419,6 +419,11 @@ pub struct ProjectRepoEntry {
     pub id: String,
     pub path: String,
     pub remote: Option<String>,
+    /// Landing fingerprints distinguish a fork's source from its upstream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_remote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_remote: Option<String>,
     pub base_branch: String,
     #[serde(default)]
     pub checkout_mode: CheckoutMode,

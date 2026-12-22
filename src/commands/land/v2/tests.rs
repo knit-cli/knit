@@ -2132,3 +2132,25 @@ fn the_landing_contract_names_every_field_a_generated_plan_has() {
         .collect();
     assert!(missing.is_empty(), "{missing:?}");
 }
+
+#[test]
+fn absent_recipes_match_the_empty_host_recipe_but_not_real_changes() {
+    let local = json!({"id":"demo","repos":[{"id":"app","baseBranch":"main"}]});
+    let mut host = json!({"id":"demo","repos":[{"id":"app","baseBranch":"main","remote":null,"sourceRemote":null,"targetRemote":null}],"landing":{}});
+    assert_eq!(project_fingerprint(&local), project_fingerprint(&host));
+    let plan = json!({"projectFingerprint":project_fingerprint(&local),"projectShape":project_shape(&local)});
+    let mut previous_shape = project_shape(&host);
+    previous_shape["landing"] = json!({});
+    let previous = json!({"projectFingerprint":canonical_hash(&previous_shape)});
+    assert!(!project_fingerprint_is_stale(&previous, &local));
+    host["landing"] = json!({"maxParallel":2});
+    assert!(project_fingerprint_is_stale(&previous, &host));
+    host["landing"] = json!({});
+    host["repos"][0]["targetRemote"] = json!("https://private-value@example.test/repo");
+    assert!(project_fingerprint_is_stale(&plan, &host));
+    let error = stale_project(&plan, &host);
+    assert!(
+        error.contains("target remote") && !error.contains("private-value"),
+        "{error}"
+    );
+}

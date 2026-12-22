@@ -287,6 +287,15 @@ mod tests {
     use super::progress;
 
     #[test]
+    #[should_panic(expected = "failed printing to stdout: write refused")]
+    fn a_real_stdout_failure_remains_visible() {
+        super::settle(
+            super::Stream::Out,
+            Err(std::io::Error::other("write refused")),
+        );
+    }
+
+    #[test]
     fn progress_tail_is_empty_for_a_single_repo_and_counts_otherwise() {
         std::env::set_var("NO_COLOR", "1");
         assert_eq!(progress(1, 1), "");

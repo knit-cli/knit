@@ -405,7 +405,9 @@ fn a_landing_whose_last_upload_fails_says_only_the_upload_is_pending() {
         "{apply}"
     );
     assert!(
-        apply.contains("Next: `knit sync push --bundles` finishes the upload."),
+        apply.contains(
+            "Next: `knit sync push --bundles --bundle venue-capacity` finishes the upload."
+        ),
         "{apply}"
     );
     assert!(!apply.contains("land resume"), "{apply}");

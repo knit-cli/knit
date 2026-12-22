@@ -246,9 +246,16 @@ pub(super) fn ensure_bundle_repositories(
         checkout.report();
         let mut entry = clone::project_repo_entry_from_export(record, &checkout.path);
         if let Some(existing) = project.repos.iter().find(|r| r.id == repo.id) {
+            clone::copy_membership_settings(&mut entry, existing);
             if !existing.base_branch.trim().is_empty() {
                 entry.base_branch = existing.base_branch.clone();
             }
+        } else if let Some(source) = export
+            .knit_project
+            .as_ref()
+            .and_then(|project| project.repos.iter().find(|r| r.id == repo.id))
+        {
+            clone::copy_membership_settings(&mut entry, source);
         }
         project.repos.retain(|r| r.id != repo.id);
         project.repos.push(entry);

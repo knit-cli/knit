@@ -1035,6 +1035,8 @@ fn resolve_project_repo(
 
     Ok((
         ProjectRepoEntry {
+            source_remote: None,
+            target_remote: None,
             id: slugify(repo_id),
             path: repo_root.to_string_lossy().to_string(),
             remote,

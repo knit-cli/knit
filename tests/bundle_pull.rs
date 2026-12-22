@@ -588,3 +588,27 @@ fn ordinary_push_adds_local_repos_the_hosted_project_lacks_and_keeps_its_recipes
     assert_eq!(recorded_project_upserts(&fake).len(), before);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn clone_preserves_the_project_remotes_used_by_landing_plans() {
+    let root = unique_temp_dir();
+    let (mut export, _) = export_with_feature_bundle(&root);
+    let mut project = serde_json::to_value(knit::model::KnitProject::new(
+        "demo".into(),
+        "2026-01-01T00:00:00Z".into(),
+    ))
+    .unwrap();
+    project["repos"] = serde_json::json!([{"id":"backend","path":"","baseBranch":"main",
+        "sourceRemote":"https://example.test/fork/backend.git","targetRemote":"https://example.test/base/backend.git"}]);
+    export["data"]["knitProject"] = project.clone();
+    let url = spawn_fake_remote_api(&root.join("fake"), export.to_string());
+    let workspace = cloned_workspace(&root, &url);
+    let local: serde_json::Value = serde_json::from_slice(
+        &fs::read(workspace.join(".knit/projects/demo.project.json")).unwrap(),
+    )
+    .unwrap();
+    for field in ["sourceRemote", "targetRemote"] {
+        assert_eq!(local["repos"][0][field], project["repos"][0][field]);
+    }
+    fs::remove_dir_all(root).unwrap();
+}

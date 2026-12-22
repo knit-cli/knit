@@ -130,3 +130,25 @@ fn commit_across_repos_still_records_its_work_when_the_reader_is_gone() {
 
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn land_display_survives_a_closed_reader_and_keeps_the_full_plan() {
+    let (root, workspace, _, _) = setup_bundle();
+    write_bundle_publications(&workspace, "pipe-reader", "open");
+    let project = workspace.join(".knit/projects/demo.project.json");
+    let mut doc: serde_json::Value = serde_json::from_slice(&fs::read(&project).unwrap()).unwrap();
+    doc["landing"] = serde_json::json!({"steps": (0..32).map(|i| serde_json::json!({
+        "id":format!("check-{i}"), "repoId":"backend", "type":"run", "effect":"read_only",
+        "command":["echo", "x".repeat(4096)]
+    })).collect::<Vec<_>>()});
+    fs::write(project, doc.to_string()).unwrap();
+    knit(&workspace, ["land", "plan"]);
+    let args = ["--bundle", "pipe-reader", "land"];
+    let full = knit(&workspace, args);
+    assert!(full.len() > 65536 && full.contains("check-31 run backend"));
+    let closed = knit_into_closed_pipe(&workspace, &args, Closed::Stdout);
+    assert!(closed.status.success(), "{}", closed.stderr);
+    assert!(!closed.stderr.contains("panicked"), "{}", closed.stderr);
+    assert_eq!(knit(&workspace, args), full);
+    fs::remove_dir_all(root).unwrap();
+}

@@ -78,6 +78,21 @@ impl Server {
                 if request.contains("/api/v1/projects/demo/export") {
                     response =
                         Some(json!({"project":{"slug":"demo"},"repositories":[],"bundles":[]}));
+                } else if state["hostDir"].is_string() && request.contains("/api/v1/projects/demo ")
+                {
+                    if request.starts_with("PATCH ") {
+                        let update: Value = serde_json::from_slice(&body).unwrap();
+                        state["project"] = update["metadata"]["knitProject"].clone();
+                    }
+                    response = Some(
+                        json!({"id":"demo","slug":"demo","metadata":{"knitProject":state["project"]}}),
+                    );
+                } else if state["hostDir"].is_string() && request.contains("/repositories ") {
+                    response = Some(json!({}));
+                } else if state["hostDir"].is_string() && request.contains("/landing-ownership ") {
+                    state["claimed"] = json!(true);
+                    code = 409;
+                    message = "fixture stopped before merge".into();
                 } else if executing && request.contains("/landing-ownership ") {
                     let payload: Value = serde_json::from_slice(&body).unwrap();
                     state["ownership"] = json!({"id":"lease", "token":"test-token"});
@@ -97,6 +112,10 @@ impl Server {
                 {
                     response = Some(json!({"id":"demo", "slug":"demo"}));
                 } else if executing && request.contains("/bundles/demo/artifacts ") {
+                    if state["hostDir"].is_string() {
+                        let artifact: Value = serde_json::from_slice(&body).unwrap();
+                        state["bundle"] = artifact["payload"].clone();
+                    }
                     response = Some(json!({"id":"artifact", "artifactHash":"synthetic"}));
                 } else if executing && request.contains("/projects/demo/history-events ") {
                     response = Some(json!({"insertedCount":0, "skippedCount":0}));
@@ -125,6 +144,39 @@ impl Server {
                     for p in payload["plans"].as_array().unwrap() {
                         if code != 200 {
                             break;
+                        }
+                        if let Some(dir) = state["hostDir"].as_str() {
+                            // A fresh revision must validate against the current host inputs.
+                            assert!(
+                                p["projectSnapshot"].is_null() && p["bundleSnapshot"].is_null()
+                            );
+                            let dir = Path::new(dir);
+                            write(&dir.join("project.json"), &state["project"]);
+                            write(&dir.join("bundle.json"), &state["bundle"]);
+                            write(&dir.join("plan.json"), &p["plan"]);
+                            let output = knit_command(
+                                dir,
+                                [
+                                    "land",
+                                    "validate",
+                                    "--plan",
+                                    "plan.json",
+                                    "--from-artifact",
+                                    "bundle.json",
+                                    "--project-file",
+                                    "project.json",
+                                    "--json",
+                                ],
+                                &[],
+                            )
+                            .output()
+                            .unwrap();
+                            let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+                            if result["valid"] != true {
+                                code = 422;
+                                message = result["errors"].to_string();
+                                break;
+                            }
                         }
                         if state["rejectUnsnapshottedPlan"] == true
                             && (p["bundleSnapshot"].is_null() || p["projectSnapshot"].is_null())
@@ -1574,4 +1626,97 @@ fn an_older_host_refusing_a_recorded_merge_order_keeps_only_those_runs_local() {
     assert_eq!(plans[0]["bundleSlug"], "other");
     assert!(state["runs"].as_array().unwrap().is_empty(), "{state}");
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn explicit_plan_push_sends_only_the_selected_bundle() {
+    let server = Server::new();
+    let root = unique_temp_dir();
+    knit(&root, ["init", "demo"]);
+    for slug in ["selected", "other"] {
+        knit(&root, ["bundle", slug]);
+        write(
+            &root.join(format!(".knit/land-plans/{slug}.land.json")),
+            &json!({"schemaVersion":"0.2","kind":"KnitLandPlan","id":slug,"bundleId":slug,"steps":[]}),
+        );
+    }
+    knit(&root, ["remote", "add", "hosted", &server.url]);
+    knit(&root, ["remote", "token", "hosted", "test-token"]);
+    knit(&root, ["--bundle", "selected", "sync", "push", "--plans"]);
+    let state = server.state.lock().unwrap();
+    assert_eq!(state["plans"].as_array().unwrap().len(), 1);
+    assert_eq!(state["plans"][0]["bundleSlug"], "selected");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn regenerated_plan_upload_checks_current_hosted_project_before_merge() {
+    let _execution = EXECUTION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::new();
+    let dir = unique_temp_dir();
+    let root = dir.join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let (_, service, _) = init_remote_repo(&dir, "service");
+    knit(&root, ["init", "demo"]);
+    knit(
+        &root,
+        ["project", "add", "service", service.to_str().unwrap()],
+    );
+    knit(&root, ["bundle", "demo"]);
+    let project_path = root.join(".knit/projects/demo.project.json");
+    let mut project: Value = serde_json::from_slice(&fs::read(&project_path).unwrap()).unwrap();
+    project["repos"][0]["sourceRemote"] = json!("https://example.test/fork/service.git");
+    project["repos"][0]["targetRemote"] = json!("https://example.test/upstream/service.git");
+    write(&project_path, &project);
+    let bin = dir.join("bin");
+    let gh = dir.join("gh");
+    write_fake_gh(&bin, &gh);
+    let file = root.join(".knit/worktrees/demo/service/app.txt");
+    append_line(&file, "first");
+    knit(&root, ["commit", "--all", "-m", "first"]);
+    knit_with_fake_gh(
+        &root,
+        ["publish", "create", "--github", "--no-sync"],
+        &bin,
+        &gh,
+    );
+    knit(&root, ["land", "plan"]);
+    append_line(&file, "second");
+    knit(&root, ["commit", "--all", "-m", "second"]);
+    {
+        let mut state = server.state.lock().unwrap();
+        state["hostDir"] = json!(dir.join("host"));
+        state["execution"] = json!(true);
+        state["project"] =
+            json!({"id":"demo","repos":[{"id":"docs","path":"","baseBranch":"main"}]});
+    }
+    knit(&root, ["remote", "add", "hosted", &server.url]);
+    knit(&root, ["remote", "token", "hosted", "test-token"]);
+    knit(&root, ["push", "--remote", "hosted"]);
+    assert_eq!(server.state.lock().unwrap()["plans"], json!([]));
+    knit(&root, ["land", "plan", "--force"]);
+    let apply = ["land", "apply", "--remote", "hosted", "--no-tag"];
+    // The host may have changed since the push. Neither upload nor execution
+    // may replace that base or acquire ownership on a stale plan.
+    server.state.lock().unwrap()["project"]["repos"][1]["baseBranch"] = json!("stable");
+    let refused = knit_fails_with_fake_gh(&root, apply, &bin, &gh);
+    assert!(
+        refused.contains("422")
+            && refused.contains("base branch")
+            && refused.contains("set-base service stable"),
+        "{refused}"
+    );
+    {
+        let mut state = server.state.lock().unwrap();
+        assert_eq!(state["plans"], json!([]));
+        assert!(state["claimed"].is_null());
+        state["project"]["repos"][1]["baseBranch"] = json!("main");
+    }
+    let result = knit_fails_with_fake_gh(&root, apply, &bin, &gh);
+    assert!(!gh.join("merge-order.txt").exists());
+    let state = server.state.lock().unwrap();
+    assert_eq!(state["plans"].as_array().unwrap().len(), 1, "{result}");
+    assert_eq!(state["claimed"], true, "{result}");
+    drop(state);
+    fs::remove_dir_all(dir).unwrap();
 }

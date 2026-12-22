@@ -130,12 +130,20 @@ pub fn sync_push(
     // workspace's active one; history, views, architecture, and kg must
     // follow that bundle's project instead of silently syncing the active
     // project's artifacts.
-    let resolved_bundle = crate::store::load_active_bundle()
-        .and_then(|active| {
-            crate::store::ensure_workspace_fallback_status_is_unambiguous(&active)?;
-            Ok((active.bundle.id, active.bundle.project_id))
-        })
-        .ok();
+    // A selector is a write boundary. A history-only push has always
+    // ignored KNIT_BUNDLE. Keep that contract for project history jobs.
+    let scoped = crate::store::explicit_bundle_override().is_some()
+        || ((targets.bundles || targets.plans)
+            && std::env::var("KNIT_BUNDLE").is_ok_and(|id| !id.trim().is_empty()));
+    let resolved = crate::store::load_active_bundle().and_then(|active| {
+        crate::store::ensure_workspace_fallback_status_is_unambiguous(&active)?;
+        Ok((active.bundle.id, active.bundle.project_id))
+    });
+    let resolved_bundle = if scoped {
+        Some(resolved?)
+    } else {
+        resolved.ok()
+    };
     let active_id = resolved_bundle.as_ref().map(|(id, _)| id.as_str());
     let project = resolved_bundle
         .as_ref()
@@ -145,21 +153,8 @@ pub fn sync_push(
         if multiple {
             println!("{} {}", out::heading("Remote:"), out::repo(remote));
         }
-        // `push_bundle_to_remote` already pushes project + repos + bundle
-        // artifact + project history in one call, so when both bundles and
-        // history are requested we let it cover history and avoid a redundant
-        // second history push to the same remote.
+        // A bundle push already carries its history and landing records.
         if targets.bundles {
-            // Bundle push is project-wide, mirroring bundle pull: the resolved
-            // bundle (when one resolves) gets the rich push including history,
-            // and every other local bundle artifact — open, landed, archived —
-            // is swept as well so remote lifecycle state converges on the
-            // local ledger. From a root with several open bundles nothing
-            // resolves; the sweep covers everything and history is pushed
-            // separately.
-            // One honest total: the resolved bundle's own push plus the
-            // sweep's. Reporting the sweep's count alone said "pushed 0
-            // bundle artifact(s)" right under "pushed <bundle>".
             let mut summary = SweepSummary::default();
             match &active_id {
                 Some(_) => match push_bundle_to_remote(remote, None, force) {
@@ -167,19 +162,21 @@ pub fn sync_push(
                     Err(error) => summary.failures.push(format!("{error:#}")),
                 },
                 None => {
-                    if let Err(error) = push_history_to_remote(project, remote) {
+                    if let Err(error) = push_history_to_remote(project, remote, scoped) {
                         failures.push(format!("{remote} history: {error:#}"));
                     }
                 }
             }
-            match push_all_bundles_to_remote(remote, None, active_id, force) {
-                Ok(swept) => {
-                    summary.pushed += swept.pushed;
-                    summary.unchanged += swept.unchanged;
-                    summary.busy += swept.busy;
-                    summary.failures.extend(swept.failures);
+            if !scoped {
+                match push_all_bundles_to_remote(remote, None, active_id, force) {
+                    Ok(swept) => {
+                        summary.pushed += swept.pushed;
+                        summary.unchanged += swept.unchanged;
+                        summary.busy += swept.busy;
+                        summary.failures.extend(swept.failures);
+                    }
+                    Err(error) => failures.push(format!("{remote} bundles: {error:#}")),
                 }
-                Err(error) => failures.push(format!("{remote} bundles: {error:#}")),
             }
             println!(
                 "{} {} bundle artifact(s), {} unchanged, {} skipped busy, {} failed",
@@ -196,7 +193,7 @@ pub fn sync_push(
                     .map(|failure| format!("{remote} bundle {failure}")),
             );
         } else if targets.history {
-            if let Err(error) = push_history_to_remote(project, remote) {
+            if let Err(error) = push_history_to_remote(project, remote, scoped) {
                 failures.push(format!("{remote} history: {error:#}"));
             }
         }
@@ -216,8 +213,12 @@ pub fn sync_push(
             }
         }
         if targets.plans {
-            if let Err(error) = super::landing::push_plans(project, remote, targets.plans_required)
-            {
+            if let Err(error) = super::landing::push_plans_scoped(
+                project,
+                remote,
+                targets.plans_required,
+                active_id.filter(|_| scoped),
+            ) {
                 failures.push(format!("{remote} landing plans: {error:#}"));
             }
         }

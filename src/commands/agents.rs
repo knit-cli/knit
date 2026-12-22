@@ -312,9 +312,10 @@ pub(crate) fn sync_guidance(root: &Path) -> String {
 `knit push` moves both planes in one command: the feature branches to git
 `origin`, then the bundle artifact and project history to the sync remotes
 ({names}) so the hosted bundle page never trails the branches. `knit push
---no-remote` is the explicit skip that pushes branches only. `knit sync push`
-remains the artifact-only door when you want to move the ledger without
-touching git. {behaviour}
+--no-remote` is the explicit skip that pushes branches only.
+Use `knit --bundle <slug> sync push --bundles` to sync one bundle and its
+history. Without a selector this sweeps the project. Open bundles push
+missing or stale feature branches before uploading the artifact. {behaviour}
 
 "#
     )
