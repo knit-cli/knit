@@ -1216,7 +1216,11 @@ fn bootstrap_clone_workspace(
                 .iter()
                 .find(|repository| &export_repo_local_id(repository) == local_id)
                 .expect("selected ids come from the scoped repositories");
-            project_repo_entry_from_export(repository, &target_root.join(local_id))
+            let mut entry = project_repo_entry_from_export(repository, &target_root.join(local_id));
+            if let Some(source) = project.repos.iter().find(|r| r.id == *local_id) {
+                copy_membership_settings(&mut entry, source);
+            }
+            entry
         })
         .collect();
     project.updated_at = now_iso();
@@ -2177,12 +2181,10 @@ fn local_project_from_export(
         .clone()
         .unwrap_or_else(|| KnitProject::new(export.project.slug.clone(), now_iso()));
     project.id = slugify(&project.id);
-    let publishing: BTreeMap<_, _> = project
-        .repos
-        .iter()
-        .map(|r| (r.id.clone(), r.publish.clone()))
+    let membership: BTreeMap<_, _> = std::mem::take(&mut project.repos)
+        .into_iter()
+        .map(|r| (r.id.clone(), r))
         .collect();
-    project.repos.clear();
 
     for repository in repositories {
         let local_id = export_repo_local_id(repository);
@@ -2195,12 +2197,21 @@ fn local_project_from_export(
             .cloned()
             .unwrap_or_else(|| target_root.join(&local_id));
         let mut entry = project_repo_entry_from_export(repository, &repo_path);
-        entry.publish = publishing.get(&entry.id).cloned().flatten();
+        if let Some(source) = membership.get(&entry.id) {
+            copy_membership_settings(&mut entry, source);
+        }
         project.repos.push(entry);
     }
 
     project.updated_at = now_iso();
     Ok(project)
+}
+
+/// Preserve project-only settings when rebuilding a checkout from a forge record.
+pub(super) fn copy_membership_settings(entry: &mut ProjectRepoEntry, source: &ProjectRepoEntry) {
+    entry.publish.clone_from(&source.publish);
+    entry.source_remote.clone_from(&source.source_remote);
+    entry.target_remote.clone_from(&source.target_remote);
 }
 
 /// Build a local project repo entry from an exported repository and its cloned
@@ -2211,6 +2222,8 @@ pub(super) fn project_repo_entry_from_export(
     repo_path: &Path,
 ) -> ProjectRepoEntry {
     ProjectRepoEntry {
+        source_remote: None,
+        target_remote: None,
         id: export_repo_local_id(repository),
         path: repo_path.to_string_lossy().to_string(),
         remote: repository.remote_url.clone(),
@@ -2587,6 +2600,8 @@ mod tests {
     fn membership_base_branches_overlay_forge_defaults() {
         let mut membership = KnitProject::new("demo".to_string(), now_iso());
         membership.repos.push(ProjectRepoEntry {
+            source_remote: None,
+            target_remote: None,
             id: "backend".to_string(),
             path: String::new(),
             remote: None,
@@ -2596,6 +2611,8 @@ mod tests {
             publish: None,
         });
         membership.repos.push(ProjectRepoEntry {
+            source_remote: None,
+            target_remote: None,
             id: "renamed".to_string(),
             path: String::new(),
             remote: Some("https://github.com/acme/frontend.git".to_string()),
@@ -2700,6 +2717,8 @@ mod tests {
     fn project_with_backend() -> KnitProject {
         let mut project = KnitProject::new("demo".to_string(), now_iso());
         project.repos.push(ProjectRepoEntry {
+            source_remote: None,
+            target_remote: None,
             id: "backend".to_string(),
             path: "/tmp/backend".to_string(),
             remote: None,

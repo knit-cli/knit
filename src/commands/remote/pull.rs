@@ -663,11 +663,9 @@ fn reconcile_project_repositories(
 
     let membership_entry = |repository: &RemoteExportRepository, path: &Path| {
         let mut entry = project_repo_entry_from_export(repository, path);
-        entry.publish = membership
-            .repos
-            .iter()
-            .find(|source| source.id == entry.id)
-            .and_then(|source| source.publish.clone());
+        if let Some(source) = membership.repos.iter().find(|source| source.id == entry.id) {
+            super::clone::copy_membership_settings(&mut entry, source);
+        }
         entry
     };
 

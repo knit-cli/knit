@@ -2143,6 +2143,8 @@ mod tests {
     #[test]
     fn repository_payload_omits_default_branch_while_project_payload_keeps_base() {
         let entry = crate::model::ProjectRepoEntry {
+            source_remote: None,
+            target_remote: None,
             id: "backend".to_string(),
             path: "../backend".to_string(),
             remote: Some("https://github.com/acme/backend.git".to_string()),

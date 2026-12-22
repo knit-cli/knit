@@ -119,14 +119,30 @@ pub(crate) fn project_fingerprint(value: &Value) -> String {
 /// What the project fingerprint covers. Kept in the plan, so a stale
 /// fingerprint can name what changed and the plan can be rebuilt from it.
 pub(crate) fn project_shape(value: &Value) -> Value {
-    json!({"id":value["id"],"landing":value["landing"],"repos":project_repos(value)})
+    // The recipe endpoint represents an absent landing section as {}.
+    let landing = match &value["landing"] {
+        Value::Object(fields) if fields.is_empty() => &Value::Null,
+        landing => landing,
+    };
+    json!({"id":value["id"],"landing":landing,"repos":project_repos(value)})
 }
 
 /// Whether `project` differs from the project the plan was made from in
 /// anything but repositories the plan never saw.
 pub(crate) fn project_fingerprint_is_stale(plan: &Value, project: &Value) -> bool {
-    plan["projectFingerprint"] != project_fingerprint(project)
-        && plan["projectFingerprint"] != project_fingerprint(&project_as_planned(project, plan))
+    let matches = |input: &Value| {
+        let mut shape = project_shape(input);
+        if plan["projectFingerprint"] == canonical_hash(&shape) {
+            return true;
+        }
+        // Older plans hashed an explicitly empty recipe as an object.
+        if shape["landing"].is_null() {
+            shape["landing"] = json!({});
+            return plan["projectFingerprint"] == canonical_hash(&shape);
+        }
+        false
+    };
+    !matches(project) && !matches(&project_as_planned(project, plan))
 }
 
 const STALE_PROJECT: &str = "stale project fingerprint";
@@ -258,6 +274,13 @@ fn project_differences(plan: &Value, project: &Value) -> Vec<ProjectDifference> 
                     ("targetRemote", "target remote"),
                 ] {
                     if now[key] == then[key] {
+                        continue;
+                    }
+                    // A remote URL may contain credentials. Identify the field only.
+                    if key != "baseBranch" {
+                        differences.push(difference(format!(
+                            "repository `{id}` has a different {label} in the project and the plan"
+                        )));
                         continue;
                     }
                     let text = format!(
