@@ -413,12 +413,12 @@ pub(super) fn describe(applied: &Applied) -> String {
         Relation::RemoteAhead => "updated",
         Relation::RemoteClosed => "updated, archived remotely",
         Relation::Diverged if applied.took_remote => "merged ledgers",
-        Relation::Diverged => applied
-            .bundle
-            .as_ref()
-            .map_or("local and remote ledgers have diverged", |local| {
-                super::divergence_message(local)
-            }),
+        Relation::Diverged => {
+            return applied.bundle.as_ref().map_or_else(
+                || "local and remote ledgers have diverged".to_string(),
+                super::divergence_message,
+            )
+        }
     }
     .to_string()
 }

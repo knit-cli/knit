@@ -781,12 +781,16 @@ fn push_active_bundle_to_remote_impl(
         Some(&active.bundle.id),
     );
     let history_result = if history {
-        super::history::push_project_history_events(
+        super::history::push_history_events(
             client,
             &pushed_project.slug,
             &active.root,
             &project_id,
             remote_name,
+            active
+                .resolution_source
+                .is_selected()
+                .then_some(&active.bundle),
         )
     } else {
         Ok(0)
@@ -928,7 +932,10 @@ pub fn sync_bundle_to_remote_after_push(
             })
             .collect::<Vec<_>>()
             .join("\n");
-        bail!("{lines}\nRun `knit push` again, or `knit sync push --bundles`.");
+        bail!(
+            "{lines}\nRun `knit push` again, or `knit sync push --bundles --bundle {}`.",
+            active.bundle.id
+        );
     }
     Ok(())
 }
@@ -1675,7 +1682,7 @@ fn lease_mismatch_message(bundle_id: &str, current: Option<&str>) -> String {
 fn rejected_artifact_message(bundle: &ChangeGroup, gap: Option<LedgerGap>) -> String {
     let id = &bundle.id;
     if super::has_local_rewrite(bundle) {
-        return format!("{id}: local rewrite: the remote ledger still has entries this workspace removed. To publish the rewrite, run `knit sync push --bundles --force-with-lease`; `knit --bundle {id} pull --merge` keeps both ledgers instead.");
+        return format!("{id}: local rewrite: the remote ledger still has entries this workspace removed. To publish the rewrite, run `knit sync push --bundles --force-with-lease --bundle {id}`; `knit --bundle {id} pull --merge` keeps both ledgers instead.");
     }
     let sides = match gap {
         Some(gap) => format!(
@@ -1685,7 +1692,7 @@ fn rejected_artifact_message(bundle: &ChangeGroup, gap: Option<LedgerGap>) -> St
         ),
         None => "the remote ledger has entries this workspace lacks".to_string(),
     };
-    format!("{id}: {sides}. Run `knit --bundle {id} pull --merge` to merge the two ledgers, then push again. Only to publish an intentional rewrite that removed ledger entries, run `knit sync push --bundles --force-with-lease`.")
+    format!("{id}: {sides}. Run `knit --bundle {id} pull --merge` to merge the two ledgers, then push again. Only to publish an intentional rewrite that removed ledger entries, run `knit sync push --bundles --force-with-lease --bundle {id}`.")
 }
 
 /// Push every local bundle artifact — open, landed, and archived alike — to a

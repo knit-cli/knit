@@ -277,8 +277,8 @@ pub fn repair_commit_groups(apply: bool) -> Result<()> {
     active.bundle.updated_at = now;
     save_active_bundle(&active)?;
     println!(
-        "{} push the restored ledger with `knit sync push --bundles --force-with-lease`",
-        out::heading("Next:")
+        "{} push the restored ledger with `knit sync push --bundles --force-with-lease --bundle {}`",
+        out::heading("Next:"), active.bundle.id
     );
     Ok(())
 }

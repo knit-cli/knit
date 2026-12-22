@@ -26,12 +26,14 @@ struct RemoteHistoryPush {
     failed_count: usize,
 }
 
-pub fn push_history_to_remote(project: Option<&str>, remote_name: &str) -> Result<()> {
+pub(super) fn push_history_to_remote(
+    project: Option<&str>,
+    remote_name: &str,
+    scoped: bool,
+) -> Result<()> {
     let (root, config) = effective_workspace_config()?;
-    // Only an explicit CLI selector scopes an upload. A cwd/workspace bundle
-    // must not silently turn an ordinary project history push into a subset.
-    let selected_bundle = crate::store::explicit_bundle_override()
-        .map(|_| crate::store::load_active_bundle().map(|active| active.bundle))
+    let selected_bundle = scoped
+        .then(|| crate::store::load_active_bundle().map(|active| active.bundle))
         .transpose()?;
     let project = selected_bundle
         .as_ref()
@@ -88,17 +90,7 @@ pub fn pull_history_from_remote(project: Option<&str>, remote_name: Option<&str>
     Ok(())
 }
 
-pub(super) fn push_project_history_events(
-    client: &SyncClient,
-    project_slug: &str,
-    root: &Path,
-    project_id: &str,
-    remote_name: &str,
-) -> Result<usize> {
-    push_history_events(client, project_slug, root, project_id, remote_name, None)
-}
-
-fn push_history_events(
+pub(super) fn push_history_events(
     client: &SyncClient,
     project_slug: &str,
     root: &Path,

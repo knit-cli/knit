@@ -575,7 +575,7 @@ fn sync_landed_bundle(active: &mut ActiveBundle, options: &FinishLandOptions<'_>
     )
     .map_err(|error| {
         anyhow::anyhow!(
-            "The landing succeeded; only the upload of bundle `{}` to the sync remote is pending.\n{error:#}\nNext: `knit sync push --bundles` finishes the upload.",
+            "The landing succeeded; only the upload of bundle `{}` to the sync remote is pending.\n{error:#}\nNext: `knit sync push --bundles --bundle {0}` finishes the upload.",
             active.bundle.id
         )
     })

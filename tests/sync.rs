@@ -5561,7 +5561,9 @@ fn push_exits_non_zero_when_the_artifact_is_refused_after_the_branches_moved() {
         "{push}"
     );
     assert!(
-        push.contains("Run `knit push` again, or `knit sync push --bundles`."),
+        push.contains(
+            "Run `knit push` again, or `knit sync push --bundles --bundle refused-copy`."
+        ),
         "{push}"
     );
     assert_eq!(
@@ -5908,5 +5910,125 @@ fn pull_feature_reports_a_branch_that_is_not_on_the_remote_yet() {
     );
     assert_eq!(git(&feature, ["rev-parse", "HEAD"]), head);
 
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn explicit_sync_push_never_sweeps_other_bundles() {
+    let root = unique_temp_dir();
+    let (remote, backend, _) = init_remote_repo(&root, "backend");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    knit(&workspace, ["init", "demo"]);
+    knit(
+        &workspace,
+        ["project", "add", "backend", backend.to_str().unwrap()],
+    );
+    for slug in ["selected", "other", "finished"] {
+        knit(&workspace, ["bundle", slug]);
+    }
+    knit(&workspace, ["bundle", "archive", "finished"]);
+    let dir = root.join("fake-remote");
+    let url = spawn_fake_remote_push_api(&dir);
+    knit(&workspace, ["remote", "add", "hosted", &url]);
+    let env = [("KNIT_REMOTE_TOKEN", "test-token")];
+    seed_artifact_lease(&workspace, "other", "diverged");
+    fs::write(dir.join("fail-artifact-other"), "409").unwrap();
+    let other = workspace.join(".knit/bundles/other.bundle.json");
+    let before = fs::read(&other).unwrap();
+    for (slug, mode) in [
+        ("finished", None),
+        ("selected", None),
+        ("selected", Some("--force")),
+        ("selected", Some("--force-with-lease")),
+    ] {
+        let mut args = vec!["--bundle", slug, "sync", "push", "--bundles", "--history"];
+        if let Some(flag) = mode {
+            args.push(flag);
+            seed_artifact_lease(&workspace, slug, "lease");
+            fs::write(dir.join("post-current-artifact-hash"), "lease").unwrap();
+        }
+        let output = knit_with_env(&workspace, args, &env);
+        assert!(dir.join(format!("artifact-{slug}.bodies")).exists());
+        let artifact = last_artifact_body(&dir, slug);
+        assert_eq!(artifact["force"] == true, mode.is_some());
+        if mode == Some("--force-with-lease") {
+            assert_eq!(artifact["expectedArtifactHash"], "lease");
+        }
+        assert!(!dir.join("artifact-other.bodies").exists(), "{output}");
+        assert_eq!(fs::read(&other).unwrap(), before);
+        assert!(!git_success(
+            &remote,
+            ["rev-parse", "--verify", "refs/heads/knit/other"]
+        ));
+        assert_eq!(
+            git_success(
+                &remote,
+                ["rev-parse", "--verify", "refs/heads/knit/selected"]
+            ),
+            slug == "selected"
+        );
+        assert!(output.contains("pushed 1 bundle artifact(s)"), "{output}");
+        let history = fs::read_to_string(dir.join("history-pushes.jsonl")).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(history.lines().last().unwrap()).unwrap();
+        assert!(
+            body["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["bundleId"] == slug),
+            "{body}"
+        );
+        assert!(!workspace
+            .join(".knit/history/demo.history-sync.json")
+            .exists());
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn missing_explicit_bundle_stops_before_sync_requests() {
+    let (root, workspace, dir) = force_push_scaffold(&["one", "two"]);
+    let env = [("KNIT_REMOTE_TOKEN", "test-token")];
+    let _ = fs::remove_file(dir.join("requests.log"));
+    let failure = knit_fails_with_env(
+        &workspace,
+        ["--bundle", "absent", "sync", "push", "--bundles", "--force"],
+        &env,
+    );
+    assert!(failure.contains("absent"), "{failure}");
+    assert!(!dir.join("requests.log").exists());
+    let env = [
+        ("KNIT_REMOTE_TOKEN", "test-token"),
+        ("KNIT_BUNDLE", "absent"),
+    ];
+    knit_fails_with_env(
+        &workspace,
+        ["sync", "push", "--bundles", "--force-with-lease"],
+        &env,
+    );
+    assert!(!dir.join("requests.log").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn scoped_push_refuses_an_artifact_naming_a_different_bundle() {
+    let (root, workspace, dir) = force_push_scaffold(&["one", "two"]);
+    let bundles = workspace.join(".knit/bundles");
+    fs::copy(
+        bundles.join("two.bundle.json"),
+        bundles.join("one.bundle.json"),
+    )
+    .unwrap();
+    let env = [("KNIT_REMOTE_TOKEN", "test-token")];
+    let _ = fs::remove_file(dir.join("requests.log"));
+    let error = knit_fails_with_env(
+        &workspace,
+        ["--bundle", "one", "sync", "push", "--bundles", "--force"],
+        &env,
+    );
+    assert!(error.contains("one") && error.contains("two"), "{error}");
+    assert!(!dir.join("requests.log").exists());
     fs::remove_dir_all(root).unwrap();
 }

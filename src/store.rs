@@ -44,6 +44,10 @@ pub enum BundleResolutionSource {
 }
 
 impl BundleResolutionSource {
+    pub(crate) fn is_selected(&self) -> bool {
+        matches!(self, Self::Explicit | Self::Env)
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::Explicit => "explicit",
@@ -97,6 +101,12 @@ fn load_active_bundle_inner(lock_for_update: bool) -> Result<ActiveBundle> {
         None
     };
     let bundle: ChangeGroup = read_json(&bundle_path)?;
+    if resolution_source.is_selected() && bundle.id != bundle_id {
+        bail!(
+            "Selected bundle `{bundle_id}` contains an artifact for `{}`.",
+            bundle.id
+        );
+    }
     if lock_for_update {
         ensure_root_workspace_fallback_is_unambiguous(
             &root,

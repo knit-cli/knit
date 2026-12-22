@@ -280,11 +280,15 @@ struct RemoteBundleDetail {
 }
 
 /// A rewrite must not be presented solely as work to union back into the ledger.
-fn divergence_message(local: &crate::model::ChangeGroup) -> &'static str {
+fn divergence_message(local: &crate::model::ChangeGroup) -> String {
+    let push = format!(
+        "knit sync push --force-with-lease --bundles --bundle {}",
+        local.id
+    );
     if has_local_rewrite(local) {
-        "local and remote ledgers have diverged after a local rewrite; kept local. To publish the rewrite, run `knit sync push --force-with-lease`; use `knit pull --merge` only to combine both histories"
+        format!("local and remote ledgers have diverged after a local rewrite; kept local. To publish the rewrite, run `{push}`; use `knit pull --merge` only to combine both histories")
     } else {
-        "local and remote ledgers have diverged; kept local. If local ledger nodes were intentionally removed in a local rewrite, run `knit sync push --force-with-lease`; otherwise run `knit pull --merge` to combine them"
+        format!("local and remote ledgers have diverged; kept local. If local ledger nodes were intentionally removed in a local rewrite, run `{push}`; otherwise run `knit pull --merge` to combine them")
     }
 }
 
@@ -376,7 +380,7 @@ mod rewrite_diagnostic_tests {
             bundle.nodes.push(node);
             let message = divergence_message(&bundle);
             assert!(message.contains("after a local rewrite"));
-            assert!(message.contains("knit sync push --force-with-lease"));
+            assert!(message.contains("knit sync push --force-with-lease --bundles --bundle work"));
         }
     }
 
@@ -385,7 +389,7 @@ mod rewrite_diagnostic_tests {
         let bundle = ChangeGroup::new("work".into(), "Work".into(), "now".into());
         let message = divergence_message(&bundle);
         assert!(message.contains("If local ledger nodes were intentionally removed"));
-        assert!(message.contains("knit sync push --force-with-lease"));
+        assert!(message.contains("knit sync push --force-with-lease --bundles --bundle work"));
         assert!(message.contains("knit pull --merge"));
     }
 }

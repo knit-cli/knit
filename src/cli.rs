@@ -810,9 +810,11 @@ pub enum Commands {
 
 #[derive(Subcommand)]
 pub enum SyncCommand {
-    /// Push artifacts to the sync remotes. With no target flags, pushes bundle, history,
-    /// views, and architecture for the resolved project/bundle; the
-    /// knowledge-graph viz slice moves only with an explicit `--kg`.
+    /// Push artifacts project-wide unless --bundle selects one bundle.
+    /// Selection confines branch pushes, ledger writes (including force), history,
+    /// plans and runs. KNIT_BUNDLE also scopes bundle and plan pushes.
+    /// With no targets, push all routine families. Views, architecture and recipes
+    /// are shared project data. Only --kg includes the knowledge graph.
     Push {
         #[command(flatten)]
         targets: SyncTargetArgs,
@@ -849,10 +851,10 @@ pub enum SyncCommand {
 
 #[derive(clap::Args, Clone, Debug)]
 pub struct SyncTargetArgs {
-    /// Sync the bundle artifact for the resolved bundle.
+    /// Sync project bundles. On push, --bundle selects just one.
     #[arg(long)]
     pub bundles: bool,
-    /// Sync project commit history events. For a history-only push, --bundle selects only
+    /// Sync project commit history events. On push, --bundle selects only
     /// that bundle's events (no base events) without changing the project cursor.
     #[arg(long)]
     pub history: bool,
@@ -870,7 +872,7 @@ pub struct SyncTargetArgs {
     /// never as part of `--all` or a bare invocation.
     #[arg(long)]
     pub kg: bool,
-    /// Sync every routine artifact family (bundles, history, views,
+    /// Sync every routine artifact family (bundles, history, views, plans,
     /// architecture). This is also the default with no target flags. The
     /// knowledge-graph viz slice needs an explicit `--kg`.
     #[arg(long)]

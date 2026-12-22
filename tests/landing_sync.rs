@@ -1575,3 +1575,24 @@ fn an_older_host_refusing_a_recorded_merge_order_keeps_only_those_runs_local() {
     assert!(state["runs"].as_array().unwrap().is_empty(), "{state}");
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn explicit_plan_push_sends_only_the_selected_bundle() {
+    let server = Server::new();
+    let root = unique_temp_dir();
+    knit(&root, ["init", "demo"]);
+    for slug in ["selected", "other"] {
+        knit(&root, ["bundle", slug]);
+        write(
+            &root.join(format!(".knit/land-plans/{slug}.land.json")),
+            &json!({"schemaVersion":"0.2","kind":"KnitLandPlan","id":slug,"bundleId":slug,"steps":[]}),
+        );
+    }
+    knit(&root, ["remote", "add", "hosted", &server.url]);
+    knit(&root, ["remote", "token", "hosted", "test-token"]);
+    knit(&root, ["--bundle", "selected", "sync", "push", "--plans"]);
+    let state = server.state.lock().unwrap();
+    assert_eq!(state["plans"].as_array().unwrap().len(), 1);
+    assert_eq!(state["plans"][0]["bundleSlug"], "selected");
+    fs::remove_dir_all(root).unwrap();
+}

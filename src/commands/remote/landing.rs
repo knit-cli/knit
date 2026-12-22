@@ -828,10 +828,6 @@ fn install_run(root: &Path, index: &mut SyncIndex, record: &RunRecord) -> Result
     Ok(())
 }
 
-pub(super) fn push_plans(project: Option<&str>, remote_name: &str, required: bool) -> Result<()> {
-    push_plans_scoped(project, remote_name, required, None)
-}
-
 /// Push the bundle's landing plans and receipts to the configured sync
 /// destinations. Before a fresh run this makes the plan known to the authority
 /// so the run claims hosted ownership; after a run, receipts the authority
