@@ -2235,28 +2235,44 @@ fn a_review_merge_the_host_rejects_once_lands_on_resume() {
 #[test]
 #[cfg(unix)]
 fn a_landing_killed_after_the_host_merged_resumes_without_merging_twice() {
+    use std::os::unix::process::ExitStatusExt;
+
     let root = unique_temp_dir();
     let (workspace, fake_bin, fake_gh_dir) = ready_two_repo_bundle(&root);
+    // Finish the backend's post-merge fetch before the frontend kills Knit.
+    // A crash mid-spawn would correctly block takeover of the landing locks.
+    let plan_path = workspace.join(".knit/land-plans/venue-capacity.land.json");
+    let mut plan = read(&plan_path);
+    plan["workflow"] = json!({"sequence": [{"step": "merge-backend"}, {"step": "merge-frontend"}]});
+    write(&plan_path, &plan);
     fs::write(fake_gh_dir.join("crash-after-merge-frontend"), "").unwrap();
 
-    expect_failure_or_kill(knit_command_with_fake_gh(
+    let killed = knit_command_with_fake_gh(
         &workspace,
         ["land", "apply", "--no-remote"],
         &fake_bin,
         &fake_gh_dir,
         &[],
-    ));
+    )
+    .output()
+    .unwrap();
+    assert_eq!(
+        killed.status.signal(),
+        Some(libc::SIGKILL),
+        "{}",
+        text(&killed)
+    );
     let run_path = run_files(&workspace).pop().unwrap();
-    let step = read(&run_path)["steps"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["id"] == "merge-frontend")
-        .cloned()
-        .unwrap();
+    let run = read(&run_path);
+    let steps = run["steps"].as_array().unwrap();
+    let backend = steps.iter().find(|s| s["id"] == "merge-backend").unwrap();
+    assert_eq!(backend["status"], "succeeded", "{backend}");
+    let step = steps.iter().find(|s| s["id"] == "merge-frontend").unwrap();
     assert_eq!(step["attribution"], "uncertain", "{step}");
     assert_eq!(step["quiesced"], false, "{step}");
-    assert_eq!(merge_calls(&fake_gh_dir, "frontend"), 1);
+    assert!(fake_gh_dir.join("merged-frontend").exists());
+    let calls = fake_gh_dir.join("merge-calls.txt");
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "backend\nfrontend\n");
 
     let resumed = knit_with_fake_gh(
         &workspace,
@@ -2266,7 +2282,7 @@ fn a_landing_killed_after_the_host_merged_resumes_without_merging_twice() {
     );
     assert!(resumed.contains("removed"), "{resumed}");
     assert_eq!(read_bundle(&workspace)["state"], "archived");
-    assert_eq!(merge_calls(&fake_gh_dir, "frontend"), 1);
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "backend\nfrontend\n");
     let step = read(&run_path)["steps"]
         .as_array()
         .unwrap()
